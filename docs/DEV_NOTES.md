@@ -51,8 +51,15 @@ is saved. We draw them ourselves: a web view or a TeX crate would cost far more 
   There are 1,024 of them (each is an entry in the bundled font): later equations on a page show, but copying them
   from reading view gives a placeholder instead of the LaTeX.
 * An open equation form is written into the note before it is printed, copied or left: `editor::finish_form`.
-* `editor/equation.rs` is the form (LaTeX field, live preview, buttons) and the preview under the
-  caret in source mode; `editor/formatted/equations.rs` opens it, and writes the result back.
+* `editor/equation.rs` is the form (drawn equation, buttons, LaTeX field) and the preview under the
+  caret in source mode; `editor/equation/drawn.rs` is the drawn equation's caret, mouse and keys; `editor/formatted/equations.rs` opens it, and writes the result back.
+* The drawn equation is edited through its LaTeX, the only thing there is (`math/edit.rs`). `parse::read`
+  is `parse` that also notes where a caret can stand (`Node::Stop`, a byte of the source) and what is
+  a row, script or cell; `layout.rs` places the stops with the rest, and must place everything else as
+  without them (`braces_and_places_leave_an_equation_as_it_is`). A byte may mean only one place, so
+  `edit::braced` first puts braces around bare arguments (`x^2`). A key that would leave LaTeX that
+  can't be read does nothing. An equation only looked at, or only moved to its own line, is written
+  back as it was, without those braces.
 * Printing puts each equation in the page as a PNG with its LaTeX as `alt`. AppKit's
   HTML reader ignores the size and margins the page gives any picture (a pixel becomes a point) and cuts sizes
   down to whole points, so `print/macos.rs` sets them itself (`size_pictures`). It does follow `vertical-align`.

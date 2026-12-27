@@ -4829,6 +4829,10 @@ mod tests {
             self.frame(Vec::new());
         }
 
+        pub(super) fn ctx(&self) -> &Context {
+            &self.ctx
+        }
+
         pub(super) fn f(&self) -> &Formatted {
             &self.ed.rich
         }

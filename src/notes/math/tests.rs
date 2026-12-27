@@ -1,7 +1,7 @@
 use super::*;
 
 /// Equations with every kind of part, for the tests that take any.
-const SAMPLES: [&str; 32] = [
+pub(super) const SAMPLES: [&str; 32] = [
     r"E = mc^2",
     r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}",
     r"\sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}",

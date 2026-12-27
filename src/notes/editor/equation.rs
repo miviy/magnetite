@@ -1,14 +1,16 @@
-//! The form that writes an equation: its LaTeX, how it looks while it is
-//! typed, and buttons for the parts people use most.
+//! The form that writes an equation: the drawn equation, which is typed into
+//! like text ([`drawn`]), buttons for the parts people use most, and its LaTeX.
+mod drawn;
+
 use std::ops::Range;
 
 use eframe::egui::{
     self,
     text::{CCursor, CCursorRange},
-    vec2, Align2, Color32, Id, Key, KeyboardShortcut, Modifiers, RichText, Sense, TextEdit,
+    vec2, Color32, Id, Key, KeyboardShortcut, Modifiers, Sense, TextEdit,
 };
 
-use crate::notes::math;
+use crate::notes::math::{self, edit};
 use crate::theme;
 
 /// The buttons' pages. Each part is what it writes: a selection goes in its
@@ -29,9 +31,9 @@ const PARTS: [(&str, &[Part]); 4] = [
             Part("Product", r"\prod_{}^{}", r"\prod_i^n"),
             Part("Integral", r"\int_{}^{}", r"\int_a^b"),
             Part("Limit", r"\lim_{}", r"\lim_{x\to 0}"),
-            Part("Matrix", r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", r"\left(\begin{smallmatrix} a & b \\ c & d \end{smallmatrix}\right)"),
-            Part("Cases", r"\begin{cases} a & \text{if } x > 0 \\ b & \text{otherwise} \end{cases}", r"\left\{\begin{smallmatrix} a \\ b \end{smallmatrix}\right."),
-            Part("Lines lined up at &", r"\begin{aligned} a &= b \\ &= c \end{aligned}", r"\begin{smallmatrix} a &= b \\ &= c \end{smallmatrix}"),
+            Part("Matrix", r"\begin{pmatrix} {} & {} \\ {} & {} \end{pmatrix}", r"\left(\begin{smallmatrix} a & b \\ c & d \end{smallmatrix}\right)"),
+            Part("Cases", r"\begin{cases} {} & \text{if } \\ {} & \text{otherwise} \end{cases}", r"\left\{\begin{smallmatrix} a \\ b \end{smallmatrix}\right."),
+            Part("Lines lined up at =", r"\begin{aligned} {} &= {} \\ {} &= {} \end{aligned}", r"\begin{smallmatrix} a &= b \\ &= c \end{smallmatrix}"),
             Part("Binomial", r"\binom{}{}", r"\tbinom{n}{k}"),
             Part("Vector", r"\vec{}", r"\vec{v}"),
             Part("Hat", r"\hat{}", r"\hat{x}"),
@@ -93,6 +95,13 @@ pub(super) struct Form {
     pub page: usize,
     /// An input method's text isn't final yet.
     pub composing: bool,
+    /// The caret in the drawn equation.
+    pub caret: edit::Caret,
+    /// The LaTeX was typed in last, not the drawn equation: the buttons write
+    /// there.
+    pub in_source: bool,
+    /// When the caret last moved, for its blinking.
+    pub moved: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,9 +116,16 @@ impl Form {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, id: Id) -> Reply {
         let mut reply = Reply::Nothing;
         ui.set_width(400.0);
-        self.preview(ui);
-        ui.add_space(4.0);
         let field = id.with("tex");
+        let drawn = id.with("drawn");
+        let focus = std::mem::take(&mut self.focus);
+        if focus {
+            // One that can't be read is mended in its LaTeX.
+            self.in_source = !self.caret.follow(&mut self.tex);
+            self.caret.put(self.tex.len(), false);
+            let end = CCursor::new(self.tex.chars().count());
+            super::put_cursors(ui.ctx(), field, CCursorRange::one(end));
+        }
         // Enter, Tab and Escape may be meant for an input method.
         let mut ime = self.composing;
         ui.input(|i| {
@@ -120,41 +136,47 @@ impl Form {
                 }
             }
         });
-        if !ime && ui.memory(|m| m.has_focus(field)) {
-            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-                reply = Reply::Done;
-            }
-            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
-                self.next_place(ui.ctx(), field);
+        if ui.memory(|m| m.has_focus(field)) {
+            self.in_source = true;
+            if !ime {
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                    reply = Reply::Done;
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                    self.next_place(ui.ctx(), field);
+                }
             }
         }
-        let edit = TextEdit::multiline(&mut self.tex)
-            .id(field)
-            .font(egui::TextStyle::Monospace)
-            .hint_text(r"LaTeX, such as \frac{a}{b}")
-            .desired_width(f32::INFINITY)
-            .desired_rows(2)
-            .lock_focus(true)
-            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
-        egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(110.0).show(ui, |ui| ui.add(edit));
-        if std::mem::take(&mut self.focus) {
-            let end = CCursor::new(self.tex.chars().count());
-            super::put_cursors(ui.ctx(), field, CCursorRange::one(end));
-            ui.memory_mut(|m| m.request_focus(field));
+        if self.drawn(ui, drawn, field, ime) {
+            reply = Reply::Done;
         }
-        ui.add_space(4.0);
+        self.below(ui, drawn);
         ui.horizontal(|ui| {
             for (i, (name, _)) in PARTS.iter().enumerate() {
                 ui.selectable_value(&mut self.page, i, *name);
             }
         });
-        self.buttons(ui, field);
+        self.buttons(ui, field, drawn);
+        ui.add_space(4.0);
+        let edit = TextEdit::multiline(&mut self.tex)
+            .id(field)
+            .font(egui::TextStyle::Monospace)
+            .hint_text(r"Or write LaTeX, such as \frac{a}{b}")
+            .desired_width(f32::INFINITY)
+            .desired_rows(1)
+            .lock_focus(true)
+            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+        egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(110.0).show(ui, |ui| ui.add(edit));
+        if focus {
+            // A field not shown yet can't keep it.
+            ui.memory_mut(|m| m.request_focus(if self.in_source { field } else { drawn }));
+        }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let own = ui.add_enabled(self.can_own_line, egui::Checkbox::new(&mut self.own_line, "On its own line"));
             own.on_disabled_hover_text("A table's cell has only one line");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Done").on_hover_text("Enter. Shift+Enter starts a new line.").clicked() {
+                if ui.button("Done").on_hover_text("Enter. Shift+Enter starts a line below.").clicked() {
                     reply = Reply::Done;
                 }
                 if ui.button("Cancel").clicked() {
@@ -171,31 +193,7 @@ impl Form {
         reply
     }
 
-    /// What it looks like so far, and what keeps it from being shown.
-    fn preview(&self, ui: &mut egui::Ui) {
-        let empty = self.tex.trim().is_empty();
-        let problem = if empty { None } else { math::problem(&self.tex) };
-        egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(4.0).inner_margin(8.0).show(ui, |ui| {
-            let room = ui.available_width();
-            let galley = (!empty).then(|| picture(ui, &self.tex, self.own_line, 17.0, room, ui.visuals().text_color()));
-            let height = galley.as_ref().map_or(0.0, |g| g.size().y).max(40.0);
-            egui::ScrollArea::vertical().id_salt("equation_preview").max_height(180.0).show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(room, height), Sense::hover());
-                match galley {
-                    Some(g) => ui.painter().galley(rect.center() - g.size() / 2.0, g, ui.visuals().text_color()),
-                    None => {
-                        let font = egui::TextStyle::Body.resolve(ui.style());
-                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Your equation shows here", font, ui.visuals().weak_text_color());
-                    }
-                }
-            });
-        });
-        // Its room is kept, so the form doesn't jump while typing.
-        let message = problem.map_or(String::new(), |p| p.message);
-        ui.label(RichText::new(message).small().color(ui.visuals().warn_fg_color));
-    }
-
-    fn buttons(&mut self, ui: &mut egui::Ui, field: Id) {
+    fn buttons(&mut self, ui: &mut egui::Ui, field: Id, drawn: Id) {
         const COLUMNS: usize = 10;
         let parts = PARTS[self.page.min(PARTS.len() - 1)].1;
         let gap = 4.0;
@@ -213,12 +211,24 @@ impl Form {
                         let g = picture(ui, shown, false, 12.0, width - 4.0, look.text_color());
                         ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(rect.center() - g.size() / 2.0, g, look.text_color());
                         if r.on_hover_text(*name).clicked() {
-                            self.insert(ui.ctx(), field, tex);
+                            if self.in_source {
+                                self.insert(ui.ctx(), field, tex);
+                            } else {
+                                self.caret.follow(&mut self.tex);
+                                self.caret.part(&mut self.tex, tex);
+                                self.touch(ui, drawn);
+                            }
                         }
                     }
                 });
             }
         });
+    }
+
+    /// Whether the equation is another one than `was`, which the form opened
+    /// with. Braces added to type in it don't make it one.
+    pub(super) fn changed(&self, was: &str) -> bool {
+        self.tex != was && self.tex != edit::braced(was)
     }
 
     fn insert(&mut self, ctx: &egui::Context, field: Id, part: &str) {
@@ -239,9 +249,13 @@ impl Form {
 
 /// `tex` laid out in the interface.
 pub(super) fn picture(ui: &egui::Ui, tex: &str, display: bool, size: f32, room: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
-    let v = ui.visuals();
-    let look = math::Look { font: theme::note(size), color, broken: v.error_fg_color, on: v.panel_fill };
+    let look = look(ui, size, color);
     ui.fonts_mut(|fonts| math::line(fonts, tex, display, look, room, math::PLACE))
+}
+
+fn look(ui: &egui::Ui, size: f32, color: Color32) -> math::Look {
+    let v = ui.visuals();
+    math::Look { font: theme::note(size), color, broken: v.error_fg_color, on: v.panel_fill }
 }
 
 /// Write `part` over characters `selected`. Returns where the caret goes.

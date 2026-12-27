@@ -63,7 +63,8 @@ pub(super) enum Node {
     /// Spaced as if it were of another kind.
     As(Class, Vec<Node>),
     /// `limits`: whether the scripts go above and below, if the source says.
-    Scripts { base: Option<Box<Node>>, sub: Option<Vec<Node>>, sup: Option<Vec<Node>>, limits: Option<bool> },
+    /// `end`: the byte after the base, when a caret can stand there.
+    Scripts { base: Option<Box<Node>>, sub: Option<Vec<Node>>, sup: Option<Vec<Node>>, limits: Option<bool>, end: Option<usize> },
     Function(String, bool),
     Fraction { over: Vec<Node>, under: Vec<Node>, line: bool, size: Option<Size>, around: Option<(char, char)> },
     Root { of: Vec<Node>, degree: Option<Vec<Node>> },
@@ -88,6 +89,77 @@ pub(super) enum Node {
     Phantom(Vec<Node>, bool, bool),
     /// Struck out, with how.
     Struck(Vec<Node>, Strike),
+    /// Where a caret can stand: the byte of the source that is there. Only
+    /// [`read`] makes these.
+    Stop(usize),
+}
+
+/// Whether a list has nothing in it.
+pub(super) fn blank(nodes: &[Node]) -> bool {
+    nodes.iter().all(|n| matches!(n, Node::Stop(_)))
+}
+
+/// Whether a caret stands in `node` when it stands before it: a `{}` alone or
+/// under scripts shows as one empty box.
+fn starts_empty(node: &Node) -> bool {
+    match node {
+        Node::Group(nodes) => matches!(nodes.as_slice(), [Node::Stop(_)]),
+        Node::Scripts { base: Some(base), .. } => starts_empty(base),
+        _ => false,
+    }
+}
+
+/// What a [`Row`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Slot {
+    Plain,
+    /// Above or below another part.
+    Script,
+    /// In square brackets.
+    Optional,
+    /// Words, not math.
+    Words,
+    /// A `{}` with nothing in it: what is written there takes its place.
+    Hole,
+    /// A cell of a [`Grid`].
+    Cell { grid: usize, row: usize, column: usize },
+}
+
+/// Parts side by side in the source: a place to write in.
+#[derive(Clone, Debug)]
+pub(super) struct Row {
+    pub start: usize,
+    /// The end of its last item.
+    pub end: usize,
+    pub items: Vec<Item>,
+    pub slot: Slot,
+}
+
+/// One part of a [`Row`], with its scripts.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Item {
+    pub start: usize,
+    pub end: usize,
+    pub class: Option<Class>,
+    /// The end of what its scripts are on, if a caret can stand there.
+    pub base: Option<usize>,
+}
+
+/// A table, or lines under each other.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Grid {
+    /// Any number of columns makes sense.
+    pub columns: bool,
+}
+
+/// What [`read`] finds besides the nodes.
+#[derive(Debug, Default)]
+pub(super) struct Places {
+    /// Inner ones come before the row they are in.
+    pub rows: Vec<Row>,
+    pub grids: Vec<Grid>,
+    /// Arguments written without braces, as in `x^2`.
+    pub bare: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,18 +199,34 @@ struct Parser<'a> {
     depth: u8,
     nodes: usize,
     alphabet: Alphabet,
+    /// Kept for an equation being edited.
+    places: Option<Places>,
+    /// Inside what is edited as one piece.
+    whole: bool,
 }
 
 type Parsed<T> = Result<T, Error>;
 
 pub(super) fn parse(s: &str) -> Parsed<Vec<Node>> {
-    let mut p = Parser { s, at: 0, depth: 0, nodes: 0, alphabet: Alphabet::Normal };
+    all(&mut Parser { s, at: 0, depth: 0, nodes: 0, alphabet: Alphabet::Normal, places: None, whole: false })
+}
+
+/// [`parse`] for editing: the nodes have [`Node::Stop`]s in them.
+pub(super) fn read(s: &str) -> Parsed<(Vec<Node>, Places)> {
+    let mut p = Parser { s, at: 0, depth: 0, nodes: 0, alphabet: Alphabet::Normal, places: Some(Places::default()), whole: false };
+    let nodes = all(&mut p)?;
+    Ok((nodes, p.places.unwrap_or_default()))
+}
+
+fn all(p: &mut Parser) -> Parsed<Vec<Node>> {
     let (first, end) = p.list()?;
     match end {
         End::Source => Ok(first),
         // Lines and `&` outside an environment line up like `aligned`.
         End::Cell | End::Row => {
             let mut table = Table { rows: vec![vec![first]], columns: Vec::new(), bars: Vec::new(), rules: Vec::new(), aligned: true, small: false };
+            let grid = p.grid(false);
+            p.cell(grid, 0, 0);
             let mut end = end;
             loop {
                 match end {
@@ -151,8 +239,10 @@ pub(super) fn parse(s: &str) -> Parsed<Vec<Node>> {
                     other => return Err(p.unexpected(other)),
                 }
                 let (cell, next) = p.list()?;
-                if let Some(row) = table.rows.last_mut() {
-                    row.push(cell);
+                let row = table.rows.len() - 1;
+                if let Some(cells) = table.rows.last_mut() {
+                    p.cell(grid, row, cells.len());
+                    cells.push(cell);
                 }
                 end = next;
             }
@@ -376,6 +466,49 @@ impl<'a> Parser<'a> {
         out
     }
 
+    /// The places a caret can go, where they are wanted.
+    fn places(&mut self) -> Option<&mut Places> {
+        self.places.as_mut().filter(|_| !self.whole)
+    }
+
+    /// Say what the row just read is.
+    fn slot(&mut self, slot: Slot) {
+        if let Some(row) = self.places().and_then(|p| p.rows.last_mut()) {
+            row.slot = slot;
+        }
+    }
+
+    /// A new table. Its cells are named after it.
+    fn grid(&mut self, columns: bool) -> usize {
+        self.places().map_or(0, |p| {
+            p.grids.push(Grid { columns });
+            p.grids.len() - 1
+        })
+    }
+
+    fn cell(&mut self, grid: usize, row: usize, column: usize) {
+        self.slot(Slot::Cell { grid, row, column });
+    }
+
+    /// Read what is edited as one piece.
+    fn as_one<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.whole, true);
+        let out = read(self);
+        self.whole = was;
+        out
+    }
+
+    /// `row` has ended, with these nodes.
+    fn end_row(&mut self, mut row: Row, out: &mut Vec<Node>) {
+        let Some(places) = self.places() else { return };
+        row.end = row.items.last().map_or(row.start, |i| i.end);
+        // An empty box alone is the row's own.
+        if !(row.items.len() == 1 && matches!(out.as_slice(), [node @ Node::Group(_)] if starts_empty(node))) {
+            out.push(Node::Stop(row.end));
+        }
+        places.rows.push(row);
+    }
+
     /// Nodes up to what ends them, which it goes past.
     fn list(&mut self) -> Parsed<(Vec<Node>, End)> {
         let alphabet = self.alphabet;
@@ -388,6 +521,12 @@ impl<'a> Parser<'a> {
         let mut out: Vec<Node> = Vec::new();
         // What `\over` and the like divide.
         let mut split: Option<Split> = None;
+        let on = self.places().is_some();
+        let new = |at: usize| Row { start: at, end: at, items: Vec::new(), slot: Slot::Plain };
+        let mut row = new(self.at);
+        // What shows nothing itself, such as a colour, goes with the next item.
+        let mut from: Option<usize> = None;
+        let mut read = self.at;
         let end = loop {
             self.skip_space();
             let Some(c) = self.peek() else { break End::Source };
@@ -417,7 +556,9 @@ impl<'a> Parser<'a> {
                         if split.is_some() {
                             return Err(self.error("Only one \\over fits in a group"));
                         }
+                        self.end_row(std::mem::replace(&mut row, new(0)), &mut out);
                         self.command();
+                        (row.start, from) = (self.at, None);
                         split = Some((std::mem::take(&mut out), over == "over", (over == "choose").then_some(('(', ')'))));
                         continue;
                     }
@@ -425,10 +566,29 @@ impl<'a> Parser<'a> {
                 },
                 _ => {}
             }
-            if let Some(node) = self.scripted()? {
+            let start = *from.get_or_insert(self.at);
+            let node = self.scripted()?;
+            read = self.at;
+            if let Some(node) = node {
+                if on && !matches!(node, Node::Size(_) | Node::Color(_)) {
+                    let base = match &node {
+                        Node::Scripts { end, .. } => *end,
+                        _ => None,
+                    };
+                    row.items.push(Item { start, end: read, class: super::layout::class(&node), base });
+                    if !starts_empty(&node) {
+                        out.push(Node::Stop(start));
+                    }
+                    from = None;
+                }
                 out.push(node);
             }
         };
+        if let Some(start) = from.filter(|&start| on && start < read) {
+            row.items.push(Item { start, end: read, class: None, base: None });
+            out.push(Node::Stop(start));
+        }
+        self.end_row(row, &mut out);
         if let Some((over, line, around)) = split {
             out = vec![Node::Fraction { over, under: out, line, size: None, around }];
         }
@@ -437,13 +597,18 @@ impl<'a> Parser<'a> {
 
     /// One symbol or construct with its scripts.
     fn scripted(&mut self) -> Parsed<Option<Node>> {
-        let base = if matches!(self.peek(), Some('^' | '_' | '\'')) { None } else { self.atom()? };
+        let start = self.at;
+        let mut base = if matches!(self.peek(), Some('^' | '_' | '\'')) { None } else { self.atom()? };
+        let end = self.at;
         if base.is_none() && !matches!(self.peek(), Some('^' | '_' | '\'')) {
             return Ok(None);
         }
         let (mut sub, mut sup, mut limits) = (None, None, None);
         let mut primes = Vec::new();
+        // Where it ends: space after it is not its own.
+        let mut last = self.at;
         loop {
+            last = last.max(self.at);
             self.skip_space();
             match self.peek() {
                 Some('\'') => {
@@ -471,6 +636,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        self.at = last;
         if !primes.is_empty() {
             primes.extend(sup.take().unwrap_or_default());
             sup = Some(primes);
@@ -478,7 +644,15 @@ impl<'a> Parser<'a> {
         if sub.is_none() && sup.is_none() {
             return Ok(base);
         }
-        Ok(Some(Node::Scripts { base: base.map(Box::new), sub, sup, limits }))
+        let mut after = None;
+        if self.places().is_some() {
+            match &base {
+                Some(node) => after = (!starts_empty(node)).then_some(end),
+                // Something can be written before the scripts.
+                None => base = Some(Node::Group(vec![Node::Stop(start)])),
+            }
+        }
+        Ok(Some(Node::Scripts { base: base.map(Box::new), sub, sup, limits, end: after }))
     }
 
     fn count(&mut self) -> Parsed<()> {
@@ -497,10 +671,22 @@ impl<'a> Parser<'a> {
             None | Some('}' | '&' | '^' | '_') => Err(missing(self)),
             Some('{') => {
                 self.at += 1;
-                self.braced()
+                let nodes = self.braced()?;
+                if of == "^" || of == "_" {
+                    self.slot(Slot::Script);
+                }
+                Ok(nodes)
             }
             Some('\\') if matches!(self.peek_command(), Some("\\" | "right" | "end" | "over")) => Err(missing(self)),
-            Some(_) => self.deeper(Self::atom)?.map(|n| vec![n]).ok_or_else(|| missing(self)),
+            Some(_) => {
+                let start = self.at;
+                let node = self.deeper(Self::atom)?.ok_or_else(|| missing(self))?;
+                let end = self.at;
+                if let Some(places) = self.places() {
+                    places.bare.push((start, end));
+                }
+                Ok(vec![node])
+            }
         }
     }
 
@@ -549,6 +735,7 @@ impl<'a> Parser<'a> {
         if by != End::Source {
             return Err(self.unexpected(by));
         }
+        self.slot(Slot::Optional);
         self.at = end + 1;
         Ok(Some(nodes))
     }
@@ -638,7 +825,15 @@ impl<'a> Parser<'a> {
         self.at += c.len_utf8();
         let class = class_of(c);
         Ok(Some(match c {
-            '{' => Node::Group(self.braced()?),
+            '{' => {
+                let start = self.at - 1;
+                let mut nodes = self.braced()?;
+                let end = self.at;
+                if let (Some(row), [Node::Stop(at)]) = (self.places().and_then(|p| p.rows.last_mut()), nodes.as_mut_slice()) {
+                    (row.slot, row.start, row.end, *at) = (Slot::Hole, start, end, start);
+                }
+                Node::Group(nodes)
+            }
             '~' => Node::Space(0.25),
             '-' => Node::Symbol('−', Class::Bin),
             '*' => Node::Symbol('∗', Class::Bin),
@@ -652,7 +847,11 @@ impl<'a> Parser<'a> {
     /// `f` with letters in another alphabet.
     fn lettered(&mut self, name: &str, alphabet: Alphabet) -> Parsed<Node> {
         let was = std::mem::replace(&mut self.alphabet, alphabet);
-        let body = self.argument(name);
+        self.skip_space();
+        // One letter, as in \mathbb{R}, is a symbol like any other.
+        let mut inside = self.rest().chars();
+        let one = inside.next() != Some('{') || (inside.next().is_some_and(char::is_alphanumeric) && inside.next() == Some('}'));
+        let body = if one { self.as_one(|p| p.argument(name)) } else { self.argument(name) };
         self.alphabet = was;
         Ok(Node::Group(body?))
     }
@@ -783,11 +982,11 @@ impl<'a> Parser<'a> {
             }
             "middle" => Node::Middle(self.bracket(name)?),
             "begin" => self.environment()?,
-            "text" | "textrm" | "textnormal" | "mbox" | "hbox" | "textup" => Node::Text(self.words(name, Alphabet::Upright)?),
-            "textbf" => Node::Text(self.words(name, Alphabet::Bold)?),
-            "textit" | "emph" | "textsl" => Node::Text(self.words(name, Alphabet::Italic)?),
-            "textsf" => Node::Text(self.words(name, Alphabet::Sans)?),
-            "texttt" => Node::Text(self.words(name, Alphabet::Mono)?),
+            "text" | "textrm" | "textnormal" | "mbox" | "hbox" | "textup" => self.text(name, Alphabet::Upright)?,
+            "textbf" => self.text(name, Alphabet::Bold)?,
+            "textit" | "emph" | "textsl" => self.text(name, Alphabet::Italic)?,
+            "textsf" => self.text(name, Alphabet::Sans)?,
+            "texttt" => self.text(name, Alphabet::Mono)?,
             "operatorname" => {
                 let limits = self.eat('*');
                 Node::Function(self.words(name, Alphabet::Upright)?, limits)
@@ -821,9 +1020,11 @@ impl<'a> Parser<'a> {
                 if !self.eat('{') {
                     return Err(self.error("\\substack needs something in braces"));
                 }
+                let grid = self.grid(false);
                 let mut rows = Vec::new();
                 loop {
                     let (line, end) = self.list()?;
+                    self.cell(grid, rows.len(), 0);
                     rows.push(vec![line]);
                     match end {
                         End::Row => {}
@@ -834,7 +1035,7 @@ impl<'a> Parser<'a> {
                 }
                 Node::Table(Table { rows, columns: vec![Align::Center], bars: Vec::new(), rules: Vec::new(), aligned: false, small: true })
             }
-            "not" => Node::Struck(self.argument(name)?, Strike::Not),
+            "not" => Node::Struck(self.as_one(|p| p.argument(name))?, Strike::Not),
             "cancel" => Node::Struck(self.argument(name)?, Strike::Up),
             "bcancel" => Node::Struck(self.argument(name)?, Strike::Down),
             "xcancel" => Node::Struck(self.argument(name)?, Strike::Cross),
@@ -924,35 +1125,67 @@ impl<'a> Parser<'a> {
         color(name).ok_or_else(|| self.error("Use a colour such as red or #3366cc"))
     }
 
+    /// `\text{…}` and the like.
+    fn text(&mut self, of: &str, alphabet: Alphabet) -> Parsed<Node> {
+        if self.places().is_none() {
+            return Ok(Node::Text(self.words(of, alphabet)?));
+        }
+        let mut row = Row { start: 0, end: 0, items: Vec::new(), slot: Slot::Words };
+        let mut out = Vec::new();
+        let words = self.words_each(of, alphabet, |(start, end), c| {
+            row.items.push(Item { start, end, class: None, base: None });
+            out.push(Node::Stop(start));
+            out.push(Node::Text(c.to_string()));
+        })?;
+        row.start = self.at - 1 - words;
+        self.end_row(row, &mut out);
+        Ok(Node::As(Class::Ord, out))
+    }
+
     /// The words of `\text{…}`, in an alphabet.
     fn words(&mut self, of: &str, alphabet: Alphabet) -> Parsed<String> {
+        let mut out = String::new();
+        self.words_each(of, alphabet, |_, c| out.push(c))?;
+        Ok(out)
+    }
+
+    /// `each` gets the characters to show, and which bytes each is. Returns the
+    /// length of the source in the braces.
+    fn words_each(&mut self, of: &str, alphabet: Alphabet, mut each: impl FnMut((usize, usize), char)) -> Parsed<usize> {
         let raw = self.raw(of)?;
-        let mut out = String::with_capacity(raw.len());
-        let mut chars = raw.chars();
-        while let Some(c) = chars.next() {
+        let first = self.at - 1 - raw.len();
+        let (mut length, mut spaced) = (0, false);
+        let mut chars = raw.char_indices();
+        while let Some((at, c)) = chars.next() {
+            let again = spaced;
+            let mut out = |c: char, bytes: usize| {
+                length += c.len_utf8();
+                spaced = c == ' ';
+                each((first + at, first + at + bytes), c);
+            };
             match c {
-                '\\' => match chars.next() {
+                '\\' => match chars.next().map(|(_, c)| c) {
                     Some(c) if c.is_ascii_alphabetic() => return Err(self.error(format!("A command can't be in \\{of}"))),
-                    Some(',') => out.push('\u{2009}'),
-                    Some(c) => out.push(c),
+                    Some(',') => out('\u{2009}', 2),
+                    Some(c) => out(c, 1 + c.len_utf8()),
                     None => {}
                 },
                 '{' | '}' => {}
-                '~' => out.push('\u{a0}'),
-                '\'' => out.push('’'),
+                '~' => out('\u{a0}', 1),
+                '\'' => out('’', 1),
                 c if c.is_whitespace() => {
-                    if !out.ends_with(' ') {
-                        out.push(' ');
+                    if !again {
+                        out(' ', c.len_utf8());
                     }
                 }
                 c if c.is_control() => {}
-                c => out.push(styled(c, alphabet)),
+                c => out(styled(c, alphabet), c.len_utf8()),
             }
         }
-        for _ in 0..out.len() / 8 {
+        for _ in 0..length / 8 {
             self.count()?;
         }
-        Ok(out)
+        Ok(raw.len())
     }
 
     /// A row's own extra room, `\\[2pt]`, which is read and left out.
@@ -980,7 +1213,7 @@ impl<'a> Parser<'a> {
 
     /// Make the table even: an empty line after a last `\\` goes.
     fn finish(&self, table: &mut Table) {
-        if table.rows.len() > 1 && table.rows.last().is_some_and(|r| r.iter().all(Vec::is_empty)) {
+        if table.rows.len() > 1 && table.rows.last().is_some_and(|r| r.iter().all(|cell| blank(cell))) {
             table.rows.pop();
         }
         let rows = table.rows.len();
@@ -1036,10 +1269,12 @@ impl<'a> Parser<'a> {
                 return Err(self.error(format!("\\begin{{{name}}} isn't something Magnetite knows")));
             }
         }
+        let grid = self.grid(name.contains("matrix") || matches!(name, "array" | "tabular"));
         self.rules(&mut table);
         let mut row = Vec::new();
         loop {
             let (cell, end) = self.list()?;
+            self.cell(grid, table.rows.len(), row.len());
             row.push(cell);
             self.count()?;
             match end {

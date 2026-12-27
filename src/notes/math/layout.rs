@@ -2,7 +2,7 @@
 //! the math font gives ([`super::metrics`]). Everything is in sizes of the
 //! equation's letters, with heights counted up from the line they stand on.
 use super::metrics::{self as m, Growth, GLYPHS, TALLER, WIDER};
-use super::parse::{Align, Mark, Node, Size, Strike, Table};
+use super::parse::{blank, Align, Mark, Node, Size, Strike, Table};
 use super::{Class, Equation, Error, Part, Shape};
 
 /// Larger equations than this aren't drawn (in sizes of their letters).
@@ -225,7 +225,24 @@ impl Maker<'_> {
 
     /// [`Self::list`]; `fence` is the height and depth that a `\middle` takes.
     fn list_in(&mut self, nodes: &[Node], mut style: Style, after: bool, fence: Option<f32>) -> Made<Bx> {
-        let mut classes: Vec<Option<Class>> = nodes.iter().map(class).collect();
+        // Where a caret can stand takes no part in how the rest is placed.
+        let stops = nodes.iter().any(|n| matches!(n, Node::Stop(_)));
+        if stops && blank(nodes) {
+            return Ok(self.empty(nodes, style));
+        }
+        let shown: Vec<&Node> = nodes.iter().filter(|n| !matches!(n, Node::Stop(_))).collect();
+        let mut places = nodes.iter().filter(|_| stops).peekable();
+        let mut at: Vec<(usize, f32)> = Vec::new();
+        let mut stand = |x: f32| {
+            while let Some(Node::Stop(byte)) = places.peek() {
+                at.push((*byte, x));
+                places.next();
+            }
+            places.next();
+        };
+        let nodes = shown;
+        let em = style.em();
+        let mut classes: Vec<Option<Class>> = nodes.iter().map(|n| class(n)).collect();
         // A sign with nothing to join is no operator: -x, (-1), a = -b.
         let mut last: Option<usize> = None;
         for i in 0..classes.len() {
@@ -248,14 +265,17 @@ impl Maker<'_> {
         let mut out = Bx::default();
         let mut before = after.then_some(Class::Ord);
         let mut color = None;
-        for (i, node) in nodes.iter().enumerate() {
+        for (i, &node) in nodes.iter().enumerate() {
+            // A colour or size shows nothing: a caret there is one before what follows.
             match node {
                 Node::Size(size) => {
                     style = Style::of(*size, style.cramped);
+                    stand(out.w);
                     continue;
                 }
                 Node::Color(rgb) => {
                     color = Some(*rgb);
+                    stand(out.w);
                     continue;
                 }
                 _ => {}
@@ -271,9 +291,10 @@ impl Maker<'_> {
                 }
                 before = Some(class);
             }
+            stand(out.w);
             // An italic letter leans over what comes next, unless that leans too.
             let leans = |n: &Node| matches!(n, Node::Symbol(c, _) if ('\u{1d434}'..='\u{1d755}').contains(c) || *c == 'ℎ');
-            if b.single && b.italic > 0.0 && !nodes.get(i + 1).is_some_and(leans) {
+            if b.single && b.italic > 0.0 && !nodes.get(i + 1).is_some_and(|n| leans(n)) {
                 b.w += b.italic;
                 b.italic = 0.0;
             }
@@ -286,7 +307,20 @@ impl Maker<'_> {
                 (out.italic, out.attach, out.single) = (italic, attach, single);
             }
         }
+        stand(out.w);
+        let (h, d) = (out.h, out.d);
+        out.parts.extend(at.into_iter().map(|(at, x)| Part { x, y: 0.0, shape: Shape::Stop { at, em, h, d, empty: false }, color: None }));
         Ok(out)
+    }
+
+    /// The box that shows where something can be written.
+    fn empty(&mut self, stops: &[Node], style: Style) -> Bx {
+        let em = style.em();
+        let mut out = Bx { w: 0.62 * em, h: 0.68 * em, d: 0.08 * em, ..Bx::default() };
+        if let Some(Node::Stop(at)) = stops.first() {
+            out.parts.push(Part { x: 0.0, y: 0.0, shape: Shape::Stop { at: *at, em, h: out.h, d: out.d, empty: true }, color: None });
+        }
+        out
     }
 
     fn node(&mut self, node: &Node, style: Style) -> Made<Bx> {
@@ -298,8 +332,8 @@ impl Maker<'_> {
             Node::Function(s, _) => self.words(s, em)?,
             Node::Group(nodes) | Node::As(_, nodes) => self.list(nodes, style, false)?,
             Node::Space(w) => Bx::space(w * em),
-            Node::Size(_) | Node::Color(_) | Node::Middle(_) => Bx::default(),
-            Node::Scripts { base, sub, sup, limits } => self.scripts(base.as_deref(), sub.as_deref(), sup.as_deref(), *limits, style)?,
+            Node::Size(_) | Node::Color(_) | Node::Middle(_) | Node::Stop(_) => Bx::default(),
+            Node::Scripts { base, sub, sup, limits, end } => self.scripts(base.as_deref(), sub.as_deref(), sup.as_deref(), *limits, *end, style)?,
             Node::Fraction { over, under, line, size, around } => self.fraction(over, under, *line, *size, *around, style)?,
             Node::Root { of, degree } => self.root(of, degree.as_deref(), style)?,
             Node::Fence { left, body, right } => self.fenced(*left, body, *right, style)?,
@@ -458,7 +492,7 @@ impl Maker<'_> {
         Ok(out)
     }
 
-    fn scripts(&mut self, base: Option<&Node>, sub: Option<&[Node]>, sup: Option<&[Node]>, limits: Option<bool>, style: Style) -> Made<Bx> {
+    fn scripts(&mut self, base: Option<&Node>, sub: Option<&[Node]>, sup: Option<&[Node]>, limits: Option<bool>, stop: Option<usize>, style: Style) -> Made<Bx> {
         let em = style.em();
         let stacked = match base {
             Some(node) => limits.unwrap_or_else(|| match node {
@@ -476,6 +510,10 @@ impl Maker<'_> {
         };
         if stacked {
             return self.limits(nucleus, sup, sub, style);
+        }
+        if let Some(at) = stop {
+            let (x, h, d) = (nucleus.w, nucleus.h, nucleus.d);
+            nucleus.parts.push(Part { x, y: 0.0, shape: Shape::Stop { at, em, h, d, empty: false }, color: None });
         }
         let sup = sup.map(|s| self.list(s, style.sup(), false)).transpose()?;
         let sub = sub.map(|s| self.list(s, style.sub(), false)).transpose()?;
@@ -785,19 +823,22 @@ impl Maker<'_> {
 }
 
 /// How a node is spaced, `None` for what takes no part in it.
-fn class(node: &Node) -> Option<Class> {
+pub(super) fn class(node: &Node) -> Option<Class> {
     Some(match node {
         Node::Symbol(_, class) | Node::Big(_, _, class) | Node::As(class, _) => *class,
         Node::Function(..) => Class::Op,
         Node::Scripts { base: Some(base), .. } => class(base).unwrap_or(Class::Ord),
-        Node::Stack { base, .. } => match base.as_slice() {
-            [one] => class(one).unwrap_or(Class::Ord),
-            _ => Class::Ord,
-        },
+        Node::Stack { base, .. } => {
+            let mut parts = base.iter().filter(|n| !matches!(n, Node::Stop(_)));
+            match (parts.next(), parts.next()) {
+                (Some(one), None) => class(one).unwrap_or(Class::Ord),
+                _ => Class::Ord,
+            }
+        }
         Node::Struck(body, Strike::Not) => body.first().and_then(class).unwrap_or(Class::Rel),
         Node::Fraction { .. } | Node::Fence { .. } => Class::Inner,
         Node::Middle(_) | Node::Arrow { .. } => Class::Rel,
-        Node::Space(_) | Node::Size(_) | Node::Color(_) => return None,
+        Node::Space(_) | Node::Size(_) | Node::Color(_) | Node::Stop(_) => return None,
         _ => Class::Ord,
     })
 }
