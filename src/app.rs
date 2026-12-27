@@ -849,6 +849,7 @@ impl MagnetiteApp {
             let extra = if st.settings.calendar_section && row.width() < 200.0 { 18.0 } else { 0.0 };
             let tab_width = (row.width() - extra) / count as f32;
             let mut x = row.left();
+            let mut current = None;
             for (section, icon, label, action) in [
                 (Section::Tasks, Icon::Checklist, "Tasks", Action::GoToTasks),
                 (Section::Calendar, Icon::Calendar, "Calendar", Action::GoToCalendar),
@@ -871,7 +872,20 @@ impl MagnetiteApp {
                     }
                     st.section = section;
                 }
+                if st.section == section {
+                    current = Some(rect.center().x);
+                }
                 x += width;
+            }
+            if let Some(center) = current {
+                // Animate in sidebar coordinates so resizing or sliding the panel
+                // never leaves the underline behind its tab.
+                let fraction = (center - row.left()) / row.width().max(1.0);
+                let duration = ui.style().animation_time;
+                let t = ui.ctx().animate_value_with_time(ui.id().with("section_underline"), fraction, duration);
+                let x = if duration > 0.0 { row.left() + row.width() * t } else { center };
+                let mark = egui::Rect::from_center_size(egui::pos2(x, row.bottom() - 1.0), egui::vec2(24.0, 2.0));
+                ui.painter().rect_filled(mark, theme::radius().min(1.0), theme::current(ui).accent);
             }
             ui.add_space(10.0);
         }
@@ -970,7 +984,7 @@ impl MagnetiteApp {
     fn caption(ui: &mut egui::Ui, text: &str) -> egui::Response {
         ui.horizontal(|ui| {
             ui.add_space(widgets::NAV_ICON_X);
-            ui.add(egui::Label::new(RichText::new(text).font(theme::bold(12.0)).color(ui.visuals().weak_text_color())).sense(egui::Sense::click()))
+            ui.add(egui::Label::new(RichText::new(text).small().color(ui.visuals().weak_text_color())).sense(egui::Sense::click()))
         })
         .inner
     }
@@ -1007,7 +1021,7 @@ impl MagnetiteApp {
     fn lists_group(ui: &mut egui::Ui, st: &mut AppState, counts: &SidebarCounts, pal: &theme::Palette) -> egui::Rect {
         let caption = ui.horizontal(|ui| {
             ui.add_space(widgets::NAV_ICON_X);
-            let label = ui.add(egui::Label::new(RichText::new("Lists").font(theme::bold(12.0)).color(pal.muted)).sense(egui::Sense::click()));
+            let label = ui.add(egui::Label::new(RichText::new("Lists").small().color(pal.muted)).sense(egui::Sense::click()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let plus = icons::button(ui, Icon::Plus, false, "New list or folder");
                 egui::Popup::menu(&plus).show(|ui| {
@@ -1997,7 +2011,7 @@ impl eframe::App for MagnetiteApp {
 
         let integrated = self.st.integrated_title_bar;
         crate::chrome::resize_edges(&ctx, integrated);
-        let mut top = egui::Panel::top("top_bar");
+        let mut top = egui::Panel::top("top_bar").show_separator_line(false);
         top = if integrated {
             // As tall as a system title bar, with the window buttons flush right.
             let right = if cfg!(target_os = "macos") { 6 } else { 0 };
@@ -2130,11 +2144,13 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Search"));
     if ui.is_rect_visible(rect) {
-        let vis = ui.visuals();
-        let stroke = ui.style().interact(&resp).bg_stroke;
-        ui.painter().rect_filled(rect, theme::radius(), vis.extreme_bg_color);
-        ui.painter().rect_stroke(rect, theme::radius(), egui::Stroke::new(1.0, stroke.color), egui::StrokeKind::Inside);
-        let weak = vis.weak_text_color();
+        let c = theme::current(ui);
+        let hover = ui.ctx().animate_bool_responsive(resp.id.with("hover"), resp.hovered());
+        let focused = resp.has_focus() || resp.is_pointer_button_down_on();
+        let edge = if focused { c.accent } else { theme::mix(c.border, c.text, 0.16 * hover) };
+        let fill = theme::mix(c.field, c.text, 0.03 * hover);
+        ui.painter().rect(rect, theme::radius(), fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let weak = theme::mix(c.muted, c.text, 0.5 * hover);
         if width < 84.0 {
             icons::paint_sized(ui.painter(), rect.center(), Icon::Find, weak, 13.0);
             return resp.on_hover_text("Search");
@@ -2146,15 +2162,13 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
             (false, (false, true)) => "Search notes and commands",
             (false, _) => "Search tasks, notes and commands",
         };
-        let mut right = rect.right() - 7.0;
+        let mut right = rect.right() - 11.0;
         if width >= 148.0 && !keys.is_empty() {
-            let keys = ui.painter().layout_no_wrap(keys.to_owned(), egui::FontId::proportional(11.5), weak);
+            let keys = ui.painter().layout_no_wrap(keys.to_owned(), egui::TextStyle::Small.resolve(ui.style()), c.muted);
             if keys.size().x < width * 0.35 {
-                let size = keys.size() + egui::vec2(10.0, 4.0);
-                let key = egui::Rect::from_center_size(egui::pos2(right - size.x / 2.0, rect.center().y), size);
-                ui.painter().rect_filled(key, theme::radius() * 0.65, vis.widgets.inactive.weak_bg_fill);
-                ui.painter().galley(key.min + egui::vec2(5.0, 2.0), keys, weak);
-                right = key.left() - 6.0;
+                let key = egui::Align2::RIGHT_CENTER.anchor_size(egui::pos2(right, rect.center().y), keys.size());
+                ui.painter().galley(key.min, keys, c.muted);
+                right = key.left() - 10.0;
             }
         }
         let font = egui::FontId::proportional(13.0);

@@ -524,9 +524,47 @@ fn empty_message(sel: &Selection, new_task_keys: &str) -> (String, String) {
 // Shared painting helpers (also used by the detail panel)
 // ---------------------------------------------------------------------------
 
-/// Paint the round task checkbox: a ring in `ring` colour, filled with a
-/// check mark when `done`; a faint preview of the check on hover.
-pub fn paint_check_circle(painter: &egui::Painter, center: Pos2, radius: f32, ring: Color32, done: bool, hovered: bool) {
+/// Fade in the preview, then the check if this task stays under the pointer
+/// after completion. Only the hovered control needs animation state.
+fn check_progress(ctx: &egui::Context, id: egui::Id, done: bool) -> f32 {
+    #[derive(Clone, Copy)]
+    struct Hover {
+        id: egui::Id,
+        done: bool,
+        pass: u64,
+        since: f64,
+    }
+    let duration = ctx.global_style().animation_time;
+    if duration <= 0.0 {
+        return 1.0;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let (now, dt) = ctx.input(|i| (i.time, i.predicted_dt));
+    let since = ctx.data_mut(|data| {
+        let initial = Hover { id, done, pass, since: if done { f64::NEG_INFINITY } else { now } };
+        let hover = data.get_temp_mut_or(egui::Id::new("task_check_hover"), initial);
+        if hover.id != id || pass > hover.pass + 1 {
+            // A different task can take the same spot after completion.
+            *hover = initial;
+        } else if hover.done != done {
+            hover.done = done;
+            hover.since = now;
+        }
+        hover.pass = pass;
+        hover.since
+    });
+    let t = ((now - since) as f32 + dt) / duration;
+    if t < 1.0 {
+        ctx.request_repaint();
+        egui::emath::easing::cubic_out(t)
+    } else {
+        1.0
+    }
+}
+
+/// Paint the round task checkbox. Pass the ID of the hovered control for
+/// a preview, leaving the ring and the hit area stationary.
+pub fn paint_check_circle(painter: &egui::Painter, center: Pos2, radius: f32, ring: Color32, done: bool, hover: Option<egui::Id>) {
     let check = |color: Color32, width: f32| {
         let r = radius;
         let pts = vec![
@@ -536,15 +574,16 @@ pub fn paint_check_circle(painter: &egui::Painter, center: Pos2, radius: f32, ri
         ];
         painter.line(pts, Stroke::new(width, color));
     };
+    let strength = hover.map_or(1.0, |id| check_progress(painter.ctx(), id, done));
     if done {
         painter.circle_filled(center, radius, ring);
-        check(contrast_on(ring), 1.8);
+        check(contrast_on(ring).gamma_multiply(0.35 + 0.65 * strength), 1.8);
     } else {
-        if hovered {
-            painter.circle_filled(center, radius, ring.gamma_multiply(0.18));
-            check(ring.gamma_multiply(0.7), 1.5);
+        if hover.is_some() {
+            painter.circle_filled(center, radius, ring.gamma_multiply(0.18 * strength));
+            check(ring.gamma_multiply(0.7 * strength), 1.5);
         }
-        painter.circle_stroke(center, radius - 0.75, Stroke::new(if hovered { 2.0 } else { 1.5 }, ring));
+        painter.circle_stroke(center, radius - 0.75, Stroke::new(1.5, ring));
     }
 }
 
@@ -552,7 +591,7 @@ pub fn paint_check_circle(painter: &egui::Painter, center: Pos2, radius: f32, ri
 pub fn round_checkbox(ui: &mut egui::Ui, done: bool, ring: Color32, diameter: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(diameter, diameter), Sense::click());
     if ui.is_rect_visible(rect) {
-        paint_check_circle(ui.painter(), rect.center(), diameter * 0.42, ring, done, resp.hovered());
+        paint_check_circle(ui.painter(), rect.center(), diameter * 0.42, ring, done, resp.hovered().then_some(resp.id));
     }
     resp
 }
@@ -1218,7 +1257,7 @@ fn draw_task(
             }
         }
         let ring = widgets::priority_color(task.priority, pal);
-        paint_check_circle(&painter, pos2(rect.left() + CHECK_X, rect.center().y), CHECK_R, ring, done, check.hovered());
+        paint_check_circle(&painter, check_rect.center(), CHECK_R, ring, done, check.hovered().then_some(check.id));
 
         // Title (single line, ellipsized).
         let text_x = rect.left() + TEXT_X;
@@ -2046,6 +2085,27 @@ mod tests {
     fn contrast() {
         assert_eq!(contrast_on(Color32::WHITE), Color32::from_gray(20));
         assert_eq!(contrast_on(Color32::from_rgb(40, 40, 120)), Color32::WHITE);
+    }
+
+    #[test]
+    fn completion_feedback_stays_with_the_hovered_task_and_settles() {
+        let ctx = egui::Context::default();
+        let frame = |time, task, done| {
+            let mut strength = 0.0;
+            let _ = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                strength = check_progress(ui.ctx(), egui::Id::new(task), done);
+            });
+            strength
+        };
+        assert!((0.0..1.0).contains(&frame(0.0, 1, false)));
+        assert_eq!(frame(0.5, 1, false), 1.0);
+        assert!((0.0..1.0).contains(&frame(0.6, 1, true)));
+        assert_eq!(frame(0.61, 2, true), 1.0);
+        assert_eq!(frame(1.0, 2, true), 1.0);
+        assert!(!ctx.has_requested_repaint());
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        assert_eq!(frame(1.1, 2, false), 1.0);
+        assert_eq!(frame(1.2, 2, true), 1.0);
     }
 }
 

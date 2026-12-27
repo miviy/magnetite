@@ -1374,7 +1374,8 @@ fn paint_card(
     }
 
     let ring = if t.priority == Priority::None { v.pal.muted } else { widgets::priority_color(t.priority, &v.pal) };
-    paint_check(&p, rect.min + lay.check_center, CHECK_R, done, check_hot, ring, &v.pal);
+    let hover = check_hot.then(|| crate::split::id(("kanban_card", t.id)));
+    paint_check(&p, rect.min + lay.check_center, CHECK_R, done, hover, ring, &v.pal);
     p.galley(rect.min + lay.title_pos, lay.title.clone(), v.text);
 
     for m in meta {
@@ -1681,26 +1682,9 @@ pub(crate) fn single_line(painter: &Painter, s: String, font: FontId, color: Col
     painter.layout_job(job)
 }
 
-/// Round completion checkbox: a ring in `ring` colour, filled with a check
-/// mark when done; a faint preview of the check when hovered.
-pub(crate) fn paint_check(painter: &Painter, c: Pos2, r: f32, done: bool, hot: bool, ring: Color32, pal: &Palette) {
-    let mark = |color: Color32, width: f32| {
-        let a = pos2(c.x - r * 0.42, c.y + r * 0.02);
-        let b = pos2(c.x - r * 0.1, c.y + r * 0.36);
-        let d = pos2(c.x + r * 0.46, c.y - r * 0.34);
-        painter.line_segment([a, b], Stroke::new(width, color));
-        painter.line_segment([b, d], Stroke::new(width, color));
-    };
-    if done {
-        painter.circle_filled(c, r, pal.ok);
-        mark(Color32::WHITE, 1.6);
-    } else {
-        if hot {
-            painter.circle_filled(c, r, ring.gamma_multiply(0.18));
-            mark(ring, 1.4);
-        }
-        painter.circle_stroke(c, r - 0.5, Stroke::new(1.5, ring));
-    }
+/// Board and Matrix use the success colour for completed tasks.
+pub(crate) fn paint_check(painter: &Painter, c: Pos2, r: f32, done: bool, hover: Option<Id>, ring: Color32, pal: &Palette) {
+    views::list::paint_check_circle(painter, c, r, if done { pal.ok } else { ring }, done, hover);
 }
 
 // ---------------------------------------------------------------------------

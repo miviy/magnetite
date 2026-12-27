@@ -659,7 +659,7 @@ fn task_row(
             widgets::paint_item_bg(ui, rect.shrink2(vec2(0.0, 1.0)), selected, hovered && !dragging);
             let alpha = if dragging { 0.4 } else { 1.0 };
             let ring = widgets::priority_color(t.priority, pal).gamma_multiply(alpha);
-            paint_check_circle(painter, check_rect.center(), 7.5, ring, done, check.hovered());
+            paint_check_circle(painter, check_rect.center(), 7.5, ring, done, check.hovered().then_some(check.id));
             // Reserve the hover action's space even while it's hidden. Neither
             // the title's ellipsis nor the due date moves under the pointer.
             let mut right = action_rect.map_or(rect.right() - 8.0, |r| r.left() - 6.0);
@@ -1163,7 +1163,7 @@ fn card(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, d
             painter.rect(r, theme::radius(), fill.gamma_multiply(alpha), edge, StrokeKind::Inside);
             layout::accent_stripe(painter, r, widgets::list_color(&st.store, t.list).gamma_multiply(alpha));
             let ring = widgets::priority_color(t.priority, pal).gamma_multiply(alpha);
-            paint_check_circle(painter, ring_c, 6.0, ring, done, check.hovered());
+            paint_check_circle(painter, ring_c, 6.0, ring, done, check.hovered().then_some(check.id));
             let color = if done { pal.muted } else if overdue_plan { pal.warn } else { ui.visuals().text_color() }.gamma_multiply(alpha);
             let g = card_title(ui, t, r.width(), done, color);
             painter.galley(pos2(r.left() + 24.0, r.top() + 7.0), g, color);
@@ -1253,7 +1253,8 @@ fn chip(ui: &mut egui::Ui, st: &mut AppState, r: Rect, id: Id, day: NaiveDate, i
             if resp.hovered() && !dragging {
                 painter.rect_filled(r, theme::radius(), ui.visuals().widgets.hovered.weak_bg_fill);
             }
-            paint_check_circle(painter, ring_c, 4.8, widgets::priority_color(t.priority, pal).gamma_multiply(alpha), done, check.hovered());
+            let ring = widgets::priority_color(t.priority, pal).gamma_multiply(alpha);
+            paint_check_circle(painter, ring_c, 4.8, ring, done, check.hovered().then_some(check.id));
             if r.width() >= layout::TASK_LABEL_WIDTH {
                 let color = if done { pal.muted } else if day < st.today { pal.warn } else { ui.visuals().text_color() }.gamma_multiply(alpha);
                 let mut format = TextFormat::simple(FontId::proportional(12.0), color);

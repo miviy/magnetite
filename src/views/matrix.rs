@@ -734,7 +734,8 @@ fn paint_row(painter: &Painter, rect: Rect, v: &View, t: &Task, lay: &RowLayout,
     }
     let ring = if t.priority == Priority::None { v.pal.muted } else { widgets::priority_color(t.priority, &v.pal) };
     let cy = rect.center().y;
-    kanban::paint_check(&p, pos2(rect.left() + ROW_PAD_X + CHECK_R, cy), CHECK_R, t.is_done(), check_hot, ring, &v.pal);
+    let hover = check_hot.then(|| crate::split::id(("matrix_row", t.id)));
+    kanban::paint_check(&p, pos2(rect.left() + ROW_PAD_X + CHECK_R, cy), CHECK_R, t.is_done(), hover, ring, &v.pal);
     if let Some((x, c)) = lay.dot {
         p.circle_filled(pos2(rect.left() + x, cy), 3.0, c);
     }

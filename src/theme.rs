@@ -443,7 +443,7 @@ pub fn card_radius() -> f32 {
 }
 
 pub fn window_radius() -> f32 {
-    radius() * 2.0
+    radius() * 1.75
 }
 
 /// Keep the same inset when changing sections or opening a detail pane.
@@ -505,7 +505,7 @@ pub fn apply(ctx: &egui::Context, settings: &Settings) {
             let (animation, scroll) = if settings.reduce_motion {
                 (0.0, egui::style::ScrollAnimation::none())
             } else {
-                (egui::Style::default().animation_time, egui::style::ScrollAnimation::default())
+                (0.12, egui::style::ScrollAnimation::default())
             };
             style.animation_time = animation;
             style.scroll_animation = scroll;
@@ -570,8 +570,8 @@ fn visuals(c: &Colors, dark: bool, corners: f32) -> Visuals {
     v.error_fg_color = c.danger;
     v.weak_text_color = Some(c.muted);
     v.slider_trailing_fill = true;
-    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 34 }) };
-    v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if dark { 90 } else { 26 }) };
+    v.window_shadow = egui::Shadow { offset: [0, 7], blur: 24, spread: 0, color: Color32::from_black_alpha(if dark { 98 } else { 32 }) };
+    v.popup_shadow = egui::Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(if dark { 85 } else { 24 }) };
 
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = c.surface;
@@ -581,19 +581,19 @@ fn visuals(c: &Colors, dark: bool, corners: f32) -> Visuals {
     w.inactive.bg_fill = tint(if dark { 0.16 } else { 0.12 });
     w.inactive.weak_bg_fill = tint(if dark { 0.065 } else { 0.045 });
     w.inactive.bg_stroke = Stroke::new(1.0, c.border);
-    w.inactive.fg_stroke = Stroke::new(1.0, c.text);
+    w.inactive.fg_stroke = Stroke::new(1.25, c.text);
     w.hovered.bg_fill = tint(if dark { 0.2 } else { 0.16 });
-    w.hovered.weak_bg_fill = tint(if dark { 0.11 } else { 0.075 });
-    w.hovered.bg_stroke = Stroke::new(1.0, mix(c.border, c.text, 0.22));
-    w.hovered.fg_stroke = Stroke::new(1.5, strong);
+    w.hovered.weak_bg_fill = tint(if dark { 0.09 } else { 0.07 });
+    w.hovered.bg_stroke = Stroke::new(1.0, mix(c.border, c.text, 0.14));
+    w.hovered.fg_stroke = Stroke::new(1.25, strong);
     w.active.bg_fill = tint(if dark { 0.24 } else { 0.2 });
     w.active.weak_bg_fill = tint(if dark { 0.15 } else { 0.11 });
     w.active.bg_stroke = Stroke::new(1.0, c.accent);
-    w.active.fg_stroke = Stroke::new(2.0, strong);
+    w.active.fg_stroke = Stroke::new(1.25, strong);
     w.open.bg_fill = tint(if dark { 0.14 } else { 0.1 });
     w.open.weak_bg_fill = tint(if dark { 0.1 } else { 0.07 });
     w.open.bg_stroke = Stroke::new(1.0, c.border);
-    w.open.fg_stroke = Stroke::new(1.0, c.text);
+    w.open.fg_stroke = Stroke::new(1.25, c.text);
     for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
         state.corner_radius = round(corners);
         // Hovering doesn't grow a widget, so nothing beside it moves.
@@ -700,6 +700,35 @@ mod tests {
             assert_eq!(t.dark, luma(t.colors.base) < 128.0, "{}", t.id);
         }
         assert!(find(DEFAULT_LIGHT, false).is_some() && find(DEFAULT_DARK, true).is_some());
+    }
+
+    #[test]
+    fn default_themes_keep_small_labels_and_accents_readable() {
+        for t in &THEMES[..2] {
+            let c = t.colors;
+            assert_eq!(palettes::hex(t.accents[0].1), c.accent);
+            for background in [c.base, c.sidebar, c.surface, c.field] {
+                for (ink, minimum) in [(c.text, 80.0), (c.muted, 50.0), (c.accent, 55.0)] {
+                    let contrast = crate::widgets::text_contrast(ink, background).abs();
+                    assert!(contrast >= minimum, "{} {ink:?} on {background:?} has contrast {contrast}", t.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn widget_states_keep_their_shape() {
+        for t in &THEMES[..2] {
+            for corners in [0.0, 6.0, 12.0] {
+                let w = visuals(&t.colors, t.dark, corners).widgets;
+                for state in [w.inactive, w.hovered, w.active, w.open] {
+                    assert_eq!(state.expansion, 0.0);
+                    assert_eq!(state.corner_radius, CornerRadius::same(corners as u8));
+                    assert_eq!(state.fg_stroke.width, w.inactive.fg_stroke.width);
+                    assert_eq!(state.bg_stroke.width, w.inactive.bg_stroke.width);
+                }
+            }
+        }
     }
 
     #[test]

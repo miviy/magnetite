@@ -88,10 +88,10 @@ pub const THEMES: &[Theme] = &[
         name: "Magnetite Light",
         dark: false,
         credit: "",
-        colors: colors(0xffffff, 0xf6f6f8, 0xffffff, 0xffffff, 0xe3e3e9, 0x232329, 0x656571, 0x5649cf, 0x167449, 0x925600, 0xc33440)
+        colors: colors(0xfafaf9, 0xf1f1ef, 0xffffff, 0xffffff, 0xdfdfdd, 0x252628, 0x5f636a, 0x4b5eab, 0x167449, 0x925600, 0xbb3541)
             .code(0x7a3bc2, 0x1a7a48, 0xb0500f, 0x2a5cc4, 0x0c7680, 0x6f6f7c),
         accents: &[
-            ("Iris", 0x5649cf),
+            ("Iris", 0x4b5eab),
             ("Blue", 0x3b6ae3),
             ("Teal", 0x158a86),
             ("Green", 0x2f8a4e),
@@ -108,10 +108,10 @@ pub const THEMES: &[Theme] = &[
         name: "Magnetite Dark",
         dark: true,
         credit: "",
-        colors: colors(0x1b1b1e, 0x141416, 0x242427, 0x232326, 0x353539, 0xededf0, 0xa5a5b0, 0xafa6ff, 0x74d6ad, 0xf1b762, 0xff858d)
+        colors: colors(0x1d1e20, 0x161719, 0x27282b, 0x252629, 0x343538, 0xe8e8e7, 0xadafb6, 0xa6b8ed, 0x7bd1ab, 0xeeb96f, 0xf58e92)
             .code(0xc3a3ff, 0x8ed8a4, 0xf2a977, 0x82b1ff, 0x68cfd6, 0x8e8e9b),
         accents: &[
-            ("Iris", 0xafa6ff),
+            ("Iris", 0xa6b8ed),
             ("Blue", 0x7391f5),
             ("Teal", 0x3fb6b2),
             ("Green", 0x5cbf7e),
