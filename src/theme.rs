@@ -704,11 +704,21 @@ mod tests {
 
     #[test]
     fn default_themes_keep_small_labels_and_accents_readable() {
+        // Check WCAG contrast for normal text as well as perceptual contrast.
+        // The default palette tokens are opaque, and egui::Rgba is linear.
+        let luminance = |color| {
+            let c = egui::Rgba::from(color);
+            0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+        };
         for t in &THEMES[..2] {
             let c = t.colors;
             assert_eq!(palettes::hex(t.accents[0].1), c.accent);
             for background in [c.base, c.sidebar, c.surface, c.field] {
+                let bg = luminance(background);
                 for (ink, minimum) in [(c.text, 80.0), (c.muted, 50.0), (c.accent, 55.0)] {
+                    let fg = luminance(ink);
+                    let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                    assert!(ratio >= 4.5, "{} {ink:?} on {background:?} has WCAG contrast {ratio}", t.name);
                     let contrast = crate::widgets::text_contrast(ink, background).abs();
                     assert!(contrast >= minimum, "{} {ink:?} on {background:?} has contrast {contrast}", t.name);
                 }
