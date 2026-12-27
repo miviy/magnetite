@@ -184,17 +184,30 @@ impl Formatted {
             }
             Reply::Nothing | Reply::Done => {
                 self.want_focus |= !outside;
+                let later = std::mem::take(&mut edit.form.later);
                 // One only looked at stays as the note has it.
                 if edit.form.existing && !edit.was.0.trim().is_empty() && edit.was.1 == edit.form.own_line && !edit.form.changed(&edit.was.0) {
-                    return;
+                    return self.type_on(ui, cx, later);
                 }
                 let tex = if edit.form.changed(&edit.was.0) { &edit.form.tex } else { &edit.was.0 };
                 if !self.write_equation(cx, edit.place.clone(), tex, edit.form.own_line) {
                     // What was written stays, to be made shorter.
                     self.want_focus = false;
+                    edit.form.later = later;
                     self.equation = Some(edit);
+                } else {
+                    self.type_on(ui, cx, later);
                 }
             }
+        }
+    }
+
+    /// What was typed right after the Enter that closed the form goes in the
+    /// note, in the next frame.
+    fn type_on(&mut self, ui: &egui::Ui, cx: &Cx, later: Vec<Event>) {
+        if !later.is_empty() {
+            self.deferred.extend(later);
+            ui.memory_mut(|m| m.request_focus(self.focus_id(cx.base)));
         }
     }
 
@@ -393,6 +406,35 @@ mod tests {
         h.typed(r"\pi");
         h.typed("r");
         assert!(form(&mut h).in_source && form(&mut h).tex.contains(r"\pir"), "{}", form(&mut h).tex);
+    }
+
+    /// Keys that come in one frame do what they do one by one.
+    #[test]
+    fn keys_in_one_frame_all_count() {
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let text = |s: &str| Event::Text(s.into());
+        let mut h = H::new("Then $x$ holds.");
+        h.click_at(over(&h, FieldKey::body(0)));
+        h.frame(Vec::new());
+        // What is selected is written over, by LaTeX too.
+        h.key(Modifiers::COMMAND, Key::A);
+        h.frame(vec![text(r"\pi"), key(Key::Backspace), Event::Paste("si".into())]);
+        h.frame(Vec::new());
+        assert_eq!(form(&mut h).tex, r"\psi");
+        h.key(Modifiers::NONE, Key::Escape);
+        h.frame(Vec::new());
+        for (typed, note) in [("", "Then $x$! holds."), ("2", "Then $x2$!! holds.")] {
+            h.click_at(over(&h, FieldKey::body(0)));
+            h.frame(Vec::new());
+            let mut events = vec![key(Key::End), key(Key::Enter), text("!")];
+            if !typed.is_empty() {
+                events.insert(1, text(typed));
+            }
+            h.frame(events);
+            h.frame(Vec::new());
+            h.frame(Vec::new());
+            assert_eq!(h.note.text, note);
+        }
     }
 
     #[test]

@@ -289,3 +289,63 @@ fn long_ones_stay_quick() {
     }
     assert!(start.elapsed() < std::time::Duration::from_secs(4), "{:?}", start.elapsed());
 }
+
+/// What is empty now was a source too: going on from it leaves nothing to redo.
+#[test]
+fn latex_written_after_an_undo_stays() {
+    let mut t = T::new("").keys("x<undo>");
+    t.tex = "y".into();
+    assert!(t.caret.follow(&mut t.tex));
+    t = t.keys("<redo>");
+    assert_eq!(t.tex, "y");
+    assert_eq!(t.keys("<undo>").tex, "");
+}
+
+#[test]
+fn words_are_pasted_as_they_are() {
+    let paste = |from: &str, text: &str| {
+        let mut t = T::new(from);
+        t.caret.paste(&mut t.tex, text);
+        t.shown()
+    };
+    assert_eq!(paste(r"\text{a|}", " cost $5\n"), r"\text{a cost \$5 |}");
+    // Copied from words, it is written as there already.
+    let mut t = T::new(r"\text{|a\$\&b}").keys("<R><R><R>");
+    let copied = t.caret.copied().unwrap().to_owned();
+    assert_eq!(copied, r"a\$\&");
+    assert!(t.caret.cut(&mut t.tex));
+    t.caret.paste(&mut t.tex, &copied);
+    assert_eq!(t.shown(), r"\text{a\$\&|b}");
+    assert_eq!(paste(r"\text{|}", r"C:\x"), r"\text{C:\\x|}");
+    // Too long: nothing changes, and at once.
+    let started = std::time::Instant::now();
+    assert_eq!(paste(r"\text{|}", &"$".repeat(1 << 20)), r"\text{|}");
+    assert!(started.elapsed().as_secs() < 2);
+}
+
+#[test]
+fn a_cell_divided_by_over_is_one_cell() {
+    for (over, at) in [(r"a|\over b", 1), (r"a\over b|", 2), (r"a\choose |b", 3), (r"|a\atop b", 4)] {
+        check(&format!(r"\begin{{matrix}}{over}&c\\d&e\end{{matrix}}"), "<-row>", r"\begin{matrix}|d&e\end{matrix}");
+        assert_eq!(T::new(&format!("{over}&c")).caret.table(), Some(false), "{at}");
+    }
+    check(r"\begin{matrix}a|\over b&c\\d&e\end{matrix}", "<+col>", r"\begin{matrix}a\over b & |{}&c\\d & {}&e\end{matrix}");
+}
+
+/// A last `\\` starts no row that shows, and none is written after it.
+#[test]
+fn an_empty_last_line_is_no_row() {
+    let t = T::new(r"\begin{matrix}a|&b\\c&d\\\end{matrix}").keys("<+col>");
+    assert_eq!(t.tex, r"\begin{matrix}a & {}&b\\c & {}&d\\\end{matrix}");
+}
+
+/// A click in an equation in a line of text finds the same places as one on
+/// its own line.
+#[test]
+fn places_are_the_same_in_a_line_of_text() {
+    for source in SAMPLES {
+        let whole = braced(source);
+        let at = |display| equation(&whole, display, &mut |_| 0.6).unwrap().1.iter().map(|s| s.at).collect::<Vec<_>>();
+        assert_eq!(at(true), at(false), "{source}");
+    }
+}
