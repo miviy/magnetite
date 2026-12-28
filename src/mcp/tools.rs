@@ -738,6 +738,9 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
     } else if offset > 0 && offset >= page.total {
         out.push_str("(End of agenda)\n");
     }
+    if see_tasks {
+        out.push_str(&planning::unread(cx));
+    }
     if undated > 0 {
         out.push_str(&format!("({undated} open tasks have no date: tasks list)\n"));
     }
@@ -771,10 +774,11 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
                 t.status = Status::Todo;
             }
             let id = cx.store.insert_task(t);
+            // Before it is done, so that the day keeps it as done there.
+            planning::set(cx, a, id)?;
             if done {
                 cx.store.set_status(id, Status::Done);
             }
-            planning::set(cx, a, id)?;
             let t = cx.store.task(id).ok_or("The task vanished")?;
             Ok(format!("Added {}", task_line(cx, t, true)))
         }
@@ -800,12 +804,12 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
             if let Some(to) = to {
                 cx.store.move_task(id, to);
             }
+            planning::set(cx, a, id)?;
             let mut note = String::new();
             if status != orig.status && cx.store.set_status(id, status) {
                 let next = cx.store.task(id).and_then(|t| t.due).map(day).unwrap_or_default();
                 note = format!(" (repeats: next due {next})");
             }
-            planning::set(cx, a, id)?;
             let t = cx.store.task(id).ok_or("The task vanished")?;
             Ok(format!("Updated {}{note}", task_line(cx, t, true)))
         }
@@ -2855,6 +2859,17 @@ mod tests {
         assert_eq!(w.call("tasks", json!({"action": "update", "id": ids[0], "plan": "today"})), Err("broken".into()));
         w.plan_problem = None;
 
+        // Done and planned in one go is done on that day.
+        w.ok("tasks", json!({"action": "add", "title": "Gym", "due": "today", "repeat": "every day"}));
+        let gym = w.task("Gym").id;
+        w.ok("tasks", json!({"action": "update", "id": gym, "status": "done", "plan": "today"}));
+        assert!(w.ok("tasks", json!({"action": "list", "plan": "mon..fri"})).contains("Wed 2026-12-09: done #"));
+        assert!(w.call("tasks", json!({"action": "update", "id": gym, "plan": "today 14:00"})).unwrap_err().contains("without a time"));
+        w.plan_problem = Some("broken".into());
+        assert!(w.ok("agenda", json!({})).contains("(What is planned isn't shown: broken)"));
+        assert!(w.ok("calendar", json!({"action": "free"})).contains("isn't shown"));
+        w.plan_problem = None;
+
         // It is 08:00 on Wednesday the 9th.
         w.ok("calendar", json!({"action": "add", "items": [
             {"title": "Class", "start": "2026-12-09 09:00", "end": "10:00"},
@@ -2862,6 +2877,9 @@ mod tests {
             {"title": "Trip", "start": "2026-12-10"},
             {"title": "Night", "start": "2026-12-10 21:00", "end": "2026-12-11 09:00"},
         ]}));
+        // An imported mark takes no time.
+        let noon = at(2026, 12, 10, 12, 0);
+        w.events.insert(Event::new(w.events.writable_default(), "Mark", noon, noon));
         let free = w.ok("calendar", json!({"action": "free", "days": 3}));
         assert!(free.contains("Wed 2026-12-09: 08:00-09:00 (1 h), 11:15-22:00 (10 h 45 min) \u{b7} 2 tasks planned\n"), "{free}");
         assert!(free.contains("Thu 2026-12-10: 08:00-21:00 (13 h) \u{b7} all day: Trip\n"), "{free}");
