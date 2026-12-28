@@ -99,7 +99,7 @@ fn one(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
             };
             let version = &versions[find(&versions, name)?].item;
             if !restoring {
-                return Ok(format!("As it was on {}:\n{}\n", name.trim(), tools::event_line_on(&st.events, version, version.start, false, true)));
+                return Ok(format!("As it was on {}:\n{}", name.trim(), tools::event_detail(&st.events, version)));
             }
             allow(st, Perm::CalendarChange)?;
             st.event_history.restore(&mut st.events, id, version).map_err(|e| failed(&e))?;
@@ -120,6 +120,10 @@ fn gone(what: &str, id: Id) -> String {
 
 fn unread(e: &std::io::Error) -> String {
     format!("The earlier versions can't be read: {e}")
+}
+
+fn no_trash(e: &dyn std::fmt::Display) -> String {
+    format!("The trash can't be read: {e}")
 }
 
 fn failed(e: &std::io::Error) -> String {
@@ -188,8 +192,8 @@ fn with_cx<R>(st: &mut AppState, look: impl FnOnce(&Cx) -> R) -> R {
 
 fn in_trash(st: &mut AppState, bin: Bin, a: &Args) -> Outcome {
     let wanted = query(a)?;
-    let all = trash::entries(st);
-    let found: Vec<&Entry> = all.iter().filter(|e| e.key.bin == bin && wanted(&format!("{} {}", e.name, e.was_in))).collect();
+    let all = trash::listed(st, bin).map_err(|e| no_trash(&e))?;
+    let found: Vec<&Entry> = all.iter().filter(|e| wanted(&format!("{} {}", e.name, e.was_in))).collect();
     let rows = found.iter().map(|e| {
         let place = e.place().replace("  \u{b7}  ", " \u{b7} ");
         let place = if place.is_empty() { place } else { format!(" \u{b7} {place}") };
@@ -204,7 +208,7 @@ pub fn notes_in_trash(st: &mut AppState, a: &Args) -> Outcome {
         return Err("version needs path".into());
     }
     let wanted = query(a)?;
-    let items: Vec<(String, String)> = st.notes.trash_items().into_iter().filter(|(_, was)| wanted(was)).collect();
+    let items: Vec<(String, String)> = st.notes.read_trash().map_err(|e| no_trash(&e))?.into_iter().filter(|(_, was)| wanted(was)).collect();
     let rows = items.iter().map(|(name, was)| (name.clone(), was.clone(), crate::notes::store::trash_deleted_at(name)));
     trashed(items.len(), rows, a)
 }
@@ -232,7 +236,7 @@ pub fn restore_note(st: &mut AppState, a: &Args) -> Outcome {
     if a.str("path")?.is_some() {
         return Err("Give trash alone: it goes back where it was".into());
     }
-    if !st.notes.trash_items().iter().any(|(n, _)| n == name) {
+    if !st.notes.read_trash().map_err(|e| no_trash(&e))?.iter().any(|(n, _)| n == name) {
         return Err(NO_KEY.into());
     }
     let keep_links = Perm::NotesChange.allowed(&st.settings.mcp);
@@ -244,32 +248,17 @@ pub fn restore_note(st: &mut AppState, a: &Args) -> Outcome {
 pub fn note_versions(cx: &mut Cx, a: &Args) -> Outcome {
     let rel = tools::resolve_note(cx.notes, a.need_str("path")?)?;
     let versions = cx.notes.versions(&rel).map_err(|e| unread(&e))?;
-    let offset = a.count("offset", 0, usize::MAX >> 1)?;
     if let Some(name) = a.str("version")? {
         let version = versions.iter().find(|v| note_version(v) == name.trim()).ok_or_else(|| no_version(&rel, name))?;
         let text = cx.notes.version_text(&rel, version).map_err(|e| unread(&e))?;
-        let limit = a.limit(tools::READ_LINES, tools::READ_LINES)?;
-        let total = text.lines().count();
-        let mut out = format!("{rel} as it was on {}, {total} lines\n", name.trim());
-        let (mut shown, mut room) = (0, tools::READ_CHARS);
-        for line in text.lines().skip(offset).take(limit) {
-            let size = line.chars().count() + 1;
-            if size > room && shown > 0 {
-                break;
-            }
-            out.extend(line.chars().take(tools::READ_CHARS));
-            out.push('\n');
-            room = room.saturating_sub(size);
-            shown += 1;
-        }
-        if offset + shown < total {
-            out.push_str(&format!("(more: offset={})\n", offset + shown));
-        }
-        return Ok(out);
+        let (page, _) = tools::read_page(&format!("{rel} as it was on {}", name.trim()), &text, a)?;
+        // `write` needs the version of the note as it is now, not this one's.
+        return Ok(page.replacen(&format!(", version {}", tools::version_of(&text)), "", 1));
     }
     if a.str("query")?.is_some() {
         return Err("query looks through the trash, without path".into());
     }
+    let offset = a.count("offset", 0, usize::MAX >> 1)?;
     if versions.is_empty() {
         return Ok(format!("{rel} has no earlier versions\n"));
     }
@@ -410,7 +399,8 @@ mod tests {
         let event = id(&w.ok("calendar", json!({"action": "add", "title": "Practice", "start": "2030-01-02 10:00", "notes": "Bring the good racket and two bottles of water"})));
         w.ok("calendar", json!({"action": "update", "id": event, "start": "2030-01-03 10:00", "notes": ""}));
         let version = newest(&w.ok("calendar", json!({"action": "history", "id": event})));
-        assert!(w.ok("calendar", json!({"action": "history", "id": event, "version": version})).contains("2030-01-02 10:00"));
+        let was = w.ok("calendar", json!({"action": "history", "id": event, "version": version}));
+        assert!(was.contains("2030-01-02 10:00-11:00 Practice") && was.contains("\nnotes:\nBring the good racket"), "{was}");
         w.ok("calendar", json!({"action": "restore", "id": event, "version": version}));
         assert!(w.ok("calendar", json!({"action": "list", "query": "racket"})).contains("2030-01-02"));
         for bad in [
@@ -434,8 +424,8 @@ mod tests {
         let list = w.ok("notes", json!({"action": "history", "path": "Essay"}));
         assert!(list.starts_with("1 earlier versions of School/Essay.md, newest first:\n") && list.contains(": 2 lines, # Essay"), "{list}");
         let version = newest(&list);
-        assert!(w.ok("notes", json!({"action": "history", "path": "Essay", "version": version})).ends_with("2 lines\n# Essay\nThe first draft of it, with a lot to say\n"));
-        assert_eq!(w.ok("notes", json!({"action": "history", "path": "Essay", "version": version, "limit": 1})).lines().last(), Some("(more: offset=1)"));
+        assert!(w.ok("notes", json!({"action": "history", "path": "Essay", "version": version})).ends_with("(2 lines)\n# Essay\nThe first draft of it, with a lot to say\n"));
+        assert_eq!(w.ok("notes", json!({"action": "history", "path": "Essay", "version": version, "limit": 1})).lines().last(), Some("(more: offset=2)"));
         w.ok("notes", json!({"action": "restore", "path": "Essay", "version": version}));
         assert!(file("School/Essay.md").unwrap().contains("first draft"));
         assert!(w.err("notes", json!({"action": "restore", "path": "Essay", "version": "../../x"})).contains("No version"));
@@ -457,15 +447,41 @@ mod tests {
         let task = id(&w.ok("tasks", json!({"action": "add", "title": "Lab"})));
         w.ok("tasks", json!({"action": "delete", "id": task}));
         let mut st = AppState::new(Storage::new(w.0.clone()));
+        let inbox = st.store.inbox_id();
+        let mine = st.store.add_task(inbox, "Mine");
+        st.store.delete_task(mine); // Not saved yet.
         st.open_note = Some(st.notes.open("Essay.md").unwrap());
         let version = newest(&run_in_app(&mut st, "notes", &json!({"action": "history", "path": "Essay"})).unwrap());
         run_in_app(&mut st, "notes", &json!({"action": "restore", "path": "Essay", "version": version})).unwrap();
         assert!(st.open_note.as_ref().unwrap().text.contains("first draft"));
-        let key = keys(&run_in_app(&mut st, "tasks", &json!({"action": "history"})).unwrap()).remove(0);
+        let key = keys(&run_in_app(&mut st, "tasks", &json!({"action": "history", "query": "lab"})).unwrap()).remove(0);
         run_in_app(&mut st, "tasks", &json!({"action": "restore", "trash": key})).unwrap();
         assert!(st.store.tasks.iter().any(|t| t.title == "Lab") && !st.store.dirty);
-        assert!(st.toasts.iter().any(|t| t.text.starts_with("Assistant: Restored \u{201c}Lab\u{201d} to Inbox")));
-        assert_eq!(run_in_app(&mut st, "tasks", &json!({"action": "history"})).unwrap(), "No things in the trash\n");
+        // Undo is for what the call deleted, not for what the user did.
+        assert!(st.toasts.iter().any(|t| t.text.starts_with("Assistant: Restored \u{201c}Lab\u{201d} to Inbox") && t.undo.is_empty()));
+        assert_eq!(keys(&run_in_app(&mut st, "tasks", &json!({"action": "history"})).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn a_trash_that_cannot_be_read_is_not_an_empty_one() {
+        let w = World::new("unread");
+        let task = id(&w.ok("tasks", json!({"action": "add", "title": "Lab"})));
+        w.ok("tasks", json!({"action": "delete", "id": task}));
+        let file = w.0.join(crate::storage::TASKS_DIR).join("trash.jsonl");
+        let bytes = std::fs::read(&file).unwrap();
+        let mut st = AppState::new(Storage::new(w.0.clone()));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap(); // Opens, but doesn't read.
+        for _ in 0..2 {
+            assert!(run_in_app(&mut st, "tasks", &json!({"action": "history"})).unwrap_err().contains("can't be read"));
+        }
+        run_in_app(&mut st, "calendar", &json!({"action": "history"})).unwrap();
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(keys(&run_in_app(&mut st, "tasks", &json!({"action": "history"})).unwrap()).len(), 1);
+        // The notes have a trash of their own.
+        std::fs::write(w.0.join("Notes database/.trash"), "").unwrap();
+        assert!(run_in_app(&mut st, "notes", &json!({"action": "history"})).unwrap_err().contains("can't be read"));
     }
 
     #[test]

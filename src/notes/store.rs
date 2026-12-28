@@ -1112,8 +1112,16 @@ impl NoteStore {
 
     /// Items currently in the trash: (trash file name, original rel path).
     pub fn trash_items(&self) -> Vec<(String, String)> {
-        let Ok(trash_root) = self.abs(TRASH_DIR) else { return Vec::new() };
-        let Ok(names) = trash_names(&trash_root) else { return Vec::new() };
+        self.read_trash().unwrap_or_default()
+    }
+
+    /// [`Self::trash_items`], or why the trash can't be read.
+    pub fn read_trash(&self) -> io::Result<Vec<(String, String)>> {
+        let trash_root = self.abs(TRASH_DIR)?;
+        let names = match trash_names(&trash_root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            names => names?,
+        };
         let stems: HashSet<&str> = names.iter().filter_map(|n| assets_owner(n)).collect();
         let mut v: Vec<(String, String)> = names
             .iter()
@@ -1131,7 +1139,7 @@ impl NoteStore {
             .collect();
         // Newest first; those without a time, last.
         v.sort_by_cached_key(|(name, _)| std::cmp::Reverse((trash_deleted_at(name), name.clone())));
-        v
+        Ok(v)
     }
 
     /// The items to delete because they have been in the trash for `days`

@@ -229,6 +229,8 @@ pub struct Trash {
     seen: [u32; 2],
     /// Last automatic check and the limit then.
     check: Option<(NaiveDateTime, u32)>,
+    /// The files that couldn't be read then.
+    unread: Vec<(Bin, String)>,
     /// A failed automatic deletion, or a file that can't be read, was
     /// reported (once is enough).
     failed: bool,
@@ -319,7 +321,7 @@ fn refresh(st: &mut AppState) {
     if st.trash.entries.is_some() && st.trash.seen == now {
         return;
     }
-    let (mut entries, mut leftover, mut failed) = (Vec::new(), Vec::new(), None);
+    let (mut entries, mut leftover, mut failed) = (Vec::new(), Vec::new(), Vec::new());
     for (bin, queue) in queues(st) {
         let mut live = Live::default();
         let mut seen = HashSet::new();
@@ -336,7 +338,7 @@ fn refresh(st: &mut AppState) {
             }
         });
         if let Err(e) = read {
-            failed = Some(e);
+            failed.push((bin, e.to_string()));
         }
         entries.extend(queue.added.iter().filter(|r| seen.insert(r.key)).map(|r| Entry::of(bin, r)));
     }
@@ -347,16 +349,29 @@ fn refresh(st: &mut AppState) {
     }
     st.trash.entries = Some(Rc::new(entries));
     st.trash.seen = now;
-    if let Some(e) = failed.filter(|_| !std::mem::replace(&mut st.trash.failed, true)) {
+    st.trash.unread = failed;
+    if let Some((_, e)) = st.trash.unread.first().cloned().filter(|_| !std::mem::replace(&mut st.trash.failed, true)) {
         st.toast_err(format!("Could not read the trash: {e}"));
     }
 }
 
 /// The deleted tasks, lists, events and calendars, newest first: also those
 /// of a section that is turned off ([`Bin::on`]).
-pub(crate) fn entries(st: &mut AppState) -> Rc<Vec<Entry>> {
+fn entries(st: &mut AppState) -> Rc<Vec<Entry>> {
     refresh(st);
     st.trash.entries.clone().unwrap_or_default()
+}
+
+/// What was deleted of `bin`, newest first, or why its file can't be read.
+pub(crate) fn listed(st: &mut AppState, bin: Bin) -> Result<Vec<Entry>, String> {
+    if !st.trash.unread.is_empty() {
+        st.trash.entries = None; // It may be readable by now.
+    }
+    let entries = entries(st);
+    match st.trash.unread.iter().find(|(b, _)| *b == bin) {
+        Some((_, e)) => Err(e.clone()),
+        None => Ok(entries.iter().filter(|e| e.key.bin == bin).cloned().collect()),
+    }
 }
 
 /// How many items the Trash shows, notes included.

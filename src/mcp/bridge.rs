@@ -457,7 +457,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     st.validate_selection();
     // A note that moved takes task links and naming records along.
     // What a deletion took away, for its Undo.
-    let deleted = crate::trash::deleted_since(st, before);
+    let deleted = if action(args) == "restore" { Vec::new() } else { crate::trash::deleted_since(st, before) };
     if outcome.is_ok() && writes && (matches!(tool, "tasks" | "calendar") || st.store.dirty) {
         // On disk before the assistant hears it worked. A failed save stays
         // queued, and the window keeps retrying it.
