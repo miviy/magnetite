@@ -762,6 +762,9 @@ call runs.
   that lead to the part. `Target::find` tries the whole path as a note first, since a name may hold a `#`.
   Changes to a note's text go through `change_part`, so each works on a part too. The version of
   a part leaves out the blank lines that end it, as its read does.
+* **Plan and free time (`planning.rs`).** Tasks take `plan`, a day, and `Cx::plan` is rolled back with the
+  tasks. It is saved after them, since an entry points to its task. With the window closed an
+  unreadable `plan.json` is left alone: `Cx::plan_problem` refuses calls that need it.
 * A tasks or calendar call that
   returns an error restores the task and event stores, so the window never keeps half a change.
   That covers memory only: a note call can leave a folder it made, and a later save can still

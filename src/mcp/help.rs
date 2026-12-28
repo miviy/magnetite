@@ -16,6 +16,8 @@ More fields of add and update:
   ticked with "[x] name" or unticked with "[ ] name": {"action":"update","id":12,"merge":true,"subtasks":["[x] Outline"]}
 - important: true or false. estimate: minutes, 0 = none.
 - hide_until: a day; the task stays out of Today until then. "" clears it.
+- plan: a day; puts it in that day of the Plan view, last. "" takes it off. Due dates stay as they are.
+  With items the order you give is the order of the day. list with plan="today" or "mon..fri" shows a plan.
 - note: path of the note that belongs to it. "" takes it off.
 - folder: a folder of the task's list, "" = none; list "List/Folder" puts it in both. due "" clears the date.
 update with status done moves a repeating task on to its next date. get shows one task in full.
@@ -31,6 +33,8 @@ More fields of add and update:
 - until: the last day of a repeating event, such as the end of term. "" = no end.
 - alert: minutes before the start; -1 = none.
 - url: a meeting or course link.
+free lists the gaps between events: from, days, minutes (at least, default 30), between "09:00-21:00".
+To plan a day: look at agenda and free, then tasks update with plan, or add events for fixed times.
 list starts today unless from says another day.
 Repeats: "every day", "every 2 weeks", "every mon and wed", "weekdays", "every month", "every year".
 update with date changes only the occurrence on that day, which becomes an event of its own; without, the whole series.
