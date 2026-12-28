@@ -63,7 +63,7 @@ use crate::state::{AppState, Confirm, ConfirmAction};
 mod linking;
 pub(crate) use linking::{linked_into, links_after, links_before};
 mod manage;
-pub(crate) use manage::{make_folder, move_into, name_of, note_links, rename_item, send_to_trash, OpError};
+pub(crate) use manage::{make_folder, move_into, name_of, note_links, rename_item, send_to_trash, set_kind, OpError};
 use crate::theme::{self, Palette};
 use crate::widgets::actions_menu;
 

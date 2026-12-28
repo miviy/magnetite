@@ -71,7 +71,7 @@ pub(crate) fn make_folder(st: &mut AppState, parent: &str, name: &str, kind: Opt
 /// Show the folder at `rel` as a notebook or as a plain folder. Links by
 /// name prefer their own notebook, so those that would now lead to another
 /// note are rewritten, as after a move.
-pub(super) fn set_kind(st: &mut AppState, rel: &str, kind: FolderKind) {
+pub(crate) fn set_kind(st: &mut AppState, rel: &str, kind: FolderKind) {
     links_before(st);
     st.notes.set_kind(rel, kind);
     links_after(st, &[(rel.to_owned(), rel.to_owned())], &[]);

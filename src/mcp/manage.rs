@@ -1,4 +1,4 @@
-//! The notes actions that rename, move or trash files, and the one that
+//! The notes actions that rename, move, organize or trash files, and the one that
 //! lists a note's links. They run on the app's whole state through the
 //! sidebar's own operations (`notes::ui::manage`), so links in other notes
 //! follow a note that moves, exactly as when the user moves it. In the
@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use crate::notes::order::FolderKind;
 use crate::notes::store::{parent_rel, sanitize_component, MAX_DEPTH};
 use crate::notes::ui::{self as notes_ui, OpError};
 use crate::state::AppState;
@@ -19,7 +20,7 @@ const MAX_LINKS: usize = 100;
 
 /// Whether the call is one of these actions (else it runs in `tools`).
 pub fn handles(tool: &str, args: &Value) -> bool {
-    tool == "notes" && matches!(args.get("action").and_then(Value::as_str), Some("links" | "move" | "delete"))
+    tool == "notes" && matches!(args.get("action").and_then(Value::as_str), Some("links" | "move" | "delete" | "organize"))
 }
 
 /// Run one of these actions. What the operation told the user (links
@@ -34,6 +35,7 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
     let outcome = match action {
         "move" => move_item(st, &a),
         "delete" => delete(st, &a),
+        "organize" => organize(st, &a),
         _ => links(st, &a),
     };
     st.report_history_warning();
@@ -124,30 +126,16 @@ fn kind(st: &AppState, rel: &str) -> &'static str {
     if is_folder(st, rel) { "folder " } else { "" }
 }
 
-/// `to` is the item's new path: a folder (made as needed) and a name.
-fn move_item(st: &mut AppState, a: &Args) -> Outcome {
-    let rel = resolve_item(st, a.need_str("path")?)?;
-    let folder_item = is_folder(st, &rel);
-    let current = notes_ui::name_of(st, &rel).unwrap_or_default();
-    let to = a.need_str("to")?.trim().trim_start_matches('/');
-    // "Folder/" keeps the name as it is.
-    let (folder, typed) = match to.strip_suffix('/') {
-        Some(folder) => (folder, None),
-        None => to.rsplit_once('/').map_or(("", Some(to)), |(folder, name)| (folder, Some(name))),
-    };
-    // A note keeps its format: its own extension typed out is dropped, once.
-    let clean = match typed {
-        None => Some(current.clone()),
-        Some(name) if folder_item => sanitize_component(name.trim()),
-        Some(name) => sanitize_component(notes_ui::without_own_ext(name.trim(), &rel)),
-    }
-    .ok_or("to needs a name, like Folder/Name")?;
+/// A folder to make: the one it goes in, its name, and its path.
+type Missing = (String, String, String);
+
+/// Where `folder` is, as it exists already (in any case, spelled as on disk)
+/// or as it will be made, and what has to be made for it.
+fn find_folders(st: &AppState, folder: &str) -> Result<(String, Vec<Missing>), String> {
     let parts: Vec<&str> = folder.split('/').filter(|p| !p.trim().is_empty()).collect();
     if parts.len() >= MAX_DEPTH {
         return Err("Folders would be nested too deeply".into());
     }
-    // Each folder as it exists already (in any case, spelled as on disk), or
-    // as it will be made.
     let mut dest = String::new();
     let mut missing = Vec::new();
     for part in parts {
@@ -170,6 +158,106 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
         }
         dest = path;
     }
+    Ok((dest, missing))
+}
+
+/// Make them, the last one as `kind`.
+fn make_folders(st: &mut AppState, missing: Vec<Missing>, kind: Option<FolderKind>) -> Result<(), String> {
+    let last = missing.len().saturating_sub(1);
+    for (i, (parent, name, path)) in missing.into_iter().enumerate() {
+        // As the sidebar makes one: folder links it would take over keep their place.
+        let made = notes_ui::make_folder(st, &parent, &name, kind.filter(|_| i == last)).map_err(|e| format!("Couldn't make the folder {name}: {}", e.message()))?;
+        if made != path {
+            // Another name than planned (something took it meanwhile): leave nothing behind.
+            if let Ok(abs) = st.notes.abs(&made) {
+                let _ = std::fs::remove_dir(abs);
+            }
+            return Err(format!("Something named {path} is already there; pick another folder"));
+        }
+    }
+    Ok(())
+}
+
+/// Make a folder, or change how a folder or note is shown.
+fn organize(st: &mut AppState, a: &Args) -> Outcome {
+    let path = a.need_str("path")?.trim();
+    let kind = match a.str("kind")?.map(str::trim) {
+        None => None,
+        Some(k) if k.eq_ignore_ascii_case("notebook") => Some(FolderKind::Notebook),
+        Some(k) if k.eq_ignore_ascii_case("folder") => Some(FolderKind::Folder),
+        Some(_) => return Err("kind must be notebook or folder".into()),
+    };
+    let (pin, star) = (a.bool("pin")?, a.bool("star")?);
+    let marks = pin.is_some() || star.is_some();
+    let rel = match resolve_item(st, path) {
+        Ok(rel) => rel,
+        Err(e) if !path.ends_with('/') => return Err(format!("{e} End path with / to make a folder.")),
+        Err(e) => {
+            let (dest, missing) = find_folders(st, path.trim_matches('/'))?;
+            if missing.is_empty() {
+                return Err(e); // Two that differ only in case, say.
+            }
+            if marks {
+                return Err(FOR_NOTES.into());
+            }
+            make_folders(st, missing, kind)?;
+            return Ok(format!("Made the folder {dest}/"));
+        }
+    };
+    let folder = is_folder(st, &rel);
+    if folder && marks {
+        return Err(FOR_NOTES.into());
+    }
+    if !folder && kind.is_some() {
+        return Err("kind is for folders".into());
+    }
+    if !marks && kind.is_none() {
+        return if folder { Ok(format!("The folder {rel}/ is there already")) } else { Err("Say pin or star, true or false".into()) };
+    }
+    access::require(&st.settings.mcp, access::Perm::NotesChange).map_err(|r| r.message())?;
+    if let Some(kind) = kind {
+        notes_ui::set_kind(st, &rel, kind);
+        return Ok(format!("{rel}/ is now a {}", kind.id()));
+    }
+    let mut done = Vec::new();
+    if let Some(on) = pin {
+        st.notes.set_pinned(&rel, on);
+        if st.notes.marks.is_pinned(&rel) != on {
+            return Err(format!("Couldn't pin {rel}: too many notes are pinned"));
+        }
+        done.push(if on { "pinned" } else { "not pinned" });
+    }
+    if let Some(on) = star {
+        st.notes.set_starred(&rel, on);
+        if st.notes.marks.is_starred(&rel) != on {
+            return Err(format!("Couldn't star {rel}: too many notes are starred"));
+        }
+        done.push(if on { "starred" } else { "not starred" });
+    }
+    Ok(format!("{rel} is now {}", done.join(" and ")))
+}
+
+const FOR_NOTES: &str = "pin and star are for notes, not folders";
+
+/// `to` is the item's new path: a folder (made as needed) and a name.
+fn move_item(st: &mut AppState, a: &Args) -> Outcome {
+    let rel = resolve_item(st, a.need_str("path")?)?;
+    let folder_item = is_folder(st, &rel);
+    let current = notes_ui::name_of(st, &rel).unwrap_or_default();
+    let to = a.need_str("to")?.trim().trim_start_matches('/');
+    // "Folder/" keeps the name as it is.
+    let (folder, typed) = match to.strip_suffix('/') {
+        Some(folder) => (folder, None),
+        None => to.rsplit_once('/').map_or(("", Some(to)), |(folder, name)| (folder, Some(name))),
+    };
+    // A note keeps its format: its own extension typed out is dropped, once.
+    let clean = match typed {
+        None => Some(current.clone()),
+        Some(name) if folder_item => sanitize_component(name.trim()),
+        Some(name) => sanitize_component(notes_ui::without_own_ext(name.trim(), &rel)),
+    }
+    .ok_or("to needs a name, like Folder/Name")?;
+    let (dest, missing) = find_folders(st, folder)?;
     if dest == rel || crate::notes::ui::is_within(&dest, &rel) {
         return Err("A folder can't go inside itself".into());
     }
@@ -201,17 +289,7 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     if !move_first && taken(st, &at(parent_rel(&rel), &clean)) {
         return Err(format!("Something named {} is already there; pick another name", at(&dest, &current)));
     }
-    for (parent, name, path) in missing {
-        // As the sidebar makes one: folder links it would take over keep their place.
-        let made = notes_ui::make_folder(st, &parent, &name, None).map_err(|e| format!("Couldn't make the folder {name}: {}", e.message()))?;
-        if made != path {
-            // Another name than planned (something took it meanwhile): leave nothing behind.
-            if let Ok(abs) = st.notes.abs(&made) {
-                let _ = std::fs::remove_dir(abs);
-            }
-            return Err(format!("Something named {path} is already there; pick another folder"));
-        }
-    }
+    make_folders(st, missing, None)?;
     st.notes.scan();
     let mut now = rel.clone();
     let steps: [bool; 2] = if move_first { [true, false] } else { [false, true] };

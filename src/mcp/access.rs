@@ -18,9 +18,9 @@ use crate::model::McpSettings;
 pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > AI assistants). Nothing was read or changed.";
 
 /// The actions of each tool, as their schemas list them.
-pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists", "help"];
-pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "outline", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "draw", "move", "delete", "help"];
-pub const EVENT_ACTIONS: &[&str] = &["list", "free", "add", "update", "delete", "help"];
+pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists", "organize", "help"];
+pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "outline", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "draw", "move", "organize", "delete", "help"];
+pub const EVENT_ACTIONS: &[&str] = &["list", "free", "add", "update", "delete", "organize", "help"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -112,17 +112,17 @@ impl Perm {
         use Perm::*;
         match self {
             TasksRead => "List and search tasks and lists, and see them in the agenda.",
-            TasksAdd => "Add new tasks.",
-            TasksChange => "Edit, complete, reschedule and move tasks. Earlier versions are kept in the task history.",
-            TasksDelete => "Move tasks to the trash. You can restore them from the Trash.",
+            TasksAdd => "Add new tasks, lists and folders.",
+            TasksChange => "Edit, complete, reschedule and move tasks, and rename and color lists and tags. Earlier versions are kept in the task history.",
+            TasksDelete => "Move tasks and lists to the trash, and remove folders and tags. You can restore tasks and lists from the Trash.",
             CalendarRead => "List and search events, and see them in the agenda.",
-            CalendarAdd => "Add new events.",
-            CalendarChange => "Edit and move events. Earlier versions are kept in the event history.",
-            CalendarDelete => "Move events to the trash, where you can restore them, or delete one day of a repeating event.",
+            CalendarAdd => "Add new events and calendars.",
+            CalendarChange => "Edit and move events, and rename, color and hide calendars. Earlier versions are kept in the event history.",
+            CalendarDelete => "Move events and calendars to the trash, where you can restore them, or delete one day of a repeating event.",
             NotesRead => "List, search and read notes, and see what links to them.",
             NotesPictures => "Send the pictures in a note along when an assistant reads it. Only pictures in the notes folder and in the picture folders.",
-            NotesAdd => "Create notes, add text at the end of a note, draw diagrams, and add pictures from the picture folders.",
-            NotesChange => "Replace a note's text, edit part of it, or add a link to another note. Replaced text stays in the note's history.",
+            NotesAdd => "Create notes and folders, add text at the end of a note, draw diagrams, and add pictures from the picture folders.",
+            NotesChange => "Replace a note's text, edit part of it, add a link to another note, or pin and star notes. Replaced text stays in the note's history.",
             NotesMove => "Rename and move notes and folders. Links to them in other notes are updated, as when you move them.",
             NotesDelete => "Move notes and folders to the trash. You can restore them from the Trash.",
         }
@@ -201,21 +201,22 @@ impl Perm {
 }
 
 /// The permission an action needs, or `None` for one Magnetite doesn't
-/// know (which is refused).
+/// know (which is refused). `organize` needs more for what is there already
+/// (`organize.rs`, `manage.rs`).
 pub fn needs(tool: &str, action: &str) -> Option<Perm> {
     use Perm::*;
     Some(match (tool, action) {
         ("tasks", "list" | "get" | "lists" | "help") => TasksRead,
-        ("tasks", "add") => TasksAdd,
+        ("tasks", "add" | "organize") => TasksAdd,
         ("tasks", "update") => TasksChange,
         ("tasks", "delete") => TasksDelete,
         ("calendar", "list" | "free" | "help") => CalendarRead,
-        ("calendar", "add") => CalendarAdd,
+        ("calendar", "add" | "organize") => CalendarAdd,
         ("calendar", "update") => CalendarChange,
         ("calendar", "delete") => CalendarDelete,
         ("notes", "list" | "search" | "read" | "outline" | "links" | "help") => NotesRead,
         ("notes", "find_pictures") => NotesPictures,
-        ("notes", "create" | "append" | "add_picture" | "draw") => NotesAdd,
+        ("notes", "create" | "append" | "add_picture" | "draw" | "organize") => NotesAdd,
         ("notes", "write" | "edit" | "link") => NotesChange,
         ("notes", "move") => NotesMove,
         ("notes", "delete") => NotesDelete,
@@ -281,6 +282,14 @@ pub fn check(s: &McpSettings, tool: &str, args: &Value) -> Result<(), Refused> {
         Some(_) => Ok(()),
         None => Err(Refused::Invalid(format!("Unknown action \u{201c}{action}\u{201d}. Actions: {}", actions.join(", ")))),
     }
+}
+
+/// Whether the user allows `perm`, for what a call turns out to do.
+pub fn require(s: &McpSettings, perm: Perm) -> Result<(), Refused> {
+    if !s.enabled {
+        return Err(Refused::Off);
+    }
+    if perm.allowed(s) { Ok(()) } else { Err(Refused::Denied(perm.doing())) }
 }
 
 /// Assistants allowed in, with every permission on, for tests of what the

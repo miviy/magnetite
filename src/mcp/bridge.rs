@@ -349,8 +349,12 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
             path.and_then(|p| Target::find(&st.notes, p).ok())
         };
         let named = if manage {
-            let rel = manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?)?;
-            Some(Target { rel, under: String::new() })
+            match manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?) {
+                Ok(rel) => Some(Target { rel, under: String::new() }),
+                // A folder to make.
+                Err(_) if action(&args) == "organize" => None,
+                Err(e) => return Err(e),
+            }
         } else {
             existing(&args, st)
         };
@@ -428,12 +432,18 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         // Show the new text now, and new notes in the tree.
         crate::notes::ui::outside_change(st);
     }
-    if st.selected_task.is_some_and(|id| st.store.task(id).is_none()) {
-        st.selected_task = None;
+    let organized = writes && outcome.is_ok() && action(args) == "organize";
+    if organized && tool == "tasks" {
+        for (from, to) in super::organize::tags_changed(args) {
+            crate::views::tags::follow(st, &from, to.as_deref());
+        }
     }
-    if st.selected_event.is_some_and(|r| st.events.event(r.id).is_none()) {
-        st.selected_event = None;
+    if organized && tool == "notes" && !st.save_note_places() {
+        if let Ok(text) = outcome.as_mut() {
+            text.push_str("\nChanged in Magnetite but not saved to disk yet; Magnetite keeps trying. Don't repeat the change.");
+        }
     }
+    st.validate_selection();
     // A note that moved takes task links and naming records along.
     // What a deletion took away, for its Undo.
     let deleted = crate::trash::deleted_since(st, before);
@@ -450,7 +460,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         // Say what changed, with an undo when an event or task is gone.
         // Ids are for the assistant; the window never shows them.
         let first = text.lines().next().unwrap_or_default();
-        let first = match first.split_once(" #") {
+        let first = match first.split_once(" #").filter(|_| !organized) {
             Some((verb, rest)) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
                 format!("{verb} {}", rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start())
             }
@@ -674,7 +684,7 @@ fn drawn(root: &Path, tool: &str, args: &Value) -> Result<Option<Value>, Outcome
 }
 
 #[cfg(test)]
-fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
+pub(super) fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
     run_all(root, tool, args).0
 }
 
@@ -841,6 +851,10 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     let (note_marks, marks_err) = storage.peek_note_marks();
     let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order, note_marks);
     let mut said: Vec<String> = order_err.into_iter().chain(marks_err).collect();
+    if action(args) == "organize" && !said.is_empty() {
+        // Saving would replace the file that can't be read.
+        return Err(format!("{}\nNothing was changed.", said.join("\n")));
+    }
     let mut outcome = manage::call(&mut st, args);
     // Task links to the notes, and naming records, moved with them.
     if st.store.dirty {
@@ -856,10 +870,10 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     }
     // So are their places in the sidebar kept, and which are notebooks.
     if let Err(e) = st.storage.save_note_order(&mut st.notes.order) {
-        said.push(format!("The notes moved, but Magnetite couldn't save their places in the sidebar ({e})."));
+        said.push(format!("The change is made, but Magnetite couldn't save the notes' places in the sidebar ({e})."));
     }
     if let Err(e) = st.storage.save_note_marks(&mut st.notes.marks) {
-        said.push(format!("The notes moved, but Magnetite couldn't save which are pinned and starred ({e})."));
+        said.push(format!("The change is made, but Magnetite couldn't save which are pinned and starred ({e})."));
     }
     let text = match outcome.as_mut() {
         Ok(text) | Err(text) => text,

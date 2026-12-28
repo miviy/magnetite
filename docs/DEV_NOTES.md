@@ -765,6 +765,10 @@ call runs.
 * **Plan and free time (`planning.rs`).** Tasks take `plan`, a day, and `Cx::plan` is rolled back with the
   tasks. It is saved after them, since an entry points to its task. With the window closed an
   unreadable `plan.json` is left alone: `Cx::plan_problem` refuses calls that need it.
+* **Organizing (`organize.rs`, notes in `manage.rs`).** One action per tool makes what isn't there and
+  changes what is. `access::check` asks only for the add permission, since what else is needed depends on
+  what is there: every change to something that exists calls `access::require` first. Removing takes
+  `remove=true` alone, and a folder that isn't found is an error, so it never widens to its list.
 * A tasks or calendar call that
   returns an error restores the task and event stores, so the window never keeps half a change.
   That covers memory only: a note call can leave a folder it made, and a later save can still

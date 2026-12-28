@@ -23,6 +23,14 @@ More fields of add and update:
 update with status done moves a repeating task on to its next date. get shows one task in full.
 list shows open tasks unless show says done or all, and with tags those that have all of them.
 A due time is written into due: "2026-05-04 17:00" or "fri 5pm".
+
+organize makes and arranges what tasks are kept in. What isn't there yet is made:
+- list "School" or "School/Homework" (a folder in the list School); group "Uni" puts the list in that group of the
+  sidebar, "" takes it out; color is #rrggbb or blue, green, red, yellow, purple, teal, orange, lime, pink, grey
+- group alone is the group itself; tag is a tag that tasks have
+- rename gives any of them another name (a tag renamed to one in use joins it)
+- remove=true: a list goes to the trash with its tasks; a folder, group or tag goes and its tasks stay
+  {"action":"organize","group":"Uni","items":["Physics",{"list":"History","color":"red"}]}
 "##;
 
 const EVENTS: &str = r##"
@@ -38,6 +46,8 @@ To plan a day: look at agenda and free, then tasks update with plan, or add even
 list starts today unless from says another day.
 Repeats: "every day", "every 2 weeks", "every mon and wed", "weekdays", "every month", "every year".
 update with date changes only the occurrence on that day, which becomes an event of its own; without, the whole series.
+organize makes a calendar that isn't there yet, or changes one: calendar, rename, color (#rrggbb or blue, green, red,
+yellow, purple, teal, orange, lime, pink, grey), visible. remove=true moves it to the trash with its events.
 "##;
 
 const NOTES: &str = r##"
@@ -58,6 +68,8 @@ link writes a link to `to` around find, or at the end; add_picture too goes at t
 Part of a note: path "Essay#Sources" is the heading Sources and all under it ("Essay#Part 1#Sources" when there are several).
 It works for read, write, append, edit, link, add_picture and draw; append then adds at the end of that part. write without
 a heading in text keeps the heading, and with empty text removes the part. to "Essay#Sources" links to the heading.
+organize with path "School/Physics/" makes the folders that aren't there; kind is notebook or folder. With the path of a
+note, pin and star are true or false. Folders are renamed and moved with move, and deleted with delete.
 outline lists the headings of a note. search with a note as path lists its lines with any of the words. read also takes offset
 and limit in lines.
 "##;
