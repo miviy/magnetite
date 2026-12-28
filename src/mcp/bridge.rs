@@ -520,6 +520,13 @@ fn action(args: &Value) -> &str {
 // In the server
 // ---------------------------------------------------------------------------
 
+/// Put a call on the list in Settings, while the user keeps one.
+pub fn note_call(root: &Path, who: &str, tool: &str, args: &Value, outcome: &Outcome) {
+    if read_settings(&Storage::new(root.to_path_buf())).is_ok_and(|s| s.mcp.enabled && s.mcp.activity) {
+        super::activity::note(root, who, tool, args, outcome);
+    }
+}
+
 /// Run a call for the data folder at `root`: through the window when it is
 /// open, else directly on the files.
 pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {

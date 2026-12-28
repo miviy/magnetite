@@ -968,6 +968,8 @@ pub struct McpSettings {
     pub notes_change: bool,
     pub notes_move: bool,
     pub notes_delete: bool,
+    /// Keep a list of what assistants did (`mcp::activity`).
+    pub activity: bool,
 }
 
 impl Default for McpSettings {
@@ -998,6 +1000,7 @@ impl Default for McpSettings {
             notes_move: false,
             // To the trash, but a folder takes everything in it along.
             notes_delete: false,
+            activity: true,
         }
     }
 }

@@ -7,6 +7,7 @@
 //! [`access`] is what the user lets assistants do (Settings > AI assistants).
 
 pub mod access;
+pub mod activity;
 mod manage;
 pub mod bridge;
 mod draw;
@@ -28,5 +29,10 @@ pub fn run(root: &Path) -> std::io::Result<()> {
     bridge::may_serve(root).map_err(std::io::Error::other)?;
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    server::serve(stdin, stdout.lock(), &|| bridge::tool_list(root), &mut |tool, args| bridge::run_all(root, tool, args))
+    let client = std::cell::RefCell::new(String::new());
+    server::serve(stdin, stdout.lock(), &|| bridge::tool_list(root), &|name| client.replace(name.to_owned()).clear(), &mut |tool, args| {
+        let answer = bridge::run_all(root, tool, args);
+        bridge::note_call(root, &client.borrow(), tool, args, &answer.0);
+        answer
+    })
 }
