@@ -17,6 +17,7 @@ use crate::model::{self, Id, SortBy, TaskPlace, ThemeChoice, ViewMode, LIST_COLO
 use crate::state::{AppState, Confirm, ConfirmAction, NameDialog, Section, Selection, Smart, ToastKind};
 use crate::storage::Storage;
 use crate::icons::{self, Icon};
+use crate::textbox::TextBox;
 use crate::theme;
 use crate::views::{self, DragTask};
 use crate::customize::{LayoutItem, TaskNav};
@@ -1592,7 +1593,7 @@ impl MagnetiteApp {
         };
         if new_task || (wants_detail && !detail_page) {
             egui::Panel::right(crate::split::id("detail"))
-                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(theme::PANEL_PAD))
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin { right: theme::PANEL_PAD - theme::SCROLL_ROOM, ..theme::PANEL_PAD.into() }))
                 .resizable(true)
                 .default_size(if event_open { 340.0 } else { 360.0 })
                 .size_range(280.0..=(remaining - 350.0).min(640.0))
@@ -1606,7 +1607,7 @@ impl MagnetiteApp {
         let inset = if st.section == Section::Notes || own_inset { 16 } else { theme::page_inset(width) };
         let bottom = if st.section == Section::Notes || ui.available_height() < 480.0 { 8 } else { 16 };
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin { left: inset, right: inset, top: 8, bottom }))
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin { left: inset, right: if detail_page { inset - theme::SCROLL_ROOM } else { inset }, top: 8, bottom }))
             .show(ui, |ui| {
                 if detail_page { detail(ui, st); } else { Self::central(ui, st); }
             });
@@ -1703,8 +1704,7 @@ impl MagnetiteApp {
                 ui.set_width((ctx.content_rect().width() - 56.0).clamp(120.0, 350.0));
                 ui.label(RichText::new(title).font(theme::bold(18.0)));
                 ui.add_space(6.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Name")
-                    .margin(egui::Margin::symmetric(9, 7)).desired_width(f32::INFINITY));
+                let r = ui.add(TextBox::new(egui::TextEdit::singleline(&mut text).hint_text("Name").desired_width(f32::INFINITY)));
                 if !r.has_focus() && !r.lost_focus() {
                     r.request_focus();
                 }
@@ -1856,7 +1856,7 @@ impl MagnetiteApp {
     fn show_save_warnings(&mut self, ctx: &egui::Context) {
         self.collect_save_warnings();
         if self.save_warnings.is_empty() { return; }
-        egui::Modal::new(egui::Id::new("save warnings")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::new("save warnings")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.heading("Check your saved files");
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
@@ -2133,9 +2133,7 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
         let c = theme::current(ui);
         let hover = ui.ctx().animate_bool_responsive(resp.id.with("hover"), resp.hovered());
         let focused = resp.has_focus() || resp.is_pointer_button_down_on();
-        let edge = if focused { c.accent } else { theme::mix(c.border, c.text, 0.16 * hover) };
-        let fill = theme::mix(c.field, c.text, 0.03 * hover);
-        ui.painter().rect(rect, theme::radius(), fill, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        ui.painter().add(crate::textbox::shape(ui, rect, focused, resp.hovered(), theme::radius()));
         let weak = theme::mix(c.muted, c.text, 0.5 * hover);
         if width < 84.0 {
             icons::paint_sized(ui.painter(), rect.center(), Icon::Find, weak, 13.0);

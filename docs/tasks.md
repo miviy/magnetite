@@ -6,6 +6,8 @@ Lists, due dates, tags, reminders and planning. Press Ctrl+N (Cmd+N on a Mac) an
 
 Type `Essay fri 5pm !high #english every week` in the quick-add bar. It reads everyday phrases such as `hw due tomorrow night at 8`, `quiz Mon, Nov 30, 11:59 PM` or `remind me to call the library friday`, colours the words it understood, and shows each detail below the box. Click a detail to keep its words in the title instead.
 
+While you're in the box, the buttons under it (**Date**, **Time**, **Priority**, **Repeat** and **Tag**) add what is missing. Each one types the words for you, so you also see what you could have typed.
+
 The task's details open beside your tasks as you type, so you can set its priority, schedule, subtasks and more before or after pressing Enter. Turn this off with **Settings > Tasks > Show details for new tasks**.
 
 Monthly repeats advance from the previous due date. For example, January 31 becomes February 28 in a non-leap year, then March 28.

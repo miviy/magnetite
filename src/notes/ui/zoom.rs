@@ -184,7 +184,7 @@ fn menu(ui: &mut egui::Ui, now: f32, whose: &str) -> Option<f32> {
         let range = ZOOM.start() * 100.0..=ZOOM.end() * 100.0;
         // Typed digits count once the number is done: "1" of "150" is no zoom.
         let field = egui::DragValue::new(&mut percent).range(range).fixed_decimals(0).suffix("%").update_while_editing(false);
-        if ui.add(field).changed() {
+        if ui.add(crate::textbox::Number(field)).changed() {
             chosen = Some(whole_percent(percent / 100.0));
         }
     });

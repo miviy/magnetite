@@ -4,6 +4,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use eframe::egui::{self, Color32, RichText};
 
 use crate::model::{Priority, Task, TaskStore};
+use crate::textbox;
 use crate::theme::{self, Palette};
 
 /// Inset content from the edges of a modal, independently of popup menus.
@@ -876,12 +877,12 @@ pub fn search_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32
 pub fn search_field_as(ui: &mut egui::Ui, id: Option<egui::Id>, text: &mut String, hint: &str, width: f32) -> egui::Response {
     let mut edit = egui::TextEdit::singleline(text)
         .hint_text(hint)
-        .desired_width(width)
-        .margin(egui::Margin { left: 30, right: 8, top: 5, bottom: 5 });
+        .desired_width(width);
     if let Some(id) = id {
         edit = edit.id(id);
     }
-    let resp = ui.add(edit);
+    let room = egui::Margin { left: 30, right: 8, ..textbox::margin(ui) };
+    let resp = ui.add(textbox::TextBox::new(edit).margin(room));
     let color = ui.visuals().weak_text_color();
     let c = egui::pos2(resp.rect.left() + 15.0, resp.rect.center().y);
     crate::icons::paint_sized(ui.painter(), c, crate::icons::Icon::Find, color, 13.0);

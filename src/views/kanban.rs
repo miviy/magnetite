@@ -35,6 +35,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use crate::icons::{self, Icon};
 use crate::model::{Id as TaskId, List, Priority, SortBy, Status, Task, TaskDetails, TaskPlace, TaskStore};
 use crate::state::{priority_rank, AppState, Selection, Smart};
+use crate::textbox::TextBox;
 use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
 use crate::widgets;
@@ -1071,10 +1072,10 @@ fn add_field(ui: &mut egui::Ui, v: &View, col: &Column, bs: &mut BoardUi, out: &
         .horizontal(|ui| {
             let w = (ui.available_width() - 18.0 - ui.spacing().item_spacing.x).max(40.0);
             let r = ui.add(
-                egui::TextEdit::singleline(&mut bs.add_text)
+                TextBox::new(egui::TextEdit::singleline(&mut bs.add_text)
                     .id(field_id)
                     .hint_text(format!("Add to {}\u{2026}", col.title))
-                    .desired_width(w),
+                    .desired_width(w)),
             );
             let close = icons::small_button(ui, Icon::Close, v.pal.muted, "Close (Esc)").clicked();
             (r, close)

@@ -39,6 +39,7 @@ use crate::icons::{self, Icon};
 use crate::model::{self, Id, Task};
 use crate::plan::{self, Span};
 use crate::state::{AppState, Selection, Smart};
+use crate::textbox::TextBox;
 use crate::theme::{self, Palette};
 use crate::widgets;
 
@@ -915,7 +916,7 @@ fn add_field(ui: &mut egui::Ui, st: &AppState, field: &mut Field, id: EId, day: 
         });
     }
     let before = field.text.clone();
-    let te = ui.add(egui::TextEdit::singleline(&mut field.text).id(id).hint_text(hint).desired_width(f32::INFINITY));
+    let te = ui.add(TextBox::new(egui::TextEdit::singleline(&mut field.text).id(id).hint_text(hint).desired_width(f32::INFINITY)));
     if field.text != before {
         field.pick = None;
         found = suggestions(st, &field.text, day);

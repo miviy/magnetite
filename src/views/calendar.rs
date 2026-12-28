@@ -34,6 +34,7 @@ use chrono::NaiveDateTime;
 use crate::icons::{self, Icon};
 use crate::model::{self, Id, Recurrence, Task};
 use crate::state::{priority_rank, AppState, Selection, Smart};
+use crate::textbox::TextBox;
 use crate::theme::{self, Palette};
 use crate::views::{self, DragTask};
 use crate::widgets;
@@ -1474,8 +1475,8 @@ fn day_panel(
         }
         // A fixed id: adding a task can open its details, which moves this panel
         // under the grid, and the field has to keep the cursor for the next one.
-        let field = egui::TextEdit::singleline(&mut cs.panel_text).id(crate::split::id(DAY_FIELD_ID)).margin(egui::Margin::symmetric(8, 5));
-        let te = ui.add(field.hint_text(hint).desired_width(f32::INFINITY));
+        let field = egui::TextEdit::singleline(&mut cs.panel_text).id(crate::split::id(DAY_FIELD_ID));
+        let te = ui.add(TextBox::new(field.hint_text(hint).desired_width(f32::INFINITY)));
         let tip = if cs.planner {
             "Press Enter to add. A time like \u{201c}2pm\u{201d} or \u{201c}9\u{2013}10:15am\u{201d} sets when it happens; without one it lasts all day."
         } else {
@@ -1855,7 +1856,7 @@ fn quick_add_popup(ctx: &egui::Context, st: &mut AppState, cs: &mut CalState, pa
                 ui.set_width(250.0);
                 ui.label(RichText::new(format!("New task for {}", qa.day.format("%A, %b %-d"))).small().color(pal.muted));
                 let te = ui.add(
-                    egui::TextEdit::singleline(&mut qa.text).hint_text("Task title (e.g. \u{201c}Lab report 2pm\u{201d})").desired_width(f32::INFINITY),
+                    TextBox::new(egui::TextEdit::singleline(&mut qa.text).hint_text("Task title (e.g. \u{201c}Lab report 2pm\u{201d})").desired_width(f32::INFINITY)),
                 );
                 if qa.fresh {
                     te.request_focus();

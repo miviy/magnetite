@@ -123,12 +123,12 @@ impl NewTask {
         self.task != self.typed
     }
 
-    /// `parsed` without the details that were replaced by hand, so the chips
-    /// under the box show only words that still count.
-    fn still_typed(&self, parsed: &Parsed) -> Parsed {
+    /// `detail` was set in the panel, whatever the text says. Tags aren't one
+    /// detail but many: see `still_typed`.
+    pub(super) fn set_by_hand(&self, detail: Detail) -> bool {
         let (mine, was) = (&self.task, &self.typed);
         let due_changed = (mine.due, mine.due_time) != (was.due, was.due_time);
-        let replaced = |detail: Detail| match detail {
+        match detail {
             Detail::List => mine.place() != was.place(),
             Detail::Due => mine.due != was.due,
             Detail::Time => mine.due_time != was.due_time,
@@ -138,7 +138,17 @@ impl NewTask {
             Detail::Repeat => mine.recurrence != was.recurrence,
             Detail::Estimate => mine.estimate_min != was.estimate_min,
             Detail::Reminder => due_changed || mine.no_reminder || mine.reminder != was.reminder,
+            Detail::Tag(_) => false,
+        }
+    }
+
+    /// `parsed` without the details that were replaced by hand, so the chips
+    /// under the box show only words that still count.
+    fn still_typed(&self, parsed: &Parsed) -> Parsed {
+        let mine = &self.task;
+        let replaced = |detail: Detail| match detail {
             Detail::Tag(i) => !parsed.tags.get(i).is_some_and(|tag| has_tag(&mine.tags, tag)),
+            detail => self.set_by_hand(detail),
         };
         let mut p = parsed.clone();
         p.tags.retain(|tag| has_tag(&mine.tags, tag));

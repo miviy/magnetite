@@ -2,6 +2,7 @@
 //! to character indices only when handing the selection back to TextEdit.
 use crate::icons::{self, Icon};
 use crate::notes::{images::links::Edit, markdown, store::hash_str};
+use crate::textbox::TextBox;
 use eframe::egui::{self, Key};
 use std::ops::Range;
 
@@ -141,11 +142,10 @@ impl FindBar {
                 ui.add_space(8.0);
             }
             ui.add(
-                egui::TextEdit::singleline(&mut self.replacement)
+                TextBox::new(egui::TextEdit::singleline(&mut self.replacement)
                     .id_salt("replace_in_note")
                     .hint_text("Replace with")
-                    .margin(egui::Margin::symmetric(10, 5))
-                    .desired_width(field_width),
+                    .desired_width(field_width)),
             );
             replace = ui
                 .add_enabled(n > 0, egui::Button::new("Replace"))
