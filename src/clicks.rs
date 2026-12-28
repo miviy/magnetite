@@ -68,9 +68,10 @@ impl Clicks {
         self.0.extend(events.into_iter().map(|e| (input.time, e)));
         let end = self.0.iter().position(|(_, e)| matches!(e, Event::PointerButton { .. })).unwrap_or(self.0.len());
         input.events = paste.into_iter().chain(self.0.drain(..end).map(|(_, e)| e)).collect();
-        for (time, _) in &mut self.0 {
-            // Time never goes back.
-            *time = input.time.or(*time);
+        if let Some(&(time, _)) = self.0.first() {
+            // Time stands still until the press takes place, when it came:
+            // it never goes back, and clicks stay as far apart as they were.
+            input.time = time;
         }
         ctx.request_repaint();
     }
@@ -221,10 +222,16 @@ mod tests {
         let batch = vec![text("a"), press(20.0), text("b"), release(20.0), paste()];
         assert_eq!(frame(1.0, batch, Some(false)), (vec![text("a")], 1.0, Some((20.0, true))));
         // The clipboard's answer goes ahead only if it is asked for.
-        assert_eq!(frame(2.0, vec![paste()], Some(true)), (vec![paste()], 2.0, Some((20.0, false))));
-        assert_eq!(frame(3.0, vec![text("c")], None), (vec![press(20.0)], 2.0, Some((20.0, false))));
-        assert_eq!(frame(4.0, vec![], None), (vec![text("b"), release(20.0)], 2.0, None));
+        assert_eq!(frame(2.0, vec![paste()], Some(true)), (vec![paste()], 1.0, Some((20.0, false))));
+        assert_eq!(frame(3.0, vec![text("c")], None), (vec![press(20.0)], 1.0, Some((20.0, false))));
+        assert_eq!(frame(4.0, vec![], None), (vec![text("b"), release(20.0)], 1.0, None));
         assert_eq!(frame(5.0, vec![], None), (vec![paste(), text("c")], 5.0, None));
+        // Two clicks held back together are as far apart as they were made.
+        assert_eq!(frame(6.0, vec![press(20.0)], Some(false)), (vec![], 6.0, Some((20.0, false))));
+        assert_eq!(frame(6.1, vec![release(20.0)], Some(false)), (vec![], 6.0, Some((20.0, false))));
+        assert_eq!(frame(6.9, click(20.0), Some(false)), (vec![], 6.0, Some((20.0, false))));
+        let times: Vec<f64> = (0..4).map(|i| frame(7.0 + f64::from(i), vec![], None).1).collect();
+        assert_eq!(times, [6.0, 6.1, 6.9, 6.9]);
     }
 
     #[test]

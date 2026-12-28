@@ -99,6 +99,14 @@ pub enum Request {
     Close(Side),
 }
 
+struct HeldPress {
+    /// The last frame it was held back in.
+    frame: u64,
+    /// Frames it has waited since less was queued in the editor.
+    waits: u16,
+    queued: usize,
+}
+
 #[derive(Default)]
 pub struct Split {
     beside: Option<Box<Pane>>,
@@ -115,9 +123,8 @@ pub struct Split {
     request: Option<Request>,
     /// Frames a pane has waited to close.
     waits: u16,
-    /// Frames a press on the other pane has waited since less was queued in
-    /// the editor, and how much is ([`hold_press`]).
-    press: Option<(u16, usize)>,
+    /// The press on the other pane that waits ([`hold_press`]).
+    press: Option<HeldPress>,
     /// What the pane closed last showed.
     closed: Option<Resume>,
 }
@@ -426,7 +433,9 @@ fn on_other(ctx: &egui::Context, rect: Rect, popups: [Id; 2], pos: egui::Pos2) -
 /// if the editor waits for the clipboard's text too.
 pub fn hold_press(ctx: &egui::Context, st: &mut AppState, pos: egui::Pos2, typed: bool) -> Option<bool> {
     use crate::notes::editor;
-    let was = st.split.press.take();
+    let frame = ctx.cumulative_frame_nr();
+    // One let through since, as when the window was asked to close, is over.
+    let was = st.split.press.take().filter(|was| was.frame + 1 >= frame);
     let rect = st.split.other_rect.filter(|_| st.split.on() && !st.panes_held())?;
     if !on_other(ctx, rect, other_popups(st), pos) {
         return None;
@@ -436,11 +445,11 @@ pub fn hold_press(ctx: &egui::Context, st: &mut AppState, pos: egui::Pos2, typed
         return None;
     }
     // A command a frame is written: wait for as long as that goes on.
-    let waits = was.filter(|&(_, last)| queued >= last).map_or(0, |(waits, _)| waits + 1);
+    let waits = was.filter(|was| queued >= was.queued).map_or(0, |was| was.waits + 1);
     if waits >= CLOSE_WAIT_FRAMES {
         return None;
     }
-    st.split.press = Some((waits, queued));
+    st.split.press = Some(HeldPress { frame, waits, queued });
     Some(asking)
 }
 
