@@ -5,7 +5,7 @@
 //! It says which note was read, not what was in it. The oldest lines go once
 //! there are more than enough.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -16,7 +16,7 @@ use serde_json::Value;
 pub const FILE: &str = ".magnetite-mcp-activity.jsonl";
 /// The file is cut to its newest half once it is larger than this.
 const MOST_BYTES: u64 = 256 * 1024;
-const MOST_CHARS: usize = 120;
+const MOST_CHARS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -37,29 +37,47 @@ pub(super) fn short(text: &str) -> String {
 
 /// What a call did, in words.
 fn describe(tool: &str, args: &Value, outcome: &Result<String, String>) -> String {
-    if tool == "agenda" {
-        return "Looked at the agenda".into();
-    }
-    let field = |name: &str| match args.get(name) {
+    let field = |from: &Value, name: &str| match from.get(name) {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
         Some(Value::Number(n)) => Some(format!("#{n}")),
         _ => None,
     };
-    let action = field("action").unwrap_or_default();
-    let changes = super::access::changes(tool, &action);
-    let first = |text: &String| short(text.lines().next().unwrap_or_default().trim_end_matches(':'));
+    let on = |from: &Value| ["path", "query", "trash", "id", "title", "list", "calendar"].into_iter().find_map(|name| field(from, name));
+    let action = field(args, "action").unwrap_or_default();
+    let first = |text: &str| short(text.lines().next().unwrap_or_default().trim_end_matches(':'));
+    let items = args.get("items").and_then(Value::as_array).filter(|i| i.len() > 1);
+    // The answer to a change starts with what was done, and for several tasks
+    // or events has a line for each. A note's can go on with its text.
+    match (outcome, items) {
+        (Ok(said), None) if super::access::changes(tool, &action) => return first(said),
+        (Ok(said), Some(_)) if super::access::changes(tool, &action) && tool != "notes" => {
+            return short(&said.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ").replace(":;", ":"));
+        }
+        _ => {}
+    }
+    let on = match items {
+        Some(items) => {
+            let names: Vec<String> = items.iter().filter_map(|i| match i {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(format!("#{n}")),
+                _ => on(i),
+            }).collect();
+            let names = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
+            // Room for why it failed.
+            format!(": {} items{}", items.len(), crate::widgets::ellipsize(&names, MOST_CHARS / 2))
+        }
+        None => on(args).map(|on| format!(": {}", crate::widgets::ellipsize(&on, MOST_CHARS / 2))).unwrap_or_default(),
+    };
+    let did = match tool {
+        "agenda" => "Agenda".to_owned(),
+        _ => format!("{}, {}{on}", capital(tool), action.replace('_', " ")),
+    };
     match outcome {
-        // The answer to a change starts with what was done.
-        Ok(said) if changes => first(said),
-        _ => {
-            let several = args.get("items").and_then(Value::as_array).map(|i| format!("{} items", i.len()));
-            let on = ["path", "query", "trash", "id", "title", "list", "calendar"].into_iter().find_map(field).or(several);
-            let on = on.map(|on| format!(": {on}")).unwrap_or_default();
-            let why = match outcome {
-                Err(why) => format!(" ({})", first(why)),
-                Ok(_) => String::new(),
-            };
-            short(&format!("{}, {}{on}{why}", capital(tool), action.replace('_', " ")))
+        Ok(_) => short(&did),
+        // After the items that went well comes the one that didn't.
+        Err(why) => {
+            let line = items.and_then(|_| why.lines().find(|l| l.starts_with("Item "))).unwrap_or(why);
+            short(&format!("{did}. Failed: {}", first(line)))
         }
     }
 }
@@ -75,35 +93,42 @@ pub(super) fn note(root: &Path, who: &str, tool: &str, args: &Value, outcome: &R
     let _ = append(&root.join(FILE), &entry);
 }
 
-fn append(path: &Path, entry: &Entry) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+/// The file, alone with it: every assistant has a server of its own, and the
+/// window clears it. It is changed in place, since a file put in its place
+/// would lose what another server adds to this one.
+fn open(path: &Path, create: bool) -> io::Result<File> {
     // Never through a link that something put there.
     if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let mut options = OpenOptions::new();
+    options.create(create).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    // Some network drives have no locks: better a list that can lose a line.
+    let _ = file.lock();
+    Ok(file)
+}
+
+fn append(path: &Path, entry: &Entry) -> io::Result<()> {
     let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
-    let mut file = options.open(path)?;
-    file.write_all(&line)?;
-    if file.metadata()?.len() > MOST_BYTES {
-        drop(file);
-        let kept = tail(path, MOST_BYTES / 2)?;
-        crate::storage::atomic_write(path, &kept)?;
+    let mut file = open(path, true)?;
+    let len = file.seek(SeekFrom::End(0))?;
+    if len + line.len() as u64 > MOST_BYTES {
+        let mut kept = tail(&mut file, MOST_BYTES / 2)?;
+        kept.append(&mut line);
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        line = kept;
     }
-    Ok(())
+    file.write_all(&line)
 }
 
 /// The last whole lines of the file, at most `bytes` of them.
-fn tail(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let from = len.saturating_sub(bytes);
+fn tail(file: &mut File, bytes: u64) -> io::Result<Vec<u8>> {
+    let from = file.metadata()?.len().saturating_sub(bytes);
     file.seek(SeekFrom::Start(from))?;
     let mut out = Vec::new();
     file.take(bytes).read_to_end(&mut out)?;
@@ -116,7 +141,7 @@ fn tail(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
 
 /// The calls on the list, newest first. No file is an empty list.
 pub fn read(root: &Path) -> Vec<Entry> {
-    let bytes = tail(&root.join(FILE), MOST_BYTES).unwrap_or_default();
+    let bytes = open(&root.join(FILE), false).and_then(|mut file| tail(&mut file, MOST_BYTES)).unwrap_or_default();
     let mut all: Vec<Entry> = bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect();
     all.reverse();
     all
@@ -129,9 +154,10 @@ pub fn stamp(root: &Path) -> Option<(std::time::SystemTime, u64)> {
 }
 
 pub fn clear(root: &Path) -> io::Result<()> {
-    match fs::remove_file(root.join(FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    match open(&root.join(FILE), false) {
+        Ok(file) => file.set_len(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -151,14 +177,20 @@ mod tests {
     fn a_call_is_told_in_words_without_what_was_read() {
         let ok = |t: &str| Ok(t.to_owned());
         let say = |tool: &str, args: Value, outcome: Result<String, String>| describe(tool, &args, &outcome);
-        assert_eq!(say("agenda", json!({"days": 1}), ok("Secret")), "Looked at the agenda");
+        assert_eq!(say("agenda", json!({"days": 1}), ok("Secret")), "Agenda");
+        assert_eq!(say("agenda", json!({}), Err("Not allowed: see tasks".into())), "Agenda. Failed: Not allowed: see tasks");
         assert_eq!(say("notes", json!({"action": "read", "path": "Diary"}), ok("Diary.md\nSecret")), "Notes, read: Diary");
-        assert_eq!(say("notes", json!({"action": "read", "items": ["a", "b"]}), ok("x")), "Notes, read: 2 items");
+        assert_eq!(say("notes", json!({"action": "read", "items": ["a", {"path": "b"}]}), ok("x")), "Notes, read: 2 items (a, b)");
         assert_eq!(say("tasks", json!({"action": "add", "title": "Essay"}), ok("Added #4 Essay \u{b7} Inbox\n")), "Added #4 Essay \u{b7} Inbox");
-        assert_eq!(say("tasks", json!({"action": "delete", "id": 4}), Err("No task #4\nx".into())), "Tasks, delete: #4 (No task #4)");
-        assert_eq!(say("tasks", json!({"action": "add", "items": ["a", "b"]}), ok("Added 2 tasks:\n#1 a")), "Added 2 tasks");
-        assert_eq!(say("nope", json!(null), Err("Unknown tool nope".into())), "Nope,  (Unknown tool nope)");
-        assert_eq!(say("", json!({}), Err("x".into())), ",  (x)");
+        assert_eq!(say("tasks", json!({"action": "delete", "id": 4}), Err("No task #4\nx".into())), "Tasks, delete: #4. Failed: No task #4");
+        assert_eq!(say("tasks", json!({"action": "add", "items": ["a", "b"]}), ok("Added 2 tasks:\n#1 a\n#2 b")), "Added 2 tasks: #1 a; #2 b");
+        assert_eq!(say("tasks", json!({"action": "delete", "items": [1, 2]}), Err("Item 2: No task #2".into())), "Tasks, delete: 2 items (#1, #2). Failed: Item 2: No task #2");
+        // Several notes: all of them, and the one that went wrong.
+        let two = |action: &str| json!({"action": action, "items": [{"path": "A"}, {"path": "B"}]});
+        assert_eq!(say("notes", two("delete"), ok("Moved A.md to the trash\nMoved B.md to the trash")), "Notes, delete: 2 items (A, B)");
+        let failed = "Created A.md\nItem 2: B.md already exists\nItem 1 is done, so don't repeat it.";
+        assert_eq!(say("notes", two("create"), Err(failed.into())), "Notes, create: 2 items (A, B). Failed: Item 2: B.md already exists");
+        assert_eq!(say("nope", json!(null), Err("Unknown tool nope".into())), "Nope, . Failed: Unknown tool nope");
         assert!(say("notes", json!({"action": "search", "query": "x\ny".repeat(300)}), ok("")).chars().count() <= MOST_CHARS + 1);
     }
 
@@ -181,7 +213,24 @@ mod tests {
         }
         clear(&root).unwrap();
         clear(&root).unwrap();
-        assert!(read(&root).is_empty() && stamp(&root).is_none());
+        assert!(read(&root).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn servers_that_write_at_once_lose_nothing() {
+        let root = folder("many");
+        std::thread::scope(|scope| {
+            for who in 0..4 {
+                let root = &root;
+                scope.spawn(move || {
+                    for i in 0..200 {
+                        note(root, &format!("{who}"), "notes", &json!({"action": "read", "path": format!("{i}")}), &Ok(String::new()));
+                    }
+                });
+            }
+        });
+        assert_eq!(read(&root).len(), 800);
         fs::remove_dir_all(root).unwrap();
     }
 

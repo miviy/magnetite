@@ -636,7 +636,7 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     window.scroll_to("Program to run");
     assert!(window.labels.iter().any(|(l, _)| l.contains("Claude") && l.contains("Notes, read: Diary")), "{:?}", window.labels);
     window.click_label("Clear");
-    assert!(!root.join(crate::mcp::activity::FILE).exists());
+    assert!(crate::mcp::activity::read(&root).is_empty());
 
     window.scroll_to("Claude Code");
     // Scrolled past its end, the page glides back.

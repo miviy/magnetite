@@ -756,7 +756,9 @@ call runs.
 * **Activity.** After each answer the server process, not the window, adds a line to
   `<data>/.magnetite-mcp-activity.jsonl` (`activity.rs`): when, the name the client gave itself, and
   what it did, never what a note or an answer said beyond a change's first line. It is off with the setting, cut to its
-  newest half past 256 KB, never copied with the folder, and Settings reads it again when it changed.
+  newest half past 256 KB, moved and copied with the folder, and Settings reads it again when it changed.
+  Each assistant has a server of its own, so writing, cutting and clearing happen in place under the
+  file's own lock: replacing the file would lose what another server adds meanwhile.
   The client's name is whatever the client says: show it, don't trust it.
 * **`help` and `items`.** `help.rs` is what each tool answers to `help`: the fields that aren't in the
   tool list (`tools::UNLISTED`, a test keeps the two in step) and how notes are written. `items` runs
