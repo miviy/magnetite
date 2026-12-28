@@ -52,104 +52,166 @@ const MAX_ROWS: usize = 200;
 const READ_LINES: usize = 400;
 const READ_CHARS: usize = 40_000;
 
-/// The tool list, as `tools/list` returns it. A field no schema has is
-/// refused by `Args::new`, so the schemas don't spend words on that.
-pub fn list() -> Value {
-    json!([
-        {
+/// What the tool list says of one tool: every conversation of a connected
+/// assistant carries this, whether it uses Magnetite or not, so it is only
+/// what is needed to pick the tool and fill it in. Answers and errors say
+/// the rest. A field no schema has is refused by `Args::new`, so the
+/// schemas don't spend words on that.
+struct Described {
+    name: &'static str,
+    title: &'static str,
+    /// What it holds, then what is worth saying about some actions.
+    about: &'static str,
+    notes: &'static [(&'static str, &'static str)],
+    actions: &'static [&'static str],
+}
+
+const DESCRIBED: [Described; 3] = [
+    Described {
+        name: "tasks",
+        title: "Tasks",
+        about: "The user's to-dos, homework and deadlines.",
+        notes: &[("list", "list: open ones by default."), ("get", "get: details."), ("update", "Completing a repeat moves it on.")],
+        actions: access::TASK_ACTIONS,
+    },
+    Described {
+        name: "notes",
+        title: "Notes",
+        about: "The user's notes, by path; Folder/ is a folder.",
+        notes: &[
+            ("search", "search: all words, or \"an exact phrase\"."),
+            ("read", "read: with pictures unless pictures=false, or one picture by path. offset and limit are lines."),
+            ("links", "links: both ways."),
+            ("write", "write replaces all and needs version from read."),
+            ("edit", "edit: unique find, required replace."),
+            ("link", "link to `to` around find or at the end."),
+            ("move", "move to `to`; links follow."),
+            ("delete", "delete to trash."),
+        ],
+        actions: access::NOTE_ACTIONS,
+    },
+    Described {
+        name: "calendar",
+        title: "Calendar",
+        about: "The user's events.",
+        notes: &[
+            ("list", "list: query without days looks at every date."),
+            ("update", "update changes a whole repeat unless date is given."),
+            ("delete", "delete a repeat with date or series=true."),
+        ],
+        actions: access::EVENT_ACTIONS,
+    },
+];
+
+/// The schema of every field a tool takes.
+fn field_schemas(tool: &str) -> Value {
+    match tool {
+        "tasks" => json!({
+            "id": {"type": "integer"},
+            "title": {"type": "string"},
+            "due": {"type": "string", "description": "YYYY-MM-DD, with HH:MM, or fri 5pm; \"\" clears. list: day, from..to, overdue, none"},
+            "status": {"enum": ["todo", "doing", "waiting", "done"]},
+            "priority": {"enum": ["none", "low", "medium", "high"]},
+            "list": {"type": "string", "description": "List or List/Folder"},
+            "folder": {"type": "string", "description": "\"\" = none"},
+            "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces; list: has all"},
+            "notes": {"type": "string", "description": "Replaces"},
+            "subtasks": {"type": "array", "items": {"type": "string"}, "description": "Replaces; \"[x] \" = done"},
+            "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
+            "remind": {"type": "string", "description": "30m (before due), at 4pm, YYYY-MM-DD HH:MM, auto (default), \"\" = none"},
+            "query": {"type": "string"},
+            "show": {"enum": ["open", "done", "all"]},
+            "limit": {"type": "integer"},
+            "offset": {"type": "integer"}
+        }),
+        "notes" => json!({
+            "path": {"type": "string", "description": "School/Essay.md, or a unique name"},
+            "to": {"type": "string"},
+            "text": {"type": "string"},
+            "find": {"type": "string"},
+            "replace": {"type": "string"},
+            "version": {"type": "string"},
+            "column": {"type": "integer"},
+            "pictures": {"type": "boolean"},
+            "query": {"type": "string"},
+            "offset": {"type": "integer"},
+            "limit": {"type": "integer"}
+        }),
+        _ => json!({
+            "id": {"type": "integer"},
+            "title": {"type": "string"},
+            "start": {"type": "string", "description": "YYYY-MM-DD HH:MM or fri 5pm; no time = all day"},
+            "end": {"type": "string", "description": "Time or moment; all day: last day"},
+            "calendar": {"type": "string"},
+            "location": {"type": "string"},
+            "notes": {"type": "string"},
+            "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
+            "from": {"type": "string", "description": "list: default today"},
+            "days": {"type": "integer", "description": "list: 7 (default) to 42"},
+            "date": {"type": "string", "description": "update/delete one occurrence"},
+            "series": {"type": "boolean"},
+            "query": {"type": "string"}
+        }),
+    }
+}
+
+/// The tool list, as `tools/list` returns it: what the user lets assistants
+/// do, and nothing about the rest but its name.
+pub fn list(s: &model::McpSettings) -> Value {
+    let mut tools = Vec::new();
+    if access::check(s, "agenda", &json!({})).is_ok() {
+        tools.push(json!({
             "name": "agenda",
             "title": "Agenda",
-            "description": "Plans and free time: overdue tasks, daily events and deadlines, work in progress. Read all pages with the supplied offset and view. Restart if the view changes.",
+            "description": "The user's plans and free time: overdue tasks, each day's events and deadlines.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "days": {"type": "integer", "minimum": 1, "maximum": 14, "description": "Days from today (default 1)"},
-                    "offset": {"type": "integer", "minimum": 0},
+                    "days": {"type": "integer", "description": "From today, 1 (default) to 14"},
+                    "offset": {"type": "integer"},
                     "view": {"type": "string"}
                 }
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
-        },
-        {
-            "name": "tasks",
-            "title": "Tasks",
-            "description": "list to-dos, homework, deadlines (default open). get: details. add, update, delete. lists: list names. Completing a repeat moves it on.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"enum": ["list", "get", "add", "update", "delete", "lists"]},
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "due": {"type": "string", "description": "YYYY-MM-DD, with HH:MM, or words (fri 5pm); \"\" clears. list: day, from..to, overdue or none"},
-                    "status": {"enum": ["todo", "doing", "waiting", "done"]},
-                    "priority": {"enum": ["none", "low", "medium", "high"]},
-                    "list": {"type": "string", "description": "List or List/Folder"},
-                    "folder": {"type": "string", "description": "\"\" = none"},
-                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces; list: has all"},
-                    "notes": {"type": "string", "description": "Replaces"},
-                    "subtasks": {"type": "array", "items": {"type": "string"}, "description": "Replaces; \"[x] \" = done"},
-                    "repeat": {"type": "string", "description": "every week, every 2 days, weekdays…; \"\" stops"},
-                    "remind": {"type": "string", "description": "30m (before due), at 4pm, YYYY-MM-DD HH:MM, auto (default); \"\" for none"},
-                    "query": {"type": "string"},
-                    "show": {"enum": ["open", "done", "all"]},
-                    "limit": {"type": "integer"},
-                    "offset": {"type": "integer"}
-                },
-                "required": ["action"]
-            },
-            "annotations": {"destructiveHint": true, "openWorldHint": false}
-        },
-        {
-            "name": "notes",
-            "title": "Notes",
-            "description": "list, or search for all words (\"exact phrase\" in quotes), in folder path. read: lines offset, limit (column in long ones), with pictures unless pictures=false; or a picture by path. links: both ways. create, append. write replaces all, needs version from read. edit: unique find, required replace. link to `to` around find or at end. move to `to` with links. delete to trash. Folder/ is a folder.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"enum": ["list", "search", "read", "links", "create", "write", "append", "edit", "link", "move", "delete"]},
-                    "path": {"type": "string", "description": "Like School/Essay.md, or a unique note name"},
-                    "to": {"type": "string"},
-                    "text": {"type": "string"},
-                    "find": {"type": "string"},
-                    "replace": {"type": "string"},
-                    "version": {"type": "string"},
-                    "column": {"type": "integer", "minimum": 1},
-                    "pictures": {"type": "boolean"},
-                    "query": {"type": "string"},
-                    "offset": {"type": "integer"},
-                    "limit": {"type": "integer"}
-                },
-                "required": ["action"]
-            },
-            "annotations": {"destructiveHint": true, "openWorldHint": false}
-        },
-        {
-            "name": "calendar",
-            "title": "Calendar",
-            "description": "Events: list, add, update, delete. list with query and no days looks at every date. For repeats, update affects the series unless date is given. Delete needs date or series=true.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"enum": ["list", "add", "update", "delete"]},
-                    "id": {"type": "integer"},
-                    "title": {"type": "string"},
-                    "start": {"type": "string", "description": "YYYY-MM-DD HH:MM or words; a date alone = all day"},
-                    "end": {"type": "string", "description": "End time or moment; all day: last day"},
-                    "calendar": {"type": "string"},
-                    "location": {"type": "string"},
-                    "notes": {"type": "string"},
-                    "repeat": {"type": "string", "description": "every week, weekdays…; \"\" stops"},
-                    "from": {"type": "string", "description": "list: default today"},
-                    "days": {"type": "integer", "description": "list: default 7, at most 42"},
-                    "date": {"type": "string", "description": "update/delete one occurrence"},
-                    "series": {"type": "boolean"},
-                    "query": {"type": "string"}
-                },
-                "required": ["action"]
-            },
-            "annotations": {"destructiveHint": true, "openWorldHint": false}
+        }));
+    }
+    for tool in &DESCRIBED {
+        let (on, off): (Vec<&str>, Vec<&str>) =
+            tool.actions.iter().partition(|action| access::check(s, tool.name, &json!({"action": action})).is_ok());
+        if on.is_empty() {
+            continue;
         }
-    ])
+        let mut description = tool.about.to_owned();
+        for (_, note) in tool.notes.iter().filter(|(action, _)| on.contains(action)) {
+            description.push(' ');
+            description.push_str(note);
+        }
+        if !off.is_empty() {
+            description.push_str(&format!(" Turned off by the user: {}.", off.join(", ")));
+        }
+        let mut fields = field_schemas(tool.name);
+        if let Some(fields) = fields.as_object_mut() {
+            fields.retain(|field, _| {
+                on.iter().any(|action| write_fields(tool.name, action).or(read_fields(tool.name, action)).is_some_and(|takes| takes.contains(&field.as_str())))
+            });
+            fields.insert("action".into(), json!({"enum": on}));
+        }
+        // Without these two, a client takes a tool for one that can destroy.
+        let mut hints = json!({"openWorldHint": false});
+        if on.iter().all(|action| write_fields(tool.name, action).is_none()) {
+            hints["readOnlyHint"] = true.into();
+        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append")) {
+            hints["destructiveHint"] = false.into();
+        }
+        tools.push(json!({
+            "name": tool.name,
+            "title": tool.title,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": fields, "required": ["action"]},
+            "annotations": hints
+        }));
+    }
+    Value::Array(tools)
 }
 
 /// Each write accepts only its own fields. A misplaced filter on a delete
@@ -2813,18 +2875,39 @@ mod tests {
     #[test]
     fn the_tool_list_stays_small() {
         // Every client sends this with each conversation: keep it lean.
-        let size = serde_json::to_string(&list()).unwrap().len();
-        assert!(size < 4_000, "tool list is {size} bytes");
-        let names: Vec<_> = list().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+        let size = |s| serde_json::to_string(&list(s)).unwrap().len();
+        let (all, usual) = (size(&access::everything()), size(&access::recommended()));
+        assert!(all < 3_700 && usual < 3_500, "tool list is {all} bytes, and {usual} as recommended");
+        let all = list(&access::everything());
+        let names: Vec<_> = all.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["agenda", "tasks", "notes", "calendar"]);
         // Every field a tool takes is in its schema, and the other way round.
         for (tool, fields) in [("tasks", TASK_FIELDS), ("notes", NOTE_FIELDS), ("calendar", EVENT_FIELDS)] {
-            let schema = list().as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"].clone();
+            let schema = &all.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"];
             let mut keys: Vec<String> = schema.as_object().unwrap().keys().cloned().collect();
             let mut want: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
             keys.sort();
             want.sort();
             assert_eq!(keys, want, "{tool}");
         }
+    }
+
+    #[test]
+    fn the_tool_list_has_only_what_is_allowed() {
+        let mut s = access::recommended();
+        let tool = |s: &model::McpSettings, name: &str| list(s).as_array().unwrap().iter().find(|t| t["name"] == name).cloned();
+        let calendar = tool(&s, "calendar").unwrap();
+        assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "add"]));
+        assert!(calendar["description"].as_str().unwrap().ends_with("Turned off by the user: update, delete."), "{calendar}");
+        assert!(calendar["inputSchema"]["properties"].get("series").is_none() && calendar["inputSchema"]["properties"].get("start").is_some());
+        assert_eq!(calendar["annotations"], json!({"openWorldHint": false, "destructiveHint": false}));
+        s.calendar_add = false;
+        assert_eq!(tool(&s, "calendar").unwrap()["annotations"]["readOnlyHint"], true);
+        s.calendar_read = false;
+        assert!(tool(&s, "calendar").is_none() && tool(&s, "agenda").is_some());
+        s.tasks_read = false;
+        assert!(tool(&s, "tasks").is_none() && tool(&s, "agenda").is_none(), "adding needs seeing");
+        s.enabled = false;
+        assert_eq!(list(&s), json!([]));
     }
 }

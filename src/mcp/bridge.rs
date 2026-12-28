@@ -661,6 +661,12 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     outcome
 }
 
+/// The tools the user's settings allow, as they are on disk now. None when
+/// those can't be read: every call is refused then too.
+pub fn tool_list(root: &Path) -> Value {
+    read_settings(&Storage::new(root.to_path_buf())).map_or_else(|_| Value::Array(Vec::new()), |s| tools::list(&s.mcp))
+}
+
 /// Whether assistants may use the data folder at `root` at all: the server
 /// asks before it starts, and when the window is open but not listening.
 pub fn may_serve(root: &Path) -> Result<(), String> {
