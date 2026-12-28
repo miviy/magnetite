@@ -2929,15 +2929,30 @@ fn details_row(ui: &mut egui::Ui, st: &mut AppState, cache_id: egui::Id, resp: &
         if let Some(detail) = preview_chips(ui, st, shown, chips) {
             change = Some(keep_words(&st.quick_add_text, &shown.words_for(detail)));
         }
-        if let Some(words) = detail_buttons(ui, st, shown) {
-            let text = st.quick_add_text.trim_end();
-            // Ready for the next word, or for the name of a new tag.
-            let after = if words == "#" { "" } else { " " };
-            change = Some(if text.is_empty() { format!("{words}{after}") } else { format!("{text} {words}{after}") });
+        if let Some((detail, words)) = detail_buttons(ui, st, shown) {
+            change = Some(with_words(&st.quick_add_text, detail, &words, st.now, st.settings.week_starts_monday));
         }
     }));
     ui.add_space(4.0);
     change.filter(|text| text.chars().count() <= MAX_INPUT_CHARS)
+}
+
+/// `text` with the words for `detail` added, so that they set it whatever is
+/// before them: "Prepare for tomorrow" is a title.
+fn with_words(text: &str, detail: Detail, words: &str, now: NaiveDateTime, monday: bool) -> String {
+    let text = text.trim();
+    if words == "#" {
+        return format!("{text} #").trim_start().to_owned(); // the name comes next
+    }
+    if text.is_empty() {
+        return format!("{words} ");
+    }
+    // Ends in a space, ready for the next word.
+    let ways = [format!("{text} {words} "), format!("{text} due {words} "), format!("{words} {text} ")];
+    let sets = |line: &&String| {
+        parse(line, now, monday).sources.iter().any(|s| s.0 == detail && line.get(s.1.clone()).is_some_and(|w| w.contains(words)))
+    };
+    ways.iter().find(sets).unwrap_or(&ways[0]).clone()
 }
 
 /// A date as typed in the box: "today", "oct 16", or "2028-01-03" when the
@@ -2958,10 +2973,10 @@ const REPEATS: [(&str, &str); 4] = [("Every day", "every day"), ("Weekdays", "ev
 
 /// Buttons for the usual details that `p` leaves out and that weren't set in
 /// the details panel. Each types its words, so using them shows how to do
-/// without. Returns the words picked.
-fn detail_buttons(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<String> {
+/// without. Returns the words picked, and what they set.
+fn detail_buttons(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<(Detail, String)> {
     use crate::icons::Icon;
-    let mut picked: Option<String> = None;
+    let mut picked = None;
     let missing = |d: Detail| !p.sources.iter().any(|s| s.0 == d) && !st.new_task.as_ref().is_some_and(|new| new.set_by_hand(d));
     // The buttons are in a scope each, which doesn't wrap by itself.
     let make_room = |ui: &mut egui::Ui, name: &str| {
@@ -2978,7 +2993,7 @@ fn detail_buttons(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<String
         (w.inactive.weak_bg_fill, w.inactive.bg_stroke) = (egui::Color32::TRANSPARENT, egui::Stroke::NONE);
         w.inactive.fg_stroke.color = muted;
     };
-    let menu = |ui: &mut egui::Ui, icon: Icon, name: &str, choices: &mut dyn Iterator<Item = (String, String)>| {
+    let menu = |ui: &mut egui::Ui, icon: Icon, name: &str, detail: Detail, choices: &mut dyn Iterator<Item = (String, String)>| {
         let mut found = None;
         make_room(ui, name);
         let open = ui.scope(|ui| { quiet(ui); crate::icons::labeled_button(ui, icon, name) }).inner;
@@ -2986,7 +3001,7 @@ fn detail_buttons(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<String
             widgets::menu(ui);
             for (label, words) in choices {
                 if ui.button(label).clicked() {
-                    found = Some(words);
+                    found = Some((detail, words));
                 }
             }
         });
@@ -2998,25 +3013,36 @@ fn detail_buttons(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<String
         let monday = st.settings.week_starts_monday;
         let changed = ui.scope(|ui| { quiet(ui); widgets::date_picker_labeled(ui, "quick_add_date", "Date", &mut date, st.today, monday) }).inner;
         if let Some(d) = date.filter(|_| changed) {
-            picked = Some(date_words(d, st.today));
+            picked = Some((Detail::Due, date_words(d, st.today)));
         }
     }
     if missing(Detail::Time) {
         let mut times = TIMES.map(|h| widgets::friendly_time(hm(h, 0))).into_iter().map(|t| (t.clone(), t));
-        picked = picked.or(menu(ui, Icon::Clock, "Time", &mut times));
+        picked = picked.or(menu(ui, Icon::Clock, "Time", Detail::Time, &mut times));
     }
     if missing(Detail::Priority) {
         let mut all = PRIORITIES.into_iter().map(|(p, w)| (p.label().to_owned(), w.to_owned()));
-        picked = picked.or(menu(ui, Icon::Flag, "Priority", &mut all));
+        picked = picked.or(menu(ui, Icon::Flag, "Priority", Detail::Priority, &mut all));
     }
     if missing(Detail::Repeat) {
         let mut all = REPEATS.into_iter().map(|(l, w)| (l.to_owned(), w.to_owned()));
-        picked = picked.or(menu(ui, Icon::Repeat, "Repeat", &mut all));
+        picked = picked.or(menu(ui, Icon::Repeat, "Repeat", Detail::Repeat, &mut all));
     }
-    // Tags are named by typing: the menu starts one, or takes one in use.
-    let mut tags = std::iter::once(("New tag".to_owned(), "#".to_owned()))
-        .chain(st.store.all_tags().into_iter().filter(|t| !p.tags.iter().any(|x| tag_eq(x, t))).take(8).map(|t| (format!("#{t}"), format!("#{t}"))));
-    picked.or(menu(ui, Icon::Hash, "Tag", &mut tags))
+    // Tags are named by typing: the menu starts one, or takes one in use. Not
+    // one that can't be typed ("deep work"): the details panel has those.
+    let mut tags = std::iter::once(("New tag".to_owned(), "#".to_owned())).chain(
+        // Read only once the menu is open.
+        std::iter::once(()).flat_map(|()| st.store.all_tags())
+            .filter(|t| !p.tags.iter().any(|x| tag_eq(x, t)) && can_be_typed(t))
+            .take(8)
+            .map(|t| (format!("#{t}"), format!("#{t}"))),
+    );
+    picked.or(menu(ui, Icon::Hash, "Tag", Detail::Tag(p.tags.len()), &mut tags))
+}
+
+/// Whether `#tag` in the box means this tag, all of it.
+fn can_be_typed(tag: &str) -> bool {
+    tag_body(&format!("#{tag}")) == Some(tag)
 }
 
 /// Going back to the box brings back the task being typed, in place of one
@@ -3268,6 +3294,37 @@ mod tests {
     }
 
     /// What the buttons under the box type is read as what they are named.
+    #[test]
+    fn picked_details_are_set_whatever_the_title_ends_with() {
+        for title in ["", "Essay draft", "Prepare for", "Email after", "Notes from", "Read until", "Call before", "Meet at", "Chapter", "Due", "Pay rent every"] {
+            for days in [0, 1, 2, 9, 400] {
+                let day = now().date() + TimeDelta::days(days);
+                let line = with_words(title, Detail::Due, &date_words(day, now().date()), now(), true);
+                assert_eq!(p(&line).due, Some(day), "{line}");
+            }
+            for h in TIMES {
+                let line = with_words(title, Detail::Time, &widgets::friendly_time(hm(h, 0)), now(), true);
+                assert_eq!(p(&line).due_time, Some(t(h, 0)), "{line}");
+            }
+            for (level, words) in PRIORITIES {
+                let line = with_words(title, Detail::Priority, words, now(), true);
+                assert_eq!(p(&line).priority, Some(level), "{line}");
+            }
+            for (_, words) in REPEATS {
+                let line = with_words(title, Detail::Repeat, words, now(), true);
+                assert!(p(&line).recurrence.is_some(), "{line}");
+            }
+        }
+        assert_eq!(with_words("Essay draft", Detail::Due, "tomorrow", now(), true), "Essay draft tomorrow ");
+        assert_eq!(with_words("Essay", Detail::Tag(0), "#", now(), true), "Essay #");
+    }
+
+    #[test]
+    fn only_tags_that_can_be_typed_are_offered() {
+        assert!(can_be_typed("exam") && can_be_typed("Exam-2"));
+        assert!(!can_be_typed("deep work") && !can_be_typed("C++"));
+    }
+
     /// The card stays inside a narrow window, with the buttons on more rows.
     #[test]
     fn the_detail_buttons_wrap() {
