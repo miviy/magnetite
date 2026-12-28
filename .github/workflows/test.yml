@@ -36,6 +36,9 @@ jobs:
       - name: Test release privacy rules with fictional data
         run: python3 -B scripts/test_release_privacy.py
 
+      - name: Test which merges publish a release
+        run: scripts/test-release-plan.sh
+
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

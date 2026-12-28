@@ -2,15 +2,23 @@
 
 For maintainers: how a version is built, signed and published.
 
-Pushing a version tag builds Magnetite for macOS (Apple silicon and Intel), Windows and Linux, signs each file and publishes a GitHub release (`.github/workflows/release.yml`). Copies of Magnetite find it from Settings > Updates.
+Merging a pull request titled `Release X.Y.Z` publishes that version. GitHub builds Magnetite for macOS (Apple silicon and Intel), Windows and Linux, signs each file, tags the merged commit and publishes a GitHub release (`.github/workflows/release.yml`). Copies of Magnetite find it from Settings > Updates. **Nothing asks again after the merge**, so merge one only when that version should go out.
 
-To release a version, change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` records the new version too (the release builds use `--locked` and stop on a stale lock file), and commit both files to `main`. Then tag that commit and push the tag:
+To release a version:
 
-```sh
-git tag v0.2.0 && git push origin v0.2.0
-```
+1. On an up-to-date branch of this repository, change `version` in `Cargo.toml` and run `cargo check`, so `Cargo.lock` records it too (the release builds use `--locked` and stop on a stale lock file).
+2. Open a pull request titled exactly `Release X.Y.Z`. Say in its description what people should know: the release notes only list pull request titles and link to them.
+3. Wait for the checks. They include a build and privacy scan for all four platforms.
+4. Merge it with `scripts/merge-pr.sh <number> <reviewed-sha>`.
 
-The workflow stops if the tag doesn't match `Cargo.toml`.
+Any other merge publishes nothing, even one that changes the version. `scripts/release-plan.sh` decides, and stops a release when:
+
+- the title and `Cargo.toml` name different versions
+- the version is already tagged on another commit, or a newer one is
+- the pull request came from a fork
+- the tests haven't passed on the same files. If `main` moved on before the merge, wait for the tests on `main`, then run the failed job again
+
+If a build fails because GitHub had no free machine, choose **Re-run failed jobs** on the workflow run within a day. Finished builds are kept that long, and nothing is published until all four are done.
 
 Releases are signed with [minisign](https://jedisct1.github.io/minisign/). The release key is already set up: its public half is `packaging/update-key.pub`, and its secret half is the `MINISIGN_SECRET_KEY` repository secret. Copies of Magnetite built before the key existed can't check updates, so install the first signed release by hand; later ones update from Settings > Updates.
 

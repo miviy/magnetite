@@ -861,7 +861,10 @@ automatic check is silent and keeps a release found earlier) drive `st.updater`
 (`updates::Updater`). Work runs on one helper thread; `MagnetiteApp::updates` calls `tick` every
 frame, which starts what was asked and takes in results. Nothing touches the network until asked.
 
-* **Releases** come from `.github/workflows/release.yml` on a `v*` tag: one file per platform
+* **Releases** come from `.github/workflows/release.yml` when a pull request titled
+  `Release X.Y.Z` is merged (`scripts/release-plan.sh` decides; see `releasing.md`), with no
+  question in between. The publish job makes the tag, since a tag pushed with GitHub's workflow
+  token starts no other workflow. One file per platform
   (`updates::asset`; a tarred `.app` on macOS, the bare program elsewhere) plus `<file>.minisig`.
   The trusted comment is exactly `magnetite <version> <file> <bytes>`. Only the publish job sees
   the `MINISIGN_SECRET_KEY` secret; it verifies each signature against `packaging/update-key.pub`.
@@ -1027,8 +1030,8 @@ made it. Keep new ones at `+0000`:
   amending, rebasing or cherry-picking keeps a commit's original author date and offset, so
   renew it too (`git commit --amend --reset-author`, `git rebase --reset-author-date`). Bring a
   branch up to date by merging `main` locally, not with GitHub's "Update branch" button.
-* **Tags:** release tags are lightweight (`git tag vX.Y.Z`), which carry no date. An annotated tag
-  (`-a`) records the tagger's date and offset.
+* **Tags:** the release workflow makes lightweight tags, which carry no date. An annotated tag
+  (`git tag -a`) records the tagger's date and offset.
 * **Names and emails:** commit as a GitHub login with that account's noreply email, never a
   real name or personal address. Set them in each clone, and in any cloud agent's setup script:
   `git config user.name <login>` and
