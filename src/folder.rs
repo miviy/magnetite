@@ -1232,7 +1232,7 @@ pub fn remove_if_emptied(folder: &Path, lock: Option<fs::File>) {
     let mut ours = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let mine = name.to_str().is_some_and(|n| n == LOCK_FILE || n == crate::mcp::bridge::ENDPOINT_FILE || n == crate::mcp::activity::FILE || CLUTTER.contains(&n));
+        let mine = name.to_str().is_some_and(|n| n == LOCK_FILE || n == crate::mcp::bridge::ENDPOINT_FILE || CLUTTER.contains(&n));
         if mine && entry.file_type().is_ok_and(|t| t.is_file()) {
             ours.push(entry.path());
         } else {
@@ -1240,8 +1240,8 @@ pub fn remove_if_emptied(folder: &Path, lock: Option<fs::File>) {
         }
     }
     if others || is_protected(folder) {
-        // Only the lock and what assistants use go: they mean nothing without the data.
-        for path in ours.iter().filter(|p| p.file_name().is_some_and(|n| n == crate::mcp::bridge::ENDPOINT_FILE || n == crate::mcp::activity::FILE || (n == LOCK_FILE && lock.is_some()))) {
+        // Only the lock and endpoint go: they mean nothing without the data.
+        for path in ours.iter().filter(|p| p.file_name().is_some_and(|n| n == crate::mcp::bridge::ENDPOINT_FILE || (n == LOCK_FILE && lock.is_some()))) {
             let _ = fs::remove_file(path);
         }
         drop(lock);

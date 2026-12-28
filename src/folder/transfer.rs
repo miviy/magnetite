@@ -217,10 +217,10 @@ impl Copied {
 }
 
 /// Names in a Magnetite folder that belong to the running window or to
-/// unfinished work, never copied: its lock, the assistants' endpoint and list of calls, a
+/// unfinished work, never copied: its lock, the assistants' endpoint, a
 /// move's or a copy's marks, unfinished saves and copies.
 fn transient(name: &str, is_dir: bool) -> bool {
-    let file = !is_dir && [LOCK_FILE, crate::mcp::bridge::ENDPOINT_FILE, crate::mcp::activity::FILE, MOVED_FILE, STAGING_MARK].contains(&name);
+    let file = !is_dir && [LOCK_FILE, crate::mcp::bridge::ENDPOINT_FILE, MOVED_FILE, STAGING_MARK].contains(&name);
     file || unfinished(name, is_dir)
 }
 
