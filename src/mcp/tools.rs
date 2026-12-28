@@ -181,8 +181,14 @@ pub fn list(s: &model::McpSettings) -> Value {
         }));
     }
     for tool in &DESCRIBED {
-        let (on, off): (Vec<&str>, Vec<&str>) =
-            tool.actions.iter().partition(|action| access::check(s, tool.name, &json!({"action": action})).is_ok());
+        let (mut on, mut off, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
+        for action in tool.actions {
+            match access::check(s, tool.name, &json!({"action": action})) {
+                Ok(()) => on.push(*action),
+                Err(access::Refused::NoFolders) => waiting.push(*action),
+                Err(_) => off.push(*action),
+            }
+        }
         if on.is_empty() {
             continue;
         }
@@ -193,6 +199,9 @@ pub fn list(s: &model::McpSettings) -> Value {
         }
         if !off.is_empty() {
             description.push_str(&format!(" Turned off by the user: {}.", off.join(", ")));
+        }
+        if !waiting.is_empty() {
+            description.push_str(&format!(" Once the user picks a picture folder in Settings: {}.", waiting.join(", ")));
         }
         let mut fields = field_schemas(tool.name);
         if let Some(fields) = fields.as_object_mut() {
@@ -1147,6 +1156,13 @@ fn unique_match(text: &str, find: &str) -> Result<usize, String> {
 /// Reads expose LF. Map the unique match back to the original byte range,
 /// even when the file has a mixture of LF and CRLF.
 fn edit_text(old: &str, find: &str, replace: &str) -> Result<String, String> {
+    let mut new = old.to_owned();
+    new.replace_range(match_in(old, find)?, &inserted(old, replace));
+    Ok(new)
+}
+
+/// Where `find` is in `old`, whichever line endings either of them has.
+fn match_in(old: &str, find: &str) -> Result<Range<usize>, String> {
     let lf = |s: &str| s.contains("\r\n").then(|| s.replace("\r\n", "\n"));
     let view = lf(old);
     let needle = lf(find);
@@ -1164,9 +1180,7 @@ fn edit_text(old: &str, find: &str, replace: &str) -> Result<String, String> {
         }
         offset
     };
-    let mut new = old.to_owned();
-    new.replace_range(original(at)..original(at + find.len()), &inserted(old, replace));
-    Ok(new)
+    Ok(original(at)..original(at + find.len()))
 }
 
 /// Read complete lines when possible. Split a very long first line at a
@@ -1465,24 +1479,18 @@ fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
         return Err(cannot(format!("it is larger than {} MB", MAX_ADDED / (1024 * 1024))));
     }
     // Look before copying, so that a wrong `find` leaves no copy behind.
-    let find = a.str("find")?.filter(|f| !f.is_empty()).map(lf_owned);
-    let text = read_note(cx.notes, &rel)?;
-    if let Some(find) = &find {
-        unique_match(&lf_owned(&text), find)?;
-    }
+    let find = a.str("find")?.filter(|f| !f.is_empty());
+    with_picture(&read_note(cx.notes, &rel)?, find, "![](a.png)")?;
     let storage = match images::attach::storage_for(&rel, cx.settings.image_storage) {
         // The note is to keep the picture, whatever becomes of the folder.
         ImageStorage::LinkOriginal => images::attach::storage_for(&rel, ImageStorage::NoteFolder),
         storage => storage,
     };
-    let added = cx.notes.add_image(&rel, &source, storage, &cx.settings.image_folder).map_err(|e| cannot(e.to_string()))?;
+    let added = cx.notes.add_image(&rel, &source, storage, &cx.notes.image_folder).map_err(|e| cannot(e.to_string()))?;
     let alt = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or(added.alt);
     let markup = images::links::markup(&alt, &added.dest);
     let copy = added.file.filter(|_| !added.reused).and_then(|f| cx.notes.identity_of(&f).map(|identity| (f, identity)));
-    let changed = change_note(cx, &rel, |old| {
-        let new = with_picture(&lf_owned(old), find.as_deref(), &markup)?;
-        Ok(if newline(old) == "\r\n" { new.replace('\n', "\r\n") } else { new })
-    });
+    let changed = change_note(cx, &rel, |old| with_picture(old, find, &markup));
     if let (Err(_), Some((file, identity))) = (&changed, copy) {
         let _ = cx.notes.discard_copy(&file, identity);
     }
@@ -1490,25 +1498,34 @@ fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
 }
 
 /// `text` with the picture `markup` in a paragraph of its own: after the
-/// line `find` ends on, or at the end.
+/// line `find` ends on, or the table or equation that line is in, or at the
+/// end. The rest of the note stays as it is.
 fn with_picture(text: &str, find: Option<&str>, markup: &str) -> Result<String, String> {
     let at = match find {
         Some(find) => {
-            let end = unique_match(text, find)? + find.trim_end_matches('\n').len();
-            text[end..].find('\n').map_or(text.len(), |i| end + i)
+            let found = match_in(text, find)?;
+            let end = found.start + text[found].trim_end_matches(['\r', '\n']).len();
+            after_block(text, end)
         }
         None => text.trim_end().len(),
     };
-    let (before, after) = (&text[..at], text[at..].trim_start_matches('\n'));
+    let nl = newline(text);
+    let (before, after) = text.split_at(at);
     let mut new = before.to_owned();
     if !before.trim().is_empty() {
-        new.push_str("\n\n");
+        new.push_str(nl);
+        new.push_str(nl);
     }
     let start = new.len();
     new.push_str(markup);
-    new.push('\n');
-    if !after.is_empty() {
-        new.push('\n');
+    let rest = after.trim_start_matches(['\r', '\n']);
+    if rest.is_empty() {
+        new.push_str(nl);
+    } else {
+        // One blank line after it, with the breaks the note has where it has them.
+        for _ in after[..after.len() - rest.len()].matches('\n').count()..2 {
+            new.push_str(nl);
+        }
         new.push_str(after);
     }
     if !crate::notes::markdown::images(&new).iter().any(|i| i.markup == (start..start + markup.len())) {
@@ -1517,15 +1534,34 @@ fn with_picture(text: &str, find: Option<&str>, markup: &str) -> Result<String, 
     Ok(new)
 }
 
+/// The end of the line that `at` is in, or of the front matter, table or
+/// equation around it, which a paragraph would break.
+fn after_block(text: &str, at: usize) -> usize {
+    use crate::notes::markdown::rich::{Doc, Kind};
+    let mut end = 0;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let line_end = end + line.trim_end().len();
+        end += line.len();
+        if i == 0 && line.trim_end() != "---" {
+            break;
+        }
+        if i > 0 && line.trim_end() == "---" {
+            if at <= line_end {
+                return line_end;
+            }
+            break;
+        }
+    }
+    let doc = Doc::parse(text);
+    let around = doc.blocks.iter().find(|b| (b.range.start..=b.range.end).contains(&at) && matches!(b.kind, Kind::Table(_) | Kind::Equation(_)));
+    around.map_or_else(|| at + text[at..].lines().next().map_or(0, str::len), |b| b.range.end)
+}
+
 /// Text for a picture's description: one line, with nothing in it that
 /// would end it.
 fn alt_text(text: &str) -> String {
     let text: String = text.chars().filter(|c| !matches!(c, '[' | ']' | '\\' | '|' | '`' | '<' | '>')).collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect()
-}
-
-fn lf_owned(text: &str) -> String {
-    text.replace("\r\n", "\n")
 }
 
 /// Identifies a note's text as `read` shows it, so that `write` replaces only
@@ -2982,6 +3018,11 @@ mod tests {
         }
         std::fs::write(picked.join("fake.png"), "no picture").unwrap();
         w.settings.mcp.picture_folders = vec![picked.to_str().unwrap().to_owned()];
+        // What is elsewhere stays unknown, whether it exists or not.
+        for name in ["private.png", "none.png"] {
+            let refused = w.call("notes", json!({"action":"create","path":format!("{name}.md"),"text":"x"})).and_then(|_| w.call("notes", json!({"action":"add_picture","path":name,"file":w_path(&w.root, name)})));
+            assert!(refused.unwrap_err().contains("isn't in a folder"));
+        }
         // Assistants always leave a copy with the note.
         w.settings.image_storage = ImageStorage::LinkOriginal;
         w.ok("notes", json!({"action":"create","path":"Lab.md","text":"# Lab\r\nSetup:\r\nResults\r\n```\r\ncode\r\n```\r\n"}));
@@ -3017,6 +3058,21 @@ mod tests {
         assert!(w.call("notes", add(file("board.png"), json!({}))).unwrap_err().contains("pick a folder"));
     }
 
+    #[test]
+    fn a_picture_leaves_the_rest_of_the_note_as_it_is() {
+        let put = |text: &str, find: &str| with_picture(text, Some(find), "![x](x.png)").unwrap();
+        // Mixed line endings.
+        assert_eq!(put("# Lab\r\none\ntwo\nthree\n", "one"), "# Lab\r\none\r\n\r\n![x](x.png)\r\n\ntwo\nthree\n");
+        assert_eq!(put("one\ntwo\r\n\r\nthree", "o\r\ntwo".trim_start_matches("o\r\n")), "one\ntwo\n\n![x](x.png)\r\n\r\nthree");
+        assert_eq!(with_picture("", None, "![x](x.png)").unwrap(), "![x](x.png)\n");
+        // After what a paragraph would break.
+        let table = "| Day | H |\n| --- | --- |\n| Mon | 3 |\n| Tue | 5 |";
+        assert_eq!(put(&format!("{table}\nafter\n"), "Mon"), format!("{table}\n\n![x](x.png)\n\nafter\n"));
+        assert_eq!(put("$$\na\nb\n$$\nafter", "a\nb"), "$$\na\nb\n$$\n\n![x](x.png)\n\nafter");
+        assert_eq!(put("---\ntags: x\nid: 1\n---\n\nText", "tags"), "---\ntags: x\nid: 1\n---\n\n![x](x.png)\n\nText");
+        assert_eq!(put("---\n\nText\n\n---\n\nEnd here", "End"), "---\n\nText\n\n---\n\nEnd here\n\n![x](x.png)\n");
+    }
+
     fn w_path(folder: &Path, name: &str) -> String {
         folder.join(name).to_str().unwrap().to_owned()
     }
@@ -3026,7 +3082,7 @@ mod tests {
         // Every client sends this with each conversation: keep it lean.
         let size = |s| serde_json::to_string(&list(s)).unwrap().len();
         let (all, usual) = (size(&access::everything()), size(&access::recommended()));
-        assert!(all < 3_900 && usual < 3_500, "tool list is {all} bytes, and {usual} as recommended");
+        assert!(all < 3_900 && usual < 3_600, "tool list is {all} bytes, and {usual} as recommended");
         let all = list(&access::everything());
         let names: Vec<_> = all.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["agenda", "tasks", "notes", "calendar"]);

@@ -29,6 +29,8 @@ const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 const TOOLS_TTL_MS: u64 = 5 * 60 * 1000;
 /// The same for what never changes while the server runs.
 const FIXED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// How often to look for tools while the user allows none.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 /// A request line longer than this is refused (a note is at most 2 MB).
 const MAX_LINE: u64 = 32 * 1024 * 1024;
 
@@ -61,7 +63,24 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
     let mut queue = VecDeque::new();
     let (mut shook_hands, mut listed) = (false, None);
     loop {
-        if queue.is_empty() {
+        // Without a tool to call, a client finds out only here that the user
+        // allowed some again.
+        let without = shook_hands && listed.as_ref().and_then(Value::as_array).is_some_and(Vec::is_empty);
+        if queue.is_empty() && without {
+            match lines.recv_timeout(LOOK_AGAIN) {
+                Ok(line) => {
+                    take(line?, &mut queue, None);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = list();
+                    if now.as_array().is_some_and(|tools| !tools.is_empty()) {
+                        listed = Some(now);
+                        write(&mut output, &list_changed())?;
+                    }
+                }
+            }
+        } else if queue.is_empty() {
             match lines.recv() {
                 Ok(line) => take(line?, &mut queue, None),
                 Err(_) => return Ok(()), // stdin closed
@@ -84,7 +103,7 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
                         let now = Some(list());
                         if now != listed {
                             listed = now;
-                            write(&mut output, &json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))?;
+                            write(&mut output, &list_changed())?;
                         }
                     }
                     _ => {}
@@ -101,6 +120,10 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
             write(&mut output, &reply)?;
         }
     }
+}
+
+fn list_changed() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
 }
 
 /// A line from stdin, or one too long to read.
@@ -426,6 +449,37 @@ mod tests {
             }
             Ok(n)
         }
+    }
+
+    #[test]
+    fn a_client_without_tools_hears_when_there_are_some_again() {
+        let ask = |id: u8, method: &str| json!({"jsonrpc": "2.0", "id": id, "method": method}).to_string() + "\n";
+        // The input stays open until the server has looked again.
+        struct Input(io::Cursor<Vec<u8>>, mpsc::Receiver<()>);
+        impl io::Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if n == 0 {
+                    let _ = self.1.recv();
+                }
+                Ok(n)
+            }
+        }
+        let (done, wait) = mpsc::channel();
+        let done = std::cell::RefCell::new(Some(done));
+        let looks = std::cell::Cell::new(0);
+        let list = || {
+            looks.set(looks.get() + 1);
+            if looks.get() < 4 {
+                return json!([]);
+            }
+            done.take();
+            json!([1])
+        };
+        let mut out = Vec::new();
+        let input = io::BufReader::new(Input(io::Cursor::new((ask(1, "initialize") + &ask(2, "tools/list")).into_bytes()), wait));
+        serve(input, &mut out, &list, &mut |_, _| only(Ok("done".into()))).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().matches("list_changed\"}").count(), 1);
     }
 
     #[test]

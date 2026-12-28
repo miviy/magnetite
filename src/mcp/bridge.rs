@@ -51,7 +51,7 @@ const PICK_UP: Duration = Duration::from_secs(20);
 const REACH: Duration = Duration::from_secs(5);
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
-const BRIDGE_VERSION: u32 = 3;
+const BRIDGE_VERSION: u32 = 4;
 const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
