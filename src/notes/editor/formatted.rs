@@ -4960,7 +4960,7 @@ mod tests {
         let send = |h: &mut H, events: Vec<Event>, modifiers: Modifiers| {
             let (mut clicks, mut input) = (crate::clicks::Clicks::default(), RawInput { events, ..Default::default() });
             loop {
-                clicks.prepare(&h.ctx, &mut input);
+                clicks.prepare(&h.ctx, &mut input, |_, _| None);
                 h.frame_with(std::mem::take(&mut input.events), modifiers);
                 if !clicks.waiting() {
                     break;

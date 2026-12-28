@@ -768,6 +768,12 @@ impl MagnetiteApp {
         poll.filter(|_| st.show_settings && st.settings_tab == crate::settings_ui::SettingsTab::Updates)
     }
 
+    /// Whether a press has to wait for what was typed before it
+    /// ([`crate::split::hold_press`]).
+    pub(crate) fn hold_press(&mut self, ctx: &egui::Context, pos: egui::Pos2, typed: bool) -> Option<bool> {
+        crate::split::hold_press(ctx, &mut self.st, pos, typed)
+    }
+
     fn guard_close(&mut self, ctx: &egui::Context) {
         let asked = ctx.input(|i| i.viewport().close_requested());
         if self.discard_on_exit || !(asked || self.close_wait.is_some()) { return; }
@@ -2698,6 +2704,20 @@ mod entry_tests {
             let ctx = egui::Context::default();
             let app = MagnetiteApp::new(&ctx, root.to_path_buf(), true, crate::folder::Chosen::Saved);
             Self { ctx, app, frame: eframe::Frame::_new_kittest(), time: 0.0, size: egui::vec2(1180.0, 790.0), last: None }
+        }
+
+        /// As [`Self::frame`], through what the window does to clicks first,
+        /// for as many frames as something waits, and then some.
+        fn through_clicks(&mut self, events: Vec<Event>) {
+            let (mut clicks, mut events) = (crate::clicks::Clicks::default(), Some(events));
+            while events.is_some() || clicks.waiting() {
+                let mut input = RawInput { time: Some(self.time), events: events.take().unwrap_or_default(), ..Default::default() };
+                clicks.prepare(&self.ctx, &mut input, |pos, typed| self.app.hold_press(&self.ctx, pos, typed));
+                self.frame(input.events);
+            }
+            for _ in 0..4 {
+                self.frame(vec![]);
+            }
         }
 
         fn frame(&mut self, events: Vec<Event>) {

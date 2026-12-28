@@ -812,3 +812,25 @@ fn a_block_stands_on_the_cursor_outside_insert_mode() {
     h.frame(Vec::new(), Modifiers::NONE);
     assert_eq!(h.editor.caret_mode, None);
 }
+
+#[test]
+fn a_put_answered_without_the_keyboard_is_given_up() {
+    for markdown in [true, false] {
+        let mut h = Harness::vim("a.md", "|one two");
+        h.settings.editor_markdown = markdown;
+        h.settings.vim_clipboard = true;
+        h.settle();
+        h.frame(events("p").concat(), Modifiers::NONE);
+        assert!(!settled(&h.editor));
+        h.ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+        h.frame(vec![Event::Paste("six".into())], Modifiers::NONE);
+        h.frame(Vec::new(), Modifiers::NONE);
+        assert!(settled(&h.editor), "Markdown: {markdown}: the note can be left");
+        assert_eq!(h.note.text, "one two");
+        assert_eq!(h.editor.vim.as_ref().unwrap().keys.message(), None);
+        focus_body(&mut h.editor);
+        h.settle();
+        h.answered("p", "six", Modifiers::NONE);
+        assert_eq!(h.note.text, "osixne two");
+    }
+}
