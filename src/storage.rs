@@ -1137,10 +1137,16 @@ impl Storage {
     }
 
     pub fn for_each_archived(&self, mut f: impl FnMut(Task)) -> io::Result<()> {
-        self.for_each_archived_record(|task, _| f(task))?;
+        self.for_each_archived_in(|task, _| f(task))
+    }
+
+    /// Like `for_each_archived`, with the list of a task that was archived
+    /// together with it, which is no longer in the store.
+    pub fn for_each_archived_in(&self, mut f: impl FnMut(Task, Option<&crate::model::List>)) -> io::Result<()> {
+        self.for_each_archived_record(|task, _| f(task, None))?;
         self.archive_lines("Lists", |line| {
-            let list = serde_json::from_slice::<crate::archive::SavedList>(line)?;
-            for item in list.tasks { f(item.task); }
+            let saved = serde_json::from_slice::<crate::archive::SavedList>(line)?;
+            for item in saved.tasks { f(item.task, Some(&saved.list)); }
             Ok(())
         })
     }
