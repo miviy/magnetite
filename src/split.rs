@@ -457,8 +457,14 @@ pub fn hold_press(ctx: &egui::Context, st: &mut AppState, pos: egui::Pos2, typed
 /// the pane that was clicked, or that Tab went into, the active one.
 pub fn tick(ctx: &egui::Context, st: &mut AppState) {
     SECOND.set(st.split.second);
+    let places = (st.split.second, st.split.right);
     if let Some(request) = st.split.request.take() {
         run(ctx, st, request);
+    }
+    if places != (st.split.second, st.split.right) {
+        // `other_rect` is of the panes as they were: a press on the pane just
+        // gone to would go back.
+        return;
     }
     let Some(rect) = st.split.other_rect.filter(|_| st.split.on() && !st.panes_held()) else { return };
     let popups = other_popups(st);

@@ -466,3 +466,28 @@ fn typing_that_still_waits_goes_in_before_the_other_pane_is_clicked() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// The keys and a click both go to the other pane, and wait for the same typing.
+#[test]
+fn a_click_and_a_switch_to_the_same_pane_end_there() {
+    let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    for markdown in [false, true] {
+        let (root, mut w) = two(&format!("click-and-switch-{markdown}"), PAIR, "Bio/Cells.md", "Bio/Lab.md");
+        // A note would take the keyboard, and so its pane, by itself.
+        w.app.st.in_other(|st| st.section = Section::Tasks);
+        w.app.st.settings.editor_markdown = markdown;
+        settle(&mut w);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        settle(&mut w);
+        w.frame((0..8).flat_map(|_| [Event::Text("a".into()), key(Key::Enter)]).collect());
+        assert!(crate::notes::editor::queued(&w.app.st.editor) > 0, "some of it waits");
+        w.app.st.split.ask(Request::Switch);
+        // On the strip, where nothing takes the keyboard.
+        let pos = w.app.st.split.other_rect().unwrap().center_top() + egui::vec2(0.0, 8.0);
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        w.through_clicks(vec![Event::PointerMoved(pos), button(true), button(false)]);
+        assert_eq!((w.app.st.section, beside(&w)), (Section::Tasks, Some("Bio/Cells.md")));
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
