@@ -11,6 +11,7 @@ mod manage;
 pub mod bridge;
 mod draw;
 mod help;
+mod organize;
 mod pictures;
 mod planning;
 mod sections;

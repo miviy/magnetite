@@ -23,7 +23,7 @@ const TINT: f32 = 0.18;
 const FILTER_MAX_H: f32 = 76.0;
 
 /// Names of `LIST_COLORS`, for tooltips and screen readers.
-const COLOR_NAMES: [&str; LIST_COLORS.len()] =
+pub(crate) const COLOR_NAMES: [&str; LIST_COLORS.len()] =
     ["Blue", "Green", "Red", "Yellow", "Purple", "Teal", "Orange", "Lime", "Pink", "Grey"];
 
 // ---------------------------------------------------------------------------
@@ -205,34 +205,37 @@ pub fn rename_note(store: &TaskStore, from: &str, to: &str) -> Option<String> {
 /// Rename a tag everywhere, in the current view and filter too.
 pub fn rename(st: &mut AppState, from: &str, to: &str) {
     let renamed = st.store.rename_tag(from, to);
-    if let (Some(new), Some(name)) = (&mut st.new_task, renamed.clone().or_else(|| clean_tag(to))) {
-        new.replace_tag(from, Some(&name));
+    let Some(name) = renamed else {
+        if let (Some(new), Some(name)) = (&mut st.new_task, clean_tag(to)) {
+            new.replace_tag(from, Some(&name));
+        }
+        return;
+    };
+    follow(st, from, Some(&name));
+    st.toast_ok(format!("Renamed to #{name}"));
+}
+
+/// The tag `from` is now called `to`, or gone: so it is in the task being
+/// written, the view and the filter.
+pub(crate) fn follow(st: &mut AppState, from: &str, to: Option<&str>) {
+    if let Some(new) = &mut st.new_task {
+        new.replace_tag(from, to);
     }
-    let Some(name) = renamed else { return };
     if matches!(&st.selection, Selection::Tag(t) if tag_eq(t, from)) {
-        st.selection = Selection::Tag(name.clone());
+        st.selection = to.map_or_else(Selection::default, |to| Selection::Tag(to.to_owned()));
     }
     if st.filter.has_tag(from) {
         st.filter.toggle_tag(from);
-        if !st.filter.has_tag(&name) {
-            st.filter.toggle_tag(&name);
+        if let Some(to) = to.filter(|to| !st.filter.has_tag(to)) {
+            st.filter.toggle_tag(to);
         }
     }
-    st.toast_ok(format!("Renamed to #{name}"));
 }
 
 /// Take a tag off every task.
 pub fn delete(st: &mut AppState, tag: &str) {
     let n = st.store.delete_tag(tag);
-    if let Some(new) = &mut st.new_task {
-        new.replace_tag(tag, None);
-    }
-    if matches!(&st.selection, Selection::Tag(t) if tag_eq(t, tag)) {
-        st.selection = Selection::default();
-    }
-    if st.filter.has_tag(tag) {
-        st.filter.toggle_tag(tag);
-    }
+    follow(st, tag, None);
     st.toast(format!("#{tag} taken off {n} task{}", if n == 1 { "" } else { "s" }));
 }
 

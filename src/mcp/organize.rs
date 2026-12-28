@@ -1,0 +1,558 @@
+//! `organize`: make, rename, colour and remove what tasks and events are
+//! kept in. A name that isn't there yet is made; everything else is for one
+//! that is. For notes see `manage.rs`.
+//!
+//! What a call may do depends on what is there, so the permissions beyond
+//! adding are checked here, for each item, and not in `access::check`.
+
+use serde_json::Value;
+
+use super::access::{self, Perm};
+use super::tools::{clears, Args, Cx, Outcome};
+use crate::model::{self, At, Id, LIST_COLORS};
+use crate::views::tags::COLOR_NAMES;
+
+pub(super) fn allow(cx: &Cx, perm: Perm) -> Result<(), String> {
+    access::require(&cx.settings.mcp, perm).map_err(|r| r.message())
+}
+
+/// A colour by the name the app gives it, or as `#rrggbb`.
+fn color(text: &str) -> Result<[u8; 3], String> {
+    let text = text.trim();
+    if let Some(i) = COLOR_NAMES.iter().position(|n| n.eq_ignore_ascii_case(text)) {
+        return Ok(LIST_COLORS[i]);
+    }
+    let hex = text.strip_prefix('#').filter(|h| h.len() == 6).and_then(|h| u32::from_str_radix(h, 16).ok());
+    hex.map(|n| [(n >> 16) as u8, (n >> 8) as u8, n as u8])
+        .ok_or_else(|| format!("Unknown color \u{201c}{text}\u{201d}; use #rrggbb or one of {}", COLOR_NAMES.join(", ").to_lowercase()))
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// The one of `all` with that name, or none; several are an error.
+fn named<'a>(all: impl Iterator<Item = (Id, &'a str)>, name: &str, what: &str) -> Result<Option<Id>, String> {
+    let found: Vec<Id> = all.filter(|(_, n)| same(n, name)).map(|(id, _)| id).collect();
+    match found[..] {
+        [] => Ok(None),
+        [one] => Ok(Some(one)),
+        _ => Err(format!("There are several {what} called \u{201c}{}\u{201d}; the user has to rename one in Magnetite first (a list can be named Group/List)", name.trim())),
+    }
+}
+
+fn new_name(a: &Args, field: &str) -> Result<Option<String>, String> {
+    let Some(text) = a.str(field)? else { return Ok(None) };
+    let name = model::clean_name(text, "");
+    if name.is_empty() { Err(format!("{field} can't be empty")) } else { Ok(Some(name)) }
+}
+
+fn missing(what: &str, name: &str) -> String {
+    format!("No {what} \u{201c}{}\u{201d}", name.trim())
+}
+
+/// Whether the call removes what it names, and nothing else.
+fn removes(a: &Args) -> Result<bool, String> {
+    let on = a.bool("remove")? == Some(true);
+    let others = on && (a.str("rename")?.is_some() || a.str("color")?.is_some() || a.bool("visible")?.is_some() || (a.str("list")?.is_some() && a.str("group")?.is_some()));
+    if others { Err("remove goes alone with what is to be removed".into()) } else { Ok(on) }
+}
+
+/// The tags that a call which worked renamed (to what) or removed, for what
+/// the window shows.
+pub(super) fn tags_changed(args: &Value) -> Vec<(String, Option<String>)> {
+    let calls = super::tools::items("tasks", args).ok().flatten().unwrap_or_else(|| vec![args.clone()]);
+    let text = |call: &Value, field: &str| call.get(field).and_then(Value::as_str).and_then(model::clean_tag);
+    calls.iter().filter_map(|call| {
+        let (from, to) = (text(call, "tag")?, text(call, "rename"));
+        (to.is_some() || call.get("remove") == Some(&Value::Bool(true))).then_some((from, to))
+    }).collect()
+}
+
+pub fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
+    let mut given = Vec::new();
+    for field in ["list", "group", "tag"] {
+        if a.str(field)?.is_some() {
+            given.push(field);
+        }
+    }
+    removes(a)?;
+    match given[..] {
+        ["tag"] => tag(cx, a),
+        ["group"] => group(cx, a),
+        ["list"] | ["list", "group"] => list(cx, a),
+        _ => Err("Name a list (with group for where it goes), a group of lists or a tag".into()),
+    }
+}
+
+fn tag(cx: &mut Cx, a: &Args) -> Outcome {
+    let name = model::clean_tag(a.need_str("tag")?).ok_or("tag can't be empty")?;
+    let there = cx.store.all_tags().into_iter().find(|t| model::tag_eq(t, &name));
+    let Some(mut name) = there else { return Err(format!("{}. A tag is made by giving it to a task", missing("tag", &name))) };
+    if a.str("folder")?.is_some() {
+        return Err("folder goes with list".into());
+    }
+    if removes(a)? {
+        allow(cx, Perm::TasksDelete)?;
+        let n = cx.store.delete_tag(&name);
+        return Ok(format!("Removed the tag {name} from {n} tasks"));
+    }
+    allow(cx, Perm::TasksChange)?;
+    let (rename, paint) = (a.str("rename")?, a.str("color")?);
+    if rename.is_none() && paint.is_none() {
+        return Err("Say rename, color or remove".into());
+    }
+    let paint = paint.map(|c| if clears(c) { Ok(None) } else { color(c).map(Some) }).transpose()?;
+    let (was, mut joined) = (name.clone(), false);
+    if let Some(to) = rename {
+        let to = model::clean_tag(to).ok_or("rename can't be empty")?;
+        joined = !model::tag_eq(&was, &to) && cx.store.all_tags().iter().any(|t| model::tag_eq(t, &to));
+        name = cx.store.rename_tag(&was, &to).unwrap_or(name);
+    }
+    if let Some(c) = paint {
+        cx.store.set_tag_color(&name, c);
+    }
+    Ok(match (was == name, joined) {
+        (true, _) => format!("Changed the tag {name}"),
+        (_, true) => format!("Joined the tag {was} to {name}"),
+        _ => format!("Renamed the tag {was} to {name}"),
+    })
+}
+
+fn group(cx: &mut Cx, a: &Args) -> Outcome {
+    let mut name = new_name(a, "group")?.ok_or("group is required")?;
+    if a.str("color")?.is_some() || a.str("folder")?.is_some() {
+        return Err("A group takes rename or remove".into());
+    }
+    let found = named(cx.store.folders.iter().map(|f| (f.id, f.name.as_str())), &name, "groups")?;
+    if let Some(f) = found.and_then(|id| cx.store.folder(id)) {
+        name.clone_from(&f.name);
+    }
+    let (remove, rename) = (removes(a)?, new_name(a, "rename")?);
+    match (found, remove, rename) {
+        (None, false, None) => {
+            cx.store.add_folder(&name);
+            Ok(format!("Made the group {name}"))
+        }
+        (None, ..) => Err(missing("group", &name)),
+        (Some(id), true, _) => {
+            allow(cx, Perm::TasksDelete)?;
+            cx.store.delete_folder(id);
+            Ok(format!("Removed the group {name}; its lists stay"))
+        }
+        (Some(id), _, Some(to)) => {
+            allow(cx, Perm::TasksChange)?;
+            if named(cx.store.folders.iter().filter(|f| f.id != id).map(|f| (f.id, f.name.as_str())), &to, "groups")?.is_some() {
+                return Err(format!("There is a group {to} already"));
+            }
+            if let Some(f) = cx.store.folder_mut(id) {
+                f.name.clone_from(&to);
+            }
+            Ok(format!("Renamed the group {name} to {to}"))
+        }
+        (Some(_), ..) => Ok(format!("The group {name} is there already")),
+    }
+}
+
+/// Put the list in that group of the sidebar, made if it isn't there, or in none.
+fn put_in(cx: &mut Cx, list: Id, name: &str, group: &str) -> Outcome {
+    let into = if clears(group) {
+        None
+    } else {
+        let there = named(cx.store.folders.iter().map(|f| (f.id, f.name.as_str())), group, "groups")?;
+        Some(there.unwrap_or_else(|| cx.store.add_folder(group)))
+    };
+    if cx.store.list(list).is_some_and(|l| l.folder != into) {
+        cx.store.place_list(list, into, At::End);
+    }
+    Ok(if into.is_none() { format!("Took {name} out of its group") } else { format!("Put {name} in the group {}", group.trim()) })
+}
+
+fn list(cx: &mut Cx, a: &Args) -> Outcome {
+    let mut name = new_name(a, "list")?.ok_or("list is required")?;
+    // An empty one must never leave the whole list to be removed.
+    let mut folder = new_name(a, "folder")?;
+    let by_name = |cx: &Cx, name: &str| named(cx.store.lists.iter().map(|l| (l.id, l.name.as_str())), name, "lists");
+    let mut found = by_name(cx, &name)?;
+    // "List/Folder", as elsewhere.
+    let mut group = a.str("group")?.map(str::to_owned);
+    if let (None, Some((l, f))) = (found, name.split_once('/')) {
+        let (l, f) = (l.trim().to_owned(), f.trim().to_owned());
+        if l.is_empty() || f.is_empty() {
+            return Err("list must be a name, or List/Folder".into());
+        }
+        // "Group/List" is how `lists` writes a list that is in a group; its
+        // folder can follow.
+        let into = named(cx.store.folders.iter().map(|f| (f.id, f.name.as_str())), &l, "groups")?;
+        let in_group = |cx: &Cx, name: &str| named(cx.store.lists.iter().filter(|x| into.is_some() && x.folder == into).map(|x| (x.id, x.name.as_str())), name, "lists");
+        let (grouped, plain) = (in_group(cx, &f)?, by_name(cx, &l)?);
+        match (grouped, f.split_once('/')) {
+            (Some(id), _) => (found, name) = (Some(id), f),
+            (None, Some((list, inner))) if folder.is_none() && plain.is_none() => {
+                let (list, inner) = (list.trim().to_owned(), inner.trim().to_owned());
+                if list.is_empty() || inner.is_empty() || inner.contains('/') {
+                    return Err("list must be a name, List/Folder, or Group/List/Folder".into());
+                }
+                found = in_group(cx, &list)?;
+                (name, folder) = (list, Some(inner));
+                if found.is_none() {
+                    group.get_or_insert(l);
+                }
+            }
+            // A list of that name elsewhere is another one: this makes one here.
+            (None, None) if plain.is_none() && into.is_some() => {
+                group.get_or_insert(l);
+                name = f;
+            }
+            _ if folder.is_some() || f.contains('/') => return Err(missing("list", &name)),
+            _ => (found, name, folder) = (plain, l, Some(f)),
+        }
+    }
+    if let Some(l) = found.and_then(|id| cx.store.list(id)) {
+        name.clone_from(&l.name); // As it is written there.
+    }
+    let remove = removes(a)?;
+    let rename = new_name(a, "rename")?;
+    let paint = a.str("color")?.map(color).transpose()?;
+    if found.is_none() && (remove || rename.is_some()) {
+        return Err(missing("list", &name));
+    }
+    let mut done = Vec::new();
+    let made = found.is_none();
+    let id = found.unwrap_or_else(|| cx.store.add_list(&name, None));
+    if made {
+        done.push(format!("Made the list {name}"));
+    }
+    let given_group = a.str("group")?.is_some();
+    let Some(folder) = folder else {
+        if remove {
+            allow(cx, Perm::TasksDelete)?;
+            if cx.store.lists.len() <= 1 {
+                return Err("The last list can't be removed".into());
+            }
+            let n = cx.store.delete_list(id);
+            return Ok(format!("Deleted the list {name} with {n} tasks; it is in the trash"));
+        }
+        if !made && (rename.is_some() || paint.is_some() || group.is_some()) {
+            allow(cx, Perm::TasksChange)?;
+        }
+        if let Some(to) = rename {
+            if by_name(cx, &to)?.is_some_and(|other| other != id) {
+                return Err(format!("There is a list {to} already"));
+            }
+            if let Some(l) = cx.store.list_mut(id) {
+                l.name.clone_from(&to);
+            }
+            done.push(format!("Renamed the list {name} to {to}"));
+        }
+        if let Some(c) = paint {
+            if let Some(l) = cx.store.list_mut(id) {
+                l.color = c;
+            }
+            if !made {
+                done.push(format!("Changed the color of {name}"));
+            }
+        }
+        if let Some(group) = group {
+            done.push(put_in(cx, id, &name, &group)?);
+        }
+        return Ok(if done.is_empty() { format!("The list {name} is there already") } else { done.join("; ") });
+    };
+    if paint.is_some() || given_group {
+        return Err("A folder of a list has no color or group; name the list alone for those".into());
+    }
+    if let Some(group) = group {
+        done.push(put_in(cx, id, &name, &group)?); // A list made just now.
+    }
+    let of = |cx: &Cx, name: &str| named(cx.store.list(id).into_iter().flat_map(|l| &l.folders).map(|f| (f.id, f.name.as_str())), name, "folders");
+    match (of(cx, &folder)?, remove, rename) {
+        (None, false, None) => {
+            cx.store.add_task_folder(id, &folder);
+            done.push(format!("Made the folder {name}/{folder}"));
+        }
+        (None, ..) => return Err(missing("folder", &format!("{name}/{folder}"))),
+        (Some(f), true, _) => {
+            allow(cx, Perm::TasksDelete)?;
+            cx.store.delete_task_folder(id, f);
+            done.push(format!("Removed the folder {name}/{folder}; its tasks stay in {name}"));
+        }
+        (Some(f), _, Some(to)) => {
+            allow(cx, Perm::TasksChange)?;
+            if of(cx, &to)?.is_some_and(|other| other != f) {
+                return Err(format!("There is a folder {name}/{to} already"));
+            }
+            cx.store.rename_task_folder(id, f, &to);
+            done.push(format!("Renamed the folder {name}/{folder} to {to}"));
+        }
+        (Some(_), ..) => done.push(format!("The folder {name}/{folder} is there already")),
+    }
+    Ok(done.join("; "))
+}
+
+pub fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
+    let mut name = new_name(a, "calendar")?.ok_or("calendar is required")?;
+    let by_name = |cx: &Cx, name: &str| named(cx.events.calendars.iter().map(|c| (c.id, c.name.as_str())), name, "calendars");
+    let found = by_name(cx, &name)?;
+    if let Some(c) = found.and_then(|id| cx.events.calendar(id)) {
+        name.clone_from(&c.name);
+    }
+    let (remove, rename) = (removes(a)?, new_name(a, "rename")?);
+    let (paint, shown) = (a.str("color")?.map(color).transpose()?, a.bool("visible")?);
+    let Some(id) = found else {
+        if remove || rename.is_some() {
+            return Err(missing("calendar", &name));
+        }
+        let next = LIST_COLORS[cx.events.calendars.len() % LIST_COLORS.len()];
+        let id = cx.events.add_calendar(&name, paint.unwrap_or(next));
+        if let (Some(shown), Some(c)) = (shown, cx.events.calendar_mut(id)) {
+            c.visible = shown;
+        }
+        return Ok(format!("Made the calendar {name}"));
+    };
+    if remove {
+        allow(cx, Perm::CalendarDelete)?;
+        if cx.events.is_read_only(id) {
+            return Err(format!("{name} is a subscribed calendar, which wouldn't go to the trash; the user can unsubscribe in Magnetite"));
+        }
+        let n = cx.events.delete_calendar(id).ok_or("The last calendar can't be removed")?;
+        return Ok(format!("Deleted the calendar {name} with {n} events; it is in the trash"));
+    }
+    if rename.is_none() && paint.is_none() && shown.is_none() {
+        return Ok(format!("The calendar {name} is there already"));
+    }
+    allow(cx, Perm::CalendarChange)?;
+    if let Some(to) = &rename {
+        if by_name(cx, to)?.is_some_and(|other| other != id) {
+            return Err(format!("There is a calendar {to} already"));
+        }
+    }
+    if let Some(c) = cx.events.calendar_mut(id) {
+        c.color = paint.unwrap_or(c.color);
+        c.visible = shown.unwrap_or(c.visible);
+        if let Some(to) = &rename {
+            c.name.clone_from(to);
+        }
+    }
+    Ok(match rename {
+        Some(to) => format!("Renamed the calendar {name} to {to}"),
+        None => format!("Changed the calendar {name}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bridge::{run, run_in_app};
+    use super::super::help;
+    use super::*;
+    use crate::state::{AppState, Selection};
+    use crate::storage::Storage;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    struct World(AppState, PathBuf);
+
+    impl World {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("magnetite-organize-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut st = AppState::new(Storage::new(root.clone()));
+            st.settings.mcp = access::everything();
+            Self(st, root)
+        }
+
+        fn call(&mut self, tool: &str, mut args: Value) -> Outcome {
+            args["action"] = "organize".into();
+            run_in_app(&mut self.0, tool, &args)
+        }
+
+        fn ok(&mut self, tool: &str, args: Value) -> String {
+            self.call(tool, args.clone()).unwrap_or_else(|e| panic!("{args}: {e}"))
+        }
+
+        fn list(&self, name: &str) -> &model::List {
+            self.0.store.lists.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("no list {name}"))
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    #[test]
+    fn lists_and_groups_are_made_changed_and_removed() {
+        let mut w = World::new("lists");
+        let e = w.call("tasks", json!({"group": "Uni", "items": ["Physics", {"list": "Physics/Labs"}]})).unwrap_err();
+        assert!(e.starts_with("Item 2: A folder of a list has no color or group"), "{e}");
+        let said = w.ok("tasks", json!({"group": "Uni", "items": ["Physics", {"list": "History", "color": "Red"}]}));
+        assert_eq!(said, "Organized 2 things:\nMade the list Physics; Put Physics in the group Uni\nMade the list History; Put History in the group Uni");
+        let uni = w.0.store.folders[0].id;
+        assert_eq!((w.list("Physics").folder, w.list("History").folder, w.list("History").color), (Some(uni), Some(uni), LIST_COLORS[2]));
+        // By the name `lists` shows it with; a new one goes in that group.
+        assert_eq!(w.ok("tasks", json!({"list": "Uni/physics"})), "The list Physics is there already");
+        w.ok("tasks", json!({"list": "Uni/Physics", "folder": "Labs"}));
+        assert_eq!(w.list("Physics").folders.len(), 1);
+        w.ok("tasks", json!({"list": "Uni/Art"}));
+        assert_eq!(w.list("Art").folder, Some(uni));
+        // As far down as a folder, the list made or not.
+        w.ok("tasks", json!({"list": "uni/physics/Problems"}));
+        assert_eq!(w.list("Physics").folders.len(), 2);
+        assert_eq!(w.ok("tasks", json!({"list": "Uni/Math/Sheets"})), "Made the list Math; Put Math in the group Uni; Made the folder Math/Sheets");
+        assert_eq!((w.list("Math").folder, w.list("Math").folders.len()), (Some(uni), 1));
+        assert!(w.call("tasks", json!({"list": "Physics/Labs/More"})).is_err());
+        w.ok("tasks", json!({"list": "Physics", "rename": "Mechanics", "group": ""}));
+        assert_eq!(w.list("Mechanics").folder, None);
+        assert!(w.call("tasks", json!({"list": "Mechanics", "rename": "history"})).is_err());
+        w.ok("tasks", json!({"list": "Mechanics/labs", "rename": "Lab work"}));
+        assert_eq!(w.list("Mechanics").folders[0].name, "Lab work");
+        w.ok("tasks", json!({"group": "Empty"}));
+        w.ok("tasks", json!({"group": "Uni", "rename": "College"}));
+        let lists = run_in_app(&mut w.0, "tasks", &json!({"action": "lists"})).unwrap();
+        assert!(lists.contains("College/History: 0 open") && lists.contains("Empty groups: Empty"), "{lists}");
+        assert_eq!(w.ok("tasks", json!({"group": "College", "remove": true})), "Removed the group College; its lists stay");
+        assert_eq!(w.list("History").folder, None);
+    }
+
+    #[test]
+    fn a_folder_field_never_widens_what_is_removed() {
+        let mut w = World::new("wide");
+        w.ok("tasks", json!({"list": "School/Homework"}));
+        for args in [
+            json!({"list": "School", "folder": "", "remove": true}),
+            json!({"list": "School", "folder": "Nope", "remove": true}),
+            json!({"list": "School/Nope", "remove": true}),
+            json!({"list": "School", "remove": true, "rename": "x"}),
+            json!({"list": "School", "group": "Uni", "remove": true}),
+            json!({"list": "School", "tag": "x", "remove": true}),
+            json!({"remove": true}),
+        ] {
+            assert!(w.call("tasks", args.clone()).is_err(), "{args}");
+        }
+        assert_eq!(w.list("School").folders.len(), 1);
+    }
+
+    #[test]
+    fn a_removed_list_comes_back_with_undo_and_the_last_one_stays() {
+        let mut w = World::new("undo");
+        w.ok("tasks", json!({"list": "School/Homework"}));
+        let id = w.list("School").id;
+        run_in_app(&mut w.0, "tasks", &json!({"action": "add", "title": "Essay", "list": "School/Homework"})).unwrap();
+        w.0.selection = Selection::List(id);
+        assert_eq!(w.ok("tasks", json!({"list": "school", "remove": true})), "Deleted the list School with 1 tasks; it is in the trash");
+        assert!(w.0.store.list(id).is_none() && w.0.selection != Selection::List(id));
+        let toast = w.0.toasts.pop().unwrap();
+        crate::trash::undo(&mut w.0, &toast.undo);
+        assert_eq!(w.0.store.tasks.iter().filter(|t| t.title == "Essay").count(), 1);
+        // Its tasks stay when only the folder goes.
+        w.ok("tasks", json!({"list": "School/Homework", "remove": true}));
+        assert!(w.0.store.tasks.iter().any(|t| t.title == "Essay" && t.folder.is_none()));
+        let names: Vec<String> = w.0.store.lists.iter().map(|l| l.name.clone()).collect();
+        let e = w.call("tasks", json!({"remove": true, "items": names})).unwrap_err();
+        assert!(e.contains("last list") && e.contains("Nothing was changed"), "{e}");
+        assert_eq!(w.0.store.lists.len(), names.len());
+    }
+
+    #[test]
+    fn a_tag_that_changes_changes_in_what_is_shown() {
+        let mut w = World::new("tags");
+        run_in_app(&mut w.0, "tasks", &json!({"action": "add", "items": [{"title": "a", "tags": ["2026", "old"]}, {"title": "b", "tags": ["new"]}]})).unwrap();
+        w.0.selection = Selection::Tag("old".into());
+        w.0.filter.toggle_tag("2026");
+        assert_eq!(w.ok("tasks", json!({"tag": "#old", "rename": "new", "color": "teal"})), "Joined the tag old to new");
+        assert_eq!(w.0.selection, Selection::Tag("new".into()));
+        assert_eq!(w.0.store.tag_color("new"), LIST_COLORS[5]);
+        assert_eq!(w.ok("tasks", json!({"tag": "2026", "remove": true})), "Removed the tag 2026 from 1 tasks");
+        assert!(w.0.toasts.iter().any(|t| t.text == "Assistant: Removed the tag 2026 from 1 tasks"));
+        assert!(!w.0.filter.has_tag("2026"));
+        assert!(w.call("tasks", json!({"tag": "nope", "color": "red"})).unwrap_err().contains("giving it to a task"));
+    }
+
+    #[test]
+    fn calendars_are_made_changed_and_removed() {
+        let mut w = World::new("calendars");
+        w.ok("calendar", json!({"items": ["School", {"calendar": "Club", "color": "#010203", "visible": false}]}));
+        let find = |w: &World, n: &str| w.0.events.calendars.iter().find(|c| c.name == n).cloned();
+        let club = find(&w, "Club").unwrap();
+        assert_eq!((club.color, club.visible), ([1, 2, 3], false));
+        assert!(help_text(&mut w).contains("Club (hidden)"));
+        w.ok("calendar", json!({"calendar": "club", "rename": "Chess", "visible": true}));
+        assert!(w.call("calendar", json!({"calendar": "Chess", "rename": "school"})).is_err());
+        assert_eq!(find(&w, "Chess").map(|c| (c.id, c.visible)), Some((club.id, true)));
+        w.ok("calendar", json!({"calendar": "Chess", "remove": true}));
+        assert!(find(&w, "Chess").is_none() && w.0.toasts.last().unwrap().undo.len() == 1);
+        assert!(w.call("calendar", json!({"calendar": "Chess", "color": "blurple"})).unwrap_err().contains("#rrggbb"));
+    }
+
+    fn help_text(w: &mut World) -> String {
+        run_in_app(&mut w.0, "calendar", &json!({"action": "help"})).unwrap()
+    }
+
+    #[test]
+    fn folders_are_made_and_notes_pinned_and_starred_open_or_closed() {
+        let mut w = World::new("notes");
+        w.0.notes.create_file("School", "Essay", "md", "x\n").unwrap();
+        assert_eq!(w.ok("notes", json!({"path": "school/Physics/Labs/", "kind": "notebook"})), "Made the folder School/Physics/Labs/");
+        assert!(w.0.notes.entries.iter().any(|e| e.rel == "School/Physics/Labs" && e.is_notebook()));
+        w.ok("notes", json!({"path": "School/", "kind": "folder"}));
+        assert!(w.0.notes.entries.iter().any(|e| e.rel == "School" && !e.is_notebook()));
+        assert_eq!(w.ok("notes", json!({"path": "Essay", "pin": true, "star": true})), "School/Essay.md is now pinned and starred");
+        for bad in [json!({"path": "School/", "pin": true}), json!({"path": "Essay", "kind": "folder"}), json!({"path": "Essay"}), json!({"path": "Nope", "pin": true}), json!({"path": "New/", "star": true})] {
+            assert!(w.call("notes", bad.clone()).is_err(), "{bad}");
+        }
+        assert!(!w.1.join("Notes database/New").exists());
+        w.0.storage.save_settings(&w.0.settings).unwrap();
+        // The same without the window.
+        run(&w.1, "notes", &json!({"action": "organize", "path": "Essay", "pin": false})).unwrap();
+        run(&w.1, "notes", &json!({"action": "organize", "path": "Club/"})).unwrap();
+        run(&w.1, "tasks", &json!({"action": "organize", "list": "Shopping"})).unwrap();
+        let st = AppState::new(Storage::new(w.1.clone()));
+        assert!(st.notes.marks.is_starred("School/Essay.md") && !st.notes.marks.is_pinned("School/Essay.md"));
+        assert!(st.notes.entries.iter().any(|e| e.rel == "Club" && e.is_dir));
+        assert!(st.store.lists.iter().any(|l| l.name == "Shopping"));
+        let marks = st.storage.note_marks_path();
+        std::fs::write(&marks, "{not json").unwrap();
+        run(&w.1, "notes", &json!({"action": "organize", "path": "Essay", "pin": true})).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&marks).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn what_is_there_already_needs_the_permission_to_change_or_delete_it() {
+        let mut w = World::new("perms");
+        w.ok("tasks", json!({"list": "School/Homework"}));
+        w.ok("tasks", json!({"group": "Uni"}));
+        w.ok("calendar", json!({"calendar": "Club"}));
+        w.0.notes.create_file("School", "Essay", "md", "x\n").unwrap();
+        run_in_app(&mut w.0, "tasks", &json!({"action": "add", "title": "a", "tags": ["t"]})).unwrap();
+        let mcp = &mut w.0.settings.mcp;
+        (mcp.tasks_change, mcp.calendar_change, mcp.notes_change) = (false, false, false);
+        (mcp.tasks_delete, mcp.calendar_delete) = (false, false);
+        for (tool, args) in [
+            ("tasks", json!({"list": "School", "rename": "x"})),
+            ("tasks", json!({"list": "School", "color": "blue"})),
+            ("tasks", json!({"list": "School", "group": "Uni"})),
+            ("tasks", json!({"list": "School", "remove": true})),
+            ("tasks", json!({"list": "School/Homework", "rename": "x"})),
+            ("tasks", json!({"list": "School/Homework", "remove": true})),
+            ("tasks", json!({"group": "Uni", "rename": "x"})),
+            ("tasks", json!({"group": "Uni", "remove": true})),
+            ("tasks", json!({"tag": "t", "rename": "x"})),
+            ("tasks", json!({"tag": "t", "remove": true})),
+            ("calendar", json!({"calendar": "Club", "visible": false})),
+            ("calendar", json!({"calendar": "Club", "remove": true})),
+            ("notes", json!({"path": "Essay", "pin": true})),
+            ("notes", json!({"path": "School/", "kind": "folder"})),
+        ] {
+            let e = w.call(tool, args.clone()).unwrap_err();
+            assert!(e.contains("turned off"), "{args}: {e}");
+        }
+        // New ones are fine.
+        w.ok("tasks", json!({"list": "New", "group": "Uni", "color": "blue"}));
+        w.ok("tasks", json!({"list": "School/Tests"}));
+        w.ok("notes", json!({"path": "School/New/", "kind": "folder"}));
+        w.0.settings.mcp.tasks_add = false;
+        assert!(w.call("tasks", json!({"list": "Another"})).is_err());
+        assert!(help::of("tasks").contains("organize"));
+    }
+}
