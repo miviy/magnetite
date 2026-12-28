@@ -744,7 +744,8 @@ call runs.
   asked for. Nulls are let through in looks, since some clients send every field.
   Disallow misplaced filters before saving the open note. A recurring deletion needs a date or
   explicit `series=true`. Resolve a folder with a trailing slash if a note matches too.
-* Notes `write` needs the `version` of the text it replaces, a short hash that every read gives.
+* Notes `write` needs the `version` of the text it replaces, a short hash given by a read
+  that gets to the note's end, so a first page alone never passes for the whole note.
   The check runs inside `NoteStore::rewrite`, after the open note was saved, so text typed since the
   read is never written over. `edit` and `append` don't need it.
 * Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished

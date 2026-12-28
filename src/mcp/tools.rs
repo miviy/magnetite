@@ -778,7 +778,14 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
     }
     let priority = a.str("priority")?.map(read_priority).transpose()?;
     let due = a.str("due")?.filter(|d| !d.trim().is_empty()).map(|d| due_filter(d, cx)).transpose()?;
-    let place = find_place(cx.store, a, None)?;
+    let named = a.str("list")?.map(|n| n.trim().to_lowercase());
+    let loose = a.str("folder")?.is_none_or(|f| f.trim().is_empty());
+    // A list archived with its tasks is no longer in the store.
+    let (place, no_list) = match find_place(cx.store, a, None) {
+        Ok(place) => (place, None),
+        Err(e) if show != "open" && named.is_some() && loose => (None, Some(e)),
+        Err(e) => return Err(e),
+    };
     // Without `folder`, a list is all of it; with an empty one, its loose tasks.
     let whole = a.str("folder")?.is_none() && place.is_some_and(|p| p.folder.is_none());
     // Each as given and as it would be saved, so a tag is found by the name it
@@ -791,6 +798,7 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
         .collect();
     let query = a.str("query")?.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
     let (limit, offset) = (a.limit(DEFAULT_ROWS, MAX_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?);
+    let here = |t: &Task| no_list.is_none() && place.is_none_or(|p| t.list == p.list && (whole || t.folder == p.folder));
     let wanted = |t: &Task| {
         let shown = match show {
             "open" => !t.is_done(),
@@ -801,25 +809,33 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
             && status.is_none_or(|s| t.status == s)
             && priority.is_none_or(|p| t.priority == p)
             && due.is_none_or(|d| d.holds(t, cx.now))
-            && place.is_none_or(|p| t.list == p.list && (whole || t.folder == p.folder))
             && tags.iter().all(|(raw, saved)| t.has_tag(raw) || saved.as_deref().is_some_and(|s| t.has_tag(s)))
             && query.as_deref().is_none_or(|q| t.matches(q))
     };
     // Finished tasks leave tasks.json for the archive after a while.
-    let mut archived: Vec<Task> = Vec::new();
+    let mut archived: Vec<(Task, Option<String>)> = Vec::new();
+    let mut known = false;
     let mut unread = None;
     if show != "open" && status.is_none_or(|s| s == Status::Done) {
-        let read = cx.storage.for_each_archived(|t| {
+        let read = cx.storage.for_each_archived_in(|t, list| {
             // An archiving that was cut short leaves the task in both places.
             let live = || cx.store.task(t.id).is_some_and(|l| l.created == t.created);
-            if t.is_done() && wanted(&t) && !live() {
-                archived.push(t);
+            let there = match list {
+                None => here(&t),
+                Some(l) => loose && named.as_ref().is_none_or(|n| l.name.to_lowercase() == *n),
+            };
+            known |= there && list.is_some();
+            if t.is_done() && there && wanted(&t) && !live() {
+                archived.push((t, list.map(|l| l.name.clone())));
             }
         });
         unread = read.err().map(|e| format!("(Archived tasks couldn't be read: {e})\n"));
     }
-    let old: std::collections::HashSet<*const Task> = archived.iter().map(std::ptr::from_ref).collect();
-    let mut found: Vec<&Task> = cx.store.tasks.iter().filter(|t| wanted(t)).chain(&archived).collect();
+    if let Some(e) = no_list.as_ref().filter(|_| !known) {
+        return Err(e.clone());
+    }
+    let old: std::collections::HashMap<*const Task, Option<&str>> = archived.iter().map(|(t, l)| (std::ptr::from_ref(t), l.as_deref())).collect();
+    let mut found: Vec<&Task> = cx.store.tasks.iter().filter(|t| here(t) && wanted(t)).chain(archived.iter().map(|(t, _)| t)).collect();
     if show == "done" {
         found.sort_by_key(|t| std::cmp::Reverse(t.completed));
     } else {
@@ -827,11 +843,10 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
     }
     let rows = found.iter().skip(offset).take(limit).map(|t| {
         let line = task_line(cx, t, true);
-        if !old.contains(&std::ptr::from_ref(*t)) {
-            return line;
-        }
+        let Some(list) = old.get(&std::ptr::from_ref(*t)) else { return line };
         // Without its id, which the other actions wouldn't find.
-        format!("{} \u{b7} archived", line.split_once(' ').map_or("", |(_, rest)| rest))
+        let line = line.split_once(' ').map_or("", |(_, rest)| rest);
+        list.map_or_else(|| format!("{line} \u{b7} archived"), |l| format!("{line} \u{b7} archived with the list {l}"))
     });
     let mut out = page(found.len(), offset, "tasks", rows);
     out.push_str(&unread.unwrap_or_default());
@@ -1081,9 +1096,11 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Outcome {
     let column = a.count("column", 1, usize::MAX >> 1)?.max(1);
     let limit = a.limit(READ_LINES, 5_000)?;
     let total = text.lines().count();
+    // Only a read that gets to the end gives the version `write` asks for:
+    // after a first page the rest would be lost unseen.
     let version = version_of(text);
     if first > total {
-        return Ok(format!("{rel} ({total} lines, version {version}, end of note)\n"));
+        return Ok(format!("{rel} ({total} lines, end of note)\n"));
     }
     let mut out = String::new();
     let mut last = first - 1;
@@ -1100,7 +1117,7 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Outcome {
                 break;
             }
             out.extend(chars.take(remaining));
-            return Ok(format!("{rel} line {first} of {total}, column {column}, version {version}\n{out}\n(more: offset={first}, column={})\n", column + remaining));
+            return Ok(format!("{rel} line {first} of {total}, column {column}\n{out}\n(more: offset={first}, column={})\n", column + remaining));
         }
         out.extend(&mut chars);
         out.push('\n');
@@ -1113,8 +1130,9 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Outcome {
     let header = if first == 1 && column == 1 && last == total {
         format!("{rel} ({total} lines, version {version})\n")
     } else {
+        let end = if last == total { format!(", version {version}") } else { String::new() };
         let suffix = if column == 1 { String::new() } else { format!(", starting at column {column}") };
-        format!("{rel} lines {first}-{last} of {total}{suffix}, version {version}\n")
+        format!("{rel} lines {first}-{last} of {total}{suffix}{end}\n")
     };
     let mut out = header + &out;
     if last < total {
@@ -1185,7 +1203,7 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
         }
         "write" => {
             let text = a.need_str("text")?;
-            let seen = a.str("version")?.ok_or("write replaces the whole note: read it first and give its version (or use append or edit)")?;
+            let seen = a.str("version")?.ok_or("write replaces the whole note: read it to its end first and give the version that shows (or use append or edit)")?;
             let mut now = String::new();
             let rel = change_note(cx, a.need_str("path")?, |old| {
                 if version_of(old) != seen.trim() {
@@ -1478,7 +1496,7 @@ fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
             let calendar = a.str("calendar")?.map(|name| match_calendar(cx.events, name).map(|c| c.id)).transpose()?;
             let wanted = |e: &Event| calendar.is_none_or(|c| e.calendar == c) && query.as_deref().is_none_or(|q| e.matches(q));
             if let (Some(q), None) = (&query, a.int("days")?) {
-                return Ok(find_events(cx.events, from, a.str("from")?.is_none(), q, wanted));
+                return Ok(find_events(cx, a.str("from")?.map(|_| from), q, wanted));
             }
             let found = occurrences(cx.events, from, days, wanted);
             let mut out = String::new();
@@ -1744,39 +1762,25 @@ fn match_calendar<'e>(events: &'e EventStore, name: &str) -> Result<&'e Calendar
     }
 }
 
-/// Events on any date: each once, at its next day from `from` on, and with
-/// `past` the ones that are over, the latest first.
-fn find_events(events: &EventStore, from: NaiveDate, past: bool, query: &str, wanted: impl Fn(&Event) -> bool) -> String {
-    let start = from.and_time(NaiveTime::MIN);
+/// Events on any date: each once, at its next day from `from` on. Without
+/// `from`, that is from now on, and the ones that are over follow, the
+/// latest first.
+fn find_events(cx: &Cx, from: Option<NaiveDate>, query: &str, wanted: impl Fn(&Event) -> bool) -> String {
+    let start = from.map_or(cx.now, |d| d.and_time(NaiveTime::MIN));
+    let events = &*cx.events;
     let (mut next, mut over) = (Vec::new(), Vec::new());
-    let mut starts = Vec::new();
     for e in events.events.iter().filter(|e| wanted(e)) {
-        // Most repeats come round within a week, so look near first.
-        let upcoming = [7, 366, 3660].into_iter().find_map(|days| {
-            starts.clear();
-            // A single event has one day: no need to look for it.
-            let until = if e.repeat.is_some() { start + Duration::days(days) } else { NaiveDateTime::MAX };
-            e.occurrences(start, until, &mut starts);
-            starts.first().copied()
-        });
-        match upcoming {
-            Some(at) => next.push((at, e)),
-            None if !past => {}
-            None => {
-                starts.clear();
-                if e.repeat.is_some() {
-                    let last = (e.repeat_until.unwrap_or(from).min(from).and_time(NaiveTime::MIN) + Duration::days(1)).min(start);
-                    e.occurrences(last - Duration::days(366), last, &mut starts);
-                }
-                over.push((starts.last().copied().unwrap_or(e.start), e));
-            }
+        if let Some(at) = e.next_from(start) {
+            next.push((at, e));
+        } else if let Some(at) = e.last_before(start).filter(|_| from.is_none()) {
+            over.push((at, e));
         }
     }
     next.sort_by_key(|(at, e)| (*at, e.id));
     over.sort_by_key(|(at, e)| (std::cmp::Reverse(*at), e.id));
     let total = next.len() + over.len();
     if total == 0 {
-        let after = if past { String::new() } else { format!(" from {} on", day(from)) };
+        let after = from.map_or(String::new(), |d| format!(" from {} on", day(d)));
         return format!("No events match {query}{after}\n");
     }
     let mut out = String::new();
@@ -1898,7 +1902,7 @@ mod tests {
 
         /// The version a read of the note gives.
         fn version(&mut self, path: &str) -> String {
-            let read = self.ok("notes", json!({"action": "read", "path": path, "limit": 1}));
+            let read = self.ok("notes", json!({"action": "read", "path": path}));
             let (_, rest) = read.split_once("version ").unwrap();
             rest[..8].to_owned()
         }
@@ -2158,7 +2162,7 @@ mod tests {
         assert_eq!(w.ok("notes", json!({"action": "read", "path": "Plan"})), format!("School/Plan.md (3 lines, version {})\n{text}", version_of(&text)));
         assert_eq!(
             w.ok("notes", json!({"action": "read", "path": "Plan", "offset": 2, "limit": 1})),
-            format!("School/Plan.md lines 2-2 of 3, version {}\n- read ch. 3\n(more: offset=3)\n", version_of(&text))
+            "School/Plan.md lines 2-2 of 3\n- read ch. 3\n(more: offset=3)\n"
         );
         assert_eq!(w.ok("notes", json!({"action": "search", "query": "CH. 3"})), "School/Plan.md:2: - read ch. 3\n");
         let list = w.ok("notes", json!({"action": "list", "path": "School"}));
@@ -2603,6 +2607,18 @@ mod tests {
             assert!(out.lines().any(|l| l.starts_with("Essay on bridges") && l.ends_with("archived")), "{out}");
             assert!(out.lines().any(|l| l.starts_with('#') && l.contains("tunnels") && !l.ends_with("archived")), "{out}");
         }
+        // A list archived with its tasks.
+        let mut chemistry = w.store.lists[0].clone();
+        (chemistry.id, chemistry.name) = (77, "Chemistry".into());
+        let mut titration = old;
+        (titration.id, titration.list, titration.title) = (901, 77, "Titration".into());
+        let saved = json!({"list": chemistry, "folder": null, "tasks": [titration]});
+        storage.append_records("Lists", &[saved.to_string().into_bytes()]).unwrap();
+        for args in [json!({"action":"list","show":"done","list":"chemistry"}), json!({"action":"list","show":"done","query":"titration"})] {
+            let out = w.ok("tasks", args);
+            assert!(out.starts_with("1 tasks:\nTitration ") && out.contains("archived with the list Chemistry"), "{out}");
+        }
+        assert!(w.call("tasks", json!({"action":"list","show":"done","list":"Botany"})).unwrap_err().contains("Botany"));
         assert!(!w.ok("tasks", json!({"action":"list"})).contains("Essay"));
         assert!(!w.ok("tasks", json!({"action":"list","show":"done","priority":"low"})).contains("Essay"));
     }
@@ -2659,6 +2675,25 @@ mod tests {
         assert!(out.starts_with("Next:\n") && out.contains("\nPast:\n"), "{out}");
         let later = w.ok("calendar", json!({"action":"list","query":"dentist","from":"2027-01-01"}));
         assert!(later.contains("2027-06-01") && !later.contains("Past") && !later.contains("2020"), "{later}");
+        // Rare ones, one that is over today, and one that is still going on.
+        for (title, start, repeat, until) in [
+            ("Census", "2017-03-01", "every 12 years", None),
+            ("Audit", "2016-03-01", "every 2 years", Some(d(2025, 12, 31))),
+            ("Early shift", "2026-12-02 06:00", "every week", None),
+            ("Early call", "2026-12-09 06:00", "", None),
+        ] {
+            w.ok("calendar", json!({"action":"add","title":title,"start":start,"repeat":repeat}));
+            w.events.events.last_mut().unwrap().repeat_until = until;
+        }
+        for (query, want) in [
+            ("census", "Next:\n- #8 Thu 2029-03-01"),
+            ("audit", "Past:\n- #9 Fri 2024-03-01"),
+            ("shift", "Next:\n- #10 Wed 2026-12-16"),
+            ("early call", "Past:\n- #11 Wed 2026-12-09"),
+        ] {
+            let out = w.ok("calendar", json!({"action":"list","query":query}));
+            assert!(out.starts_with(want), "{query}: {out}");
+        }
         assert!(w.ok("calendar", json!({"action":"list","query":"dentist","days":3})).starts_with("No events"));
         assert_eq!(w.ok("calendar", json!({"action":"list","query":"zebra"})), "No events match zebra\n");
         assert!(w.call("calendar", json!({"action":"list","calendar":"Nope"})).unwrap_err().contains("Calendars:"));
@@ -2673,7 +2708,9 @@ mod tests {
         let mut w = World::new("stale");
         w.ok("notes", json!({"action":"create","path":"Plan.md","text":"one\ntwo\n"}));
         let seen = w.version("Plan");
-        assert!(w.call("notes", json!({"action":"write","path":"Plan","text":"new"})).unwrap_err().contains("read it first"));
+        assert!(!w.ok("notes", json!({"action":"read","path":"Plan","limit":1})).contains("version"), "the rest is unseen");
+        assert!(w.ok("notes", json!({"action":"read","path":"Plan","offset":2})).contains(&seen));
+        assert!(w.call("notes", json!({"action":"write","path":"Plan","text":"new"})).unwrap_err().contains("read it to its end"));
         let file = w.root.join("Notes database/Plan.md");
         std::fs::write(&file, "one\ntwo\ntyped\n").unwrap();
         assert!(w.call("notes", json!({"action":"write","path":"Plan","text":"new","version":seen})).unwrap_err().contains("Read it again"));
