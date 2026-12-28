@@ -129,8 +129,16 @@ pub(crate) fn hide_console(_cmd: &mut Command) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Onward {
+    Followed,
+    Told,
+}
+
 /// Supply the private URL over stdin so process listings only show options.
-fn curl(max: usize, accept: &str) -> Command {
+/// Where a site sends on to is followed, or with `Onward::Told` only written
+/// after what was downloaded.
+fn curl(max: usize, accept: &str, onward: Onward) -> Command {
     let mut cmd = system_tool("/usr/bin/curl", "curl.exe", "curl");
     let max = max.to_string();
     let accept = format!("Accept: {accept}");
@@ -140,9 +148,6 @@ fn curl(max: usize, accept: &str) -> Command {
         "--silent",
         "--show-error",
         "--fail",
-        "--location",
-        "--max-redirs",
-        "5",
         "--proto",
         "=https",
         "--proto-redir",
@@ -158,9 +163,12 @@ fn curl(max: usize, accept: &str) -> Command {
         &agent,
         "--header",
         &accept,
-        "--config",
-        "-",
     ]);
+    match onward {
+        Onward::Followed => cmd.args(["--location", "--max-redirs", "5"]),
+        Onward::Told => cmd.args(["--write-out", "\\n%{redirect_url}"]),
+    };
+    cmd.args(["--config", "-"]);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_console(&mut cmd);
     cmd
@@ -175,7 +183,7 @@ fn curl_url_config(url: &str) -> Result<String, String> {
 
 fn fetch_calendar(url: &str) -> Result<Vec<u8>, String> {
     let config = curl_url_config(url)?;
-    fetch(&config, ics::MAX_BYTES, "text/calendar, text/plain;q=0.8, */*;q=0.5").map_err(|e| match e {
+    fetch(&config, ics::MAX_BYTES, "text/calendar, text/plain;q=0.8, */*;q=0.5", Onward::Followed).map_err(|e| match e {
         Failed::NoCurl => "Refreshing linked calendars needs curl, which wasn't found on this computer.".into(),
         Failed::TooLarge => format!("The calendar is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)),
         Failed::Curl(code, said) => curl_error(code, &said),
@@ -193,8 +201,10 @@ pub(crate) enum Failed {
 }
 
 /// Download at most `max` bytes. `config` tells curl the address.
-fn fetch(config: &str, max: usize, accept: &str) -> Result<Vec<u8>, Failed> {
-    let mut child = curl(max, accept).spawn().map_err(|e| match e.kind() {
+fn fetch(config: &str, max: usize, accept: &str, onward: Onward) -> Result<Vec<u8>, Failed> {
+    // Room for an address after the largest body.
+    let most = if onward == Onward::Told { max + 2 * MAX_URL_LEN } else { max };
+    let mut child = curl(max, accept, onward).spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Failed::NoCurl,
         _ => Failed::Other(format!("Could not start curl: {e}")),
     })?;
@@ -207,8 +217,8 @@ fn fetch(config: &str, max: usize, accept: &str) -> Result<Vec<u8>, Failed> {
     let mut body = Vec::new();
     if let Some(out) = child.stdout.take() {
         // Never hold more than the limit, whatever the server sends.
-        let read = out.take(max as u64 + 1).read_to_end(&mut body);
-        if read.is_err() || body.len() > max {
+        let read = out.take(most as u64 + 1).read_to_end(&mut body);
+        if read.is_err() || body.len() > most {
             let _ = child.kill();
         }
         if let Err(e) = read {
@@ -222,27 +232,48 @@ fn fetch(config: &str, max: usize, accept: &str) -> Result<Vec<u8>, Failed> {
         let _ = e.take(4096).read_to_string(&mut err);
     }
     let status = child.wait().map_err(|e| Failed::Other(format!("Download failed: {e}")))?;
-    if body.len() > max || status.code() == Some(63) {
+    if body.len() > most || status.code() == Some(63) {
         return Err(Failed::TooLarge);
     }
     if status.success() { Ok(body) } else { Err(Failed::Curl(status.code(), err)) }
 }
 
-/// Download a picture from an `https://` address on the public web, for an
-/// assistant the user lets do that (`mcp::web`).
-pub(crate) fn fetch_picture(url: &str, max: usize) -> Result<Vec<u8>, String> {
+/// Split what curl wrote with [`Onward::Told`]: the body, and where the site
+/// sends on to.
+fn sent_on(mut out: Vec<u8>) -> (Vec<u8>, String) {
+    let at = out.iter().rposition(|b| *b == b'\n').unwrap_or(out.len());
+    let to = String::from_utf8_lossy(out.get(at + 1..).unwrap_or_default()).trim().to_owned();
+    out.truncate(at);
+    (out, to)
+}
+
+/// Download a picture from an `https://` address, for an assistant the user
+/// lets do that (`mcp::web`). `allowed` is asked about each address on the
+/// way there.
+pub(crate) fn fetch_picture(url: &str, max: usize, allowed: impl Fn(&str) -> Result<(), String>) -> Result<Vec<u8>, String> {
+    let mut url = url.to_owned();
+    for _ in 0..=5 {
+        allowed(&url)?;
+        let (body, to) = sent_on(fetch_one(&url, max)?);
+        if to.is_empty() {
+            return if body.len() > max { Err(format!("it is larger than {} MB", max / (1024 * 1024))) } else { Ok(body) };
+        }
+        url = to;
+    }
+    Err("it leads to too many other addresses".into())
+}
+
+fn fetch_one(url: &str, max: usize) -> Result<Vec<u8>, String> {
     let config = curl_url_config(url)?;
-    fetch(&config, max, "image/png, image/jpeg, image/webp, image/gif, image/bmp, */*;q=0.1").map_err(|e| match e {
+    fetch(&config, max, "image/png, image/jpeg, image/webp, image/gif, image/bmp, */*;q=0.1", Onward::Told).map_err(|e| match e {
         Failed::NoCurl => "downloading needs curl, which isn't on this computer".into(),
         Failed::TooLarge => format!("it is larger than {} MB", max / (1024 * 1024)),
         Failed::Curl(Some(22), said) => match said.split_whitespace().last().filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())) {
             Some(code) => format!("the site answered with error {code}"),
             None => "the site refused the request".into(),
         },
-        Failed::Curl(Some(1), _) => "it leads to an address that isn't https".into(),
         Failed::Curl(Some(6 | 7), _) => "the site can't be reached".into(),
         Failed::Curl(Some(28), _) => "the site took too long to answer".into(),
-        Failed::Curl(Some(47), _) => "it leads to too many other addresses".into(),
         Failed::Curl(Some(code), _) => format!("the download failed (curl error {code})"),
         Failed::Curl(None, _) => "the download was interrupted".into(),
         Failed::Other(why) => why,
@@ -632,7 +663,11 @@ mod tests {
 
     #[test]
     fn curl_runs_https_only_without_a_shell_or_config() {
-        let cmd = curl(ics::MAX_BYTES, "text/calendar");
+        let cmd = curl(1, "image/png", Onward::Told);
+        assert!(!cmd.get_args().any(|a| a == "--location"), "each address on the way is looked at first");
+        assert_eq!(sent_on(b"a\nb\nhttps://example.org/x".to_vec()), (b"a\nb".to_vec(), "https://example.org/x".into()));
+        assert_eq!(sent_on(b"\x89PNG\n\n".to_vec()), (b"\x89PNG\n".to_vec(), String::new()));
+        let cmd = curl(ics::MAX_BYTES, "text/calendar", Onward::Followed);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[0], "-q");
         for pair in [["--proto", "=https"], ["--proto-redir", "=https"], ["--max-redirs", "5"]] {

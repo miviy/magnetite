@@ -91,15 +91,20 @@ fn public(host: &str) -> bool {
     host.contains('.') && !host.starts_with('[') && !number && !["localhost", "local", "internal", "intranet", "lan", "home", "corp", "arpa", "test"].contains(&last)
 }
 
-pub fn download(address: &str) -> Result<Fetched, String> {
-    let address = address.trim();
+/// Whether an address, given or one it leads to, may be downloaded.
+fn allowed(address: &str) -> Result<(), String> {
     if !address.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         return Err("only https:// addresses can be downloaded".into());
     }
     if !public(site(address)) {
         return Err("only sites on the public web can be used".into());
     }
-    let bytes = crate::feeds::fetch_picture(address, MAX_BYTES)?;
+    Ok(())
+}
+
+pub fn download(address: &str) -> Result<Fetched, String> {
+    let address = address.trim();
+    let bytes = crate::feeds::fetch_picture(address, MAX_BYTES, allowed)?;
     let path = address.split(['?', '#']).next().unwrap_or(address);
     let name = path.splitn(4, '/').nth(3).and_then(|p| p.rsplit('/').next()).unwrap_or_default();
     Fetched::keep(&bytes, &crate::notes::links::percent_decode(name))
