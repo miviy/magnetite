@@ -477,8 +477,11 @@ fn action(args: &Value) -> &str {
 /// open, else directly on the files.
 pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
     let (outcome, pictures) = reach(root, tool, args).unwrap_or_else(|why| (Err(why), Pictures::default()));
-    let content = pictures.content(&Storage::new(root.to_path_buf()).notes_root());
-    (outcome, content)
+    let text_len = outcome.as_ref().map_or(0, |text| Value::from(text.as_str()).to_string().len());
+    match pictures.content(&Storage::new(root.to_path_buf()).notes_root(), text_len) {
+        Ok(content) => (outcome, content),
+        Err(why) => (Err(why), Vec::new()),
+    }
 }
 
 #[cfg(test)]
@@ -1470,7 +1473,7 @@ mod tests {
         assert!(text.is_ok() && pictures.side == 512);
         let bytes = serde_json::to_vec(&Reply { ok: true, text: String::new(), pictures }).unwrap();
         let reply: Reply = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(reply.pictures.content(&st.notes.root), closed);
+        assert_eq!(reply.pictures.content(&st.notes.root, 0).unwrap(), closed);
         drop(st);
         fs::remove_dir_all(root).unwrap();
     }
