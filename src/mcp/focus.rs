@@ -98,7 +98,12 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
             if sessions == 0 || !(-MOST_LOGGED..=MOST_LOGGED).contains(&sessions) {
                 return Err(format!("sessions must be 1 to {MOST_LOGGED}, or below zero to take some back"));
             }
-            let sessions = sessions as i32;
+            // Only those that are there can be taken back.
+            let there = task.as_ref().map_or(st.pomodoro.sessions_today, |t| t.pomodoros);
+            let sessions = (sessions as i32).max(0i32.saturating_sub_unsigned(there));
+            if sessions == 0 {
+                return Err("There are no sessions to take back".into());
+            }
             if let Some(t) = task.as_ref().and_then(|t| st.store.task_mut(t.id)) {
                 t.pomodoros = t.pomodoros.saturating_add_signed(sessions);
             }
@@ -208,6 +213,8 @@ mod tests {
         assert!(call(json!({"timer": "stop"})).unwrap().0.contains("No focus session is running"));
         assert!(call(json!({"timer": "log", "sessions": 2, "minutes": 30})).unwrap().0.starts_with("Logged 2 focus sessions"));
         assert!(call(json!({})).unwrap().0.contains("Today: 2 sessions (60 min"));
+        assert!(call(json!({"timer": "log", "id": task, "sessions": -1})).unwrap_err().contains("no sessions"));
+        assert!(call(json!({"timer": "log", "sessions": -9, "minutes": 30})).unwrap().0.starts_with("Took back 2 focus sessions"));
         for sessions in [0, 101, i64::MIN] {
             assert!(call(json!({"timer": "log", "sessions": sessions})).unwrap_err().contains("1 to 100"));
         }
