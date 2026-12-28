@@ -349,7 +349,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         };
         let named = if manage {
             let rel = manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?)?;
-            Some(Target { rel, under: Vec::new() })
+            Some(Target { rel, under: String::new() })
         } else {
             existing(&args, st)
         };
@@ -618,15 +618,18 @@ fn run_items(root: &Path, items: &[Value]) -> super::server::Answer {
 /// What the note called `path` is called since saving renamed it.
 fn new_name(renamed: &[(String, String)], path: &str) -> Option<String> {
     let plain = |p: &str| p.strip_suffix(".md").unwrap_or(p).to_lowercase();
-    let (note, under) = path.split_at(path.find('#').unwrap_or(path.len()));
-    let mut now = note.to_owned();
-    for (before, after) in renamed {
-        let (want, had) = (plain(&now), plain(before));
-        if want == had || had.strip_suffix(&want).is_some_and(|folder| folder.ends_with('/')) {
-            now.clone_from(after);
+    // A name may hold the sign that comes before a heading.
+    std::iter::once(path.len()).chain(path.rmatch_indices('#').map(|(at, _)| at)).find_map(|end| {
+        let (note, under) = path.split_at(end);
+        let mut now = note.to_owned();
+        for (before, after) in renamed {
+            let (want, had) = (plain(&now), plain(before));
+            if want == had || had.strip_suffix(&want).is_some_and(|folder| folder.ends_with('/')) {
+                now.clone_from(after);
+            }
         }
-    }
-    (now != note).then(|| now + under)
+        (now != note).then(|| now + under)
+    })
 }
 
 /// For a `draw`, its arguments with the finished picture, made here so that
@@ -1212,6 +1215,7 @@ mod tests {
             assert_eq!(new_name(&renamed, path).as_deref(), Some("School/New.md"), "{path}");
         }
         assert_eq!(new_name(&renamed, "Old#Part").as_deref(), Some("School/New.md#Part"));
+        assert_eq!(new_name(&[("C# x.md".into(), "D.md".into())], "C# x").as_deref(), Some("D.md"));
         assert!(new_name(&renamed, "ld").is_none() && new_name(&renamed, "Other/Old").is_none());
     }
 

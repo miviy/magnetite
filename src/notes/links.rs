@@ -658,7 +658,7 @@ fn merged<'a>(a: &'a [u32], b: &'a [u32]) -> impl Iterator<Item = u32> + 'a {
 
 /// A name as a wiki link destination: the characters that would end or
 /// split the link are percent-encoded (they decode back when followed).
-fn encode_wiki(s: &str) -> String {
+pub(crate) fn encode_wiki(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for (i, c) in s.char_indices() {
         match c {

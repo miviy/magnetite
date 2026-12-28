@@ -1418,7 +1418,8 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Result<(String, Range<usize>), 
 fn read(cx: &mut Cx, a: &Args) -> Outcome {
     let path = a.need_str("path")?;
     let allowed = cx.settings.mcp.notes_pictures;
-    let target = match Target::find(cx.notes, path) {
+    let found = resolve_note(cx.notes, path);
+    let target = match found {
         // Not a note: a picture in the notes folder, shown larger than in one.
         Err(_) if images::attach::looks_like_image(Path::new(path.trim())) => {
             if !allowed {
@@ -1432,7 +1433,7 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
             cx.pictures = Pictures { side: FULL_SIDE, items: vec![Picture { rel: rel.clone(), line: None }], folders, ..Pictures::default() };
             return Ok(rel);
         }
-        found => found?,
+        _ => Target::find(cx.notes, path)?,
     };
     let rel = target.rel.clone();
     let mut text = read_note(cx.notes, &rel)?;
@@ -1441,7 +1442,7 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
         text = text[target.range(&text, cx.settings)?].trim_end().to_owned();
     }
     let (mut out, shown) = read_page(&target.label(), &text, a)?;
-    if target.under.is_empty() && shown.start == 0 && shown.end < text.trim_end().len() {
+    if target.under.is_empty() && shown.start == 0 && shown.end > 0 && shown.end < text.trim_end().len() {
         out.push_str(&sections::rest(&rel, &text, shown.end, cx.settings));
     }
     let wanted = a.bool("pictures")?.unwrap_or(true);
@@ -1554,7 +1555,9 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
                         // The part goes, its heading too.
                         return Ok(String::new());
                     }
-                    let keeps = sections::headings(&target.rel, &new, cx_settings).first().is_none_or(|h| !new[..h.range.start].trim().is_empty());
+                    // Text that begins with a heading of its own rank, or a higher one, replaces it.
+                    let rank = |text: &str| sections::headings(&target.rel, text, cx_settings).first().filter(|h| text[..h.range.start].trim().is_empty()).map(|h| h.rank);
+                    let keeps = rank(&new).is_none_or(|new| rank(old).is_some_and(|old| old < new));
                     if keeps {
                         let heading = old.lines().next().unwrap_or_default();
                         new = format!("{heading}{}{new}", newline(old));
@@ -1615,15 +1618,17 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
         return Err("A note can't link to itself".into());
     }
     let mut dest = if to.rel == rel { String::new() } else { crate::notes::links::Names::new(&cx.notes.entries, &cx.store.note_aliases).wiki_dest(&to.rel, &rel) };
-    if let Some(heading) = to.under.last() {
-        // As the note writes it, and only one that is there.
+    if !to.under.is_empty() {
+        // As the note writes it, and only one that following the link finds.
         let text = read_note(cx.notes, &to.rel)?;
         let start = to.range(&text, cx.settings)?.start;
-        let title = sections::headings(&to.rel, &text, cx.settings).into_iter().find(|h| h.range.start == start).map_or_else(|| heading.clone(), |h| h.title);
-        if title.contains(['[', ']', '|', '#']) {
-            return Err(format!("The heading \u{201c}{title}\u{201d} can't be linked to because of the signs in it; link to the note"));
+        let all = sections::headings(&to.rel, &text, cx.settings);
+        let title = all.iter().find(|h| h.range.start == start).map_or("", |h| h.title.as_str());
+        let first = all.iter().find(|h| crate::notes::links::heading_matches(&h.title, title));
+        if title.contains('[') || first.is_none_or(|h| h.range.start != start) {
+            return Err(format!("A link can't lead to this heading: another \u{201c}{title}\u{201d} comes before it, or it holds a bracket. Link to the note, or edit the heading"));
         }
-        dest = format!("{dest}#{title}");
+        dest = format!("{dest}#{}", crate::notes::links::encode_wiki(title));
     }
     let find = a.str("find")?.filter(|f| !f.is_empty());
     let link = match find {
@@ -1984,6 +1989,12 @@ fn change_part(cx: &mut Cx, target: &Target, edit: impl FnOnce(&str) -> Result<S
 
 fn create_note(cx: &mut Cx, path: &str, text: &str) -> Result<String, String> {
     let path = path.trim().trim_matches('/');
+    // It would take the place of that part in later calls. "C# basics" is a name.
+    if let Ok(part) = Target::find(cx.notes, path) {
+        if !part.under.is_empty() && path.contains(&format!("#{}", part.under)) {
+            return Err(format!("{} is a note: append to it to add the heading \u{201c}{}\u{201d}", part.rel, part.under));
+        }
+    }
     if text.len() as u64 > MAX_EDIT_BYTES {
         return Err("The note would be too large to edit".into());
     }
@@ -2723,6 +2734,31 @@ mod tests {
         w.ok("notes", json!({"action": "link", "path": "Essay#Plan", "to": "Essay#End"}));
         assert!(get(&mut w).contains("Start\n[[#End]]\n\n# Sources"), "{}", get(&mut w));
         assert!(w.call("notes", json!({"action": "link", "path": "Other", "to": "Essay#Gone"})).is_err());
+
+        assert!(w.call("notes", json!({"action": "create", "path": "Essay#New", "text": "x"})).unwrap_err().contains("append"));
+
+        // Signs in names and titles, and headings that come twice.
+        w.ok("notes", json!({"action": "create", "path": "C", "text": "# Syntax\nc\n"}));
+        w.ok("notes", json!({"action": "create", "path": "C#", "text": "# Syntax\nsharp\n\n# C# basics\nb\n\n# Using %20 | x\ny\n\n# One\n## Same\n1\n# Two\n## Same\n2\n"}));
+        assert!(w.ok("notes", json!({"action": "read", "path": "C##Syntax"})).contains("sharp"));
+        assert!(w.ok("notes", json!({"action": "read", "path": "C#.md#C# basics"})).contains("\nb"));
+        assert!(w.ok("notes", json!({"action": "read", "path": "C#.md#Two#Same"})).contains("\n2"));
+        w.ok("notes", json!({"action": "link", "path": "Other", "to": "C#.md#Using %20 | x"}));
+        assert!(read_note(&w.notes, "Other.md").unwrap().ends_with("[[C%23#Using %2520 %7C x]]\n"), "{}", read_note(&w.notes, "Other.md").unwrap());
+        w.ok("notes", json!({"action": "link", "path": "Other", "to": "C#.md#One#Same"}));
+        assert!(w.call("notes", json!({"action": "link", "path": "Other", "to": "C#.md#Two#Same"})).is_err());
+
+        // A subheading first keeps the part's own; one in a quote doesn't end it.
+        w.ok("notes", json!({"action": "create", "path": "Week", "text": "## Log\nold\n\n> ## Tip\n> x\n\nend\n"}));
+        assert!(w.ok("notes", json!({"action": "read", "path": "Week#Log"})).contains("end"));
+        let version = w.version("Week#Log");
+        w.ok("notes", json!({"action": "write", "path": "Week#Log", "text": "### Monday\nx\n", "version": version}));
+        assert_eq!(read_note(&w.notes, "Week.md").unwrap(), "## Log\n### Monday\nx\n");
+        assert!(!w.ok("notes", json!({"action": "read", "path": "Week", "offset": 99})).contains("Still"));
+
+        std::fs::write(w.root.join("Notes database/Paper.tex"), "\\begin{document}\n\\section{End}\nDone.\n\\end{document}\n").unwrap();
+        w.ok("notes", json!({"action": "append", "path": "Paper.tex#End", "text": "More."}));
+        assert!(read_note(&w.notes, "Paper.tex").unwrap().contains("Done.\nMore.\n\\end{document}"));
 
         // Windows line endings stay.
         std::fs::write(w.root.join("Notes database/Win.md"), "# A\r\none\r\n\r\n# B\r\ntwo\r\n").unwrap();
