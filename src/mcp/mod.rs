@@ -9,6 +9,7 @@
 pub mod access;
 mod manage;
 pub mod bridge;
+mod draw;
 mod pictures;
 mod server;
 pub mod tools;

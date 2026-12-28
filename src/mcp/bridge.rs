@@ -476,6 +476,11 @@ fn action(args: &Value) -> &str {
 /// Run a call for the data folder at `root`: through the window when it is
 /// open, else directly on the files.
 pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
+    let drawn = match drawn(root, tool, args) {
+        Ok(args) => args,
+        Err(answer) => return (answer, Vec::new()),
+    };
+    let args = drawn.as_ref().unwrap_or(args);
     let (outcome, pictures) = reach(root, tool, args).unwrap_or_else(|why| (Err(why), Pictures::default()));
     if pictures.find.is_some() && outcome.is_ok() {
         // The list is the whole answer. It is made here, since looking
@@ -487,6 +492,43 @@ pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
     match pictures.content(&Storage::new(root.to_path_buf()).notes_root(), text_len) {
         Ok(content) => (outcome, content),
         Err(why) => (Err(why), Vec::new()),
+    }
+}
+
+/// For a `draw`, its arguments with the finished picture, made here so that
+/// the window never waits for it. An error is the whole answer: what is
+/// wrong with the text, or how to write one.
+fn drawn(root: &Path, tool: &str, args: &Value) -> Result<Option<Value>, Outcome> {
+    if tool != "notes" || action(args) != "draw" {
+        return Ok(None);
+    }
+    let make = || -> Result<Option<Value>, String> {
+        let settings = read_settings(&Storage::new(root.to_path_buf()))?;
+        access::check(&settings.mcp, tool, args).map_err(|r| r.message())?;
+        if args.get(tools::DRAWN).is_some() {
+            return Err(format!("Unknown field \u{201c}{}\u{201d}", tools::DRAWN));
+        }
+        tools::check_write(tool, args)?;
+        let text = match args.get("text") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(text)) if text.trim().is_empty() => return Ok(None),
+            Some(Value::String(text)) => text,
+            Some(_) => return Err("text must be a string".into()),
+        };
+        let drawn = super::draw::draw(text, &settings)?;
+        let mut hex = String::with_capacity(drawn.png.len() * 2);
+        for b in &drawn.png {
+            hex.extend([b >> 4, b & 15].map(|d| char::from_digit(d.into(), 16).unwrap_or('0')));
+        }
+        let mut args = args.clone();
+        args["text"] = drawn.title.into();
+        args[tools::DRAWN] = hex.into();
+        Ok(Some(args))
+    };
+    match make() {
+        Ok(Some(args)) => Ok(Some(args)),
+        Ok(None) => Err(Ok(super::draw::HELP.into())),
+        Err(why) => Err(Err(why)),
     }
 }
 
@@ -829,6 +871,29 @@ mod tests {
         assert!(!root.join(ENDPOINT_FILE).exists(), "the endpoint goes with the window");
         drop(lock);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_diagram_is_drawn_into_a_note() {
+        let root = tmpdir("draw");
+        save_settings(&root, access::recommended());
+        let notes = |args: Value| run_all(&root, "notes", &args);
+        assert!(notes(json!({"action": "create", "path": "Plan.md", "text": "# Plan\n\nEnd"})).0.is_ok());
+        // How to, and what is wrong, change nothing.
+        assert!(notes(json!({"action": "draw"})).0.unwrap().contains("one thing per line"));
+        assert!(notes(json!({"action": "draw", "path": "Plan", "text": "a: what"})).0.unwrap_err().starts_with("Line 1:"));
+        assert!(notes(json!({"action": "draw", "path": "Plan", "png": "00"})).0.unwrap_err().contains("Unknown field"));
+        assert!(notes(json!({"action": "draw", "path": "Plan", "find": "nothing", "text": "a -> b"})).0.is_err());
+        let folder = Storage::new(root.clone()).notes_root();
+        assert!(!folder.join("Plan.assets").exists());
+
+        let (said, shown) = notes(json!({"action": "draw", "path": "Plan", "find": "# Plan", "text": "title \"The [way]\"\na -> b"}));
+        assert!(said.unwrap().contains("Drew a diagram in Plan.md"));
+        assert!(shown[0]["text"].as_str().unwrap().starts_with("Line 3: Plan.assets/The") && shown[1]["type"] == "image", "{shown:?}");
+        let text = fs::read_to_string(folder.join("Plan.md")).unwrap();
+        assert!(text.starts_with("# Plan\n\n![The way|") && text.ends_with(".png>)\n\nEnd"), "{text}");
+        let file = fs::read_dir(folder.join("Plan.assets")).unwrap().next().unwrap().unwrap().path();
+        assert!(crate::notes::drawing::file::read(&fs::read(file).unwrap()).unwrap().is_some(), "it can be edited");
     }
 
     #[test]

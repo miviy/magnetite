@@ -127,7 +127,7 @@ fn load(path: &Path, root: &Path, sharpness: f32, max_side: usize, mut letters: 
 }
 
 /// The picture of `drawing` as a file. Returns it and how wide it shows.
-fn encode(drawing: &Drawing, layer: &Layer, trim: bool) -> io::Result<Vec<u8>> {
+pub fn encode(drawing: &Drawing, layer: &Layer, trim: bool) -> io::Result<Vec<u8>> {
     let part = drawing.shown(trim);
     let mut png = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new_with_quality(

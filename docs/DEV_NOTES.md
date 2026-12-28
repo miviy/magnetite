@@ -772,7 +772,11 @@ call runs.
   assistant can write a link to any file on the computer, so the only other places are
   `McpSettings::picture_folders`, which the user picks in the system's dialog and no tool can change.
   `add_picture` always leaves a copy with the note (`NoteStore::add_image`), and takes it back if the
-  note can't be changed. `find_pictures` runs in the server process too. Each picture is encoded anew, which drops its metadata.
+  note can't be changed. `find_pictures` runs in the server process too.
+  `draw` (`mcp/draw.rs`) turns lines of text into a `notes::drawing::Drawing`: shapes without a
+  place are put in layers along their arrows. The server process does that and paints the PNG
+  (`bridge::drawn`), so the window only keeps the file. How to write one is what `draw` answers
+  without a text, not in the tool list, which every chat pays for. Each picture is encoded anew, which drops its metadata.
 * Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished
   tasks are asked for. Archived rows have no id, since no other action can reach them.
 * Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`

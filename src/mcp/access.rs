@@ -19,7 +19,7 @@ pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > A
 
 /// The actions of each tool, as their schemas list them.
 pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists"];
-pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "move", "delete"];
+pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "draw", "move", "delete"];
 pub const EVENT_ACTIONS: &[&str] = &["list", "add", "update", "delete"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ impl Perm {
             CalendarDelete => "Move events to the trash, where you can restore them, or delete one day of a repeating event.",
             NotesRead => "List, search and read notes, and see what links to them.",
             NotesPictures => "Send the pictures in a note along when an assistant reads it. Only pictures in the notes folder and in the picture folders.",
-            NotesAdd => "Create notes, add text at the end of a note, and add pictures from the picture folders.",
+            NotesAdd => "Create notes, add text at the end of a note, draw diagrams, and add pictures from the picture folders.",
             NotesChange => "Replace a note's text, edit part of it, or add a link to another note. Replaced text stays in the note's history.",
             NotesMove => "Rename and move notes and folders. Links to them in other notes are updated, as when you move them.",
             NotesDelete => "Move notes and folders to the trash. You can restore them from the Trash.",
@@ -215,7 +215,7 @@ pub fn needs(tool: &str, action: &str) -> Option<Perm> {
         ("calendar", "delete") => CalendarDelete,
         ("notes", "list" | "search" | "read" | "links") => NotesRead,
         ("notes", "find_pictures") => NotesPictures,
-        ("notes", "create" | "append" | "add_picture") => NotesAdd,
+        ("notes", "create" | "append" | "add_picture" | "draw") => NotesAdd,
         ("notes", "write" | "edit" | "link") => NotesChange,
         ("notes", "move") => NotesMove,
         ("notes", "delete") => NotesDelete,

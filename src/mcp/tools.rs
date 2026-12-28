@@ -89,6 +89,7 @@ const DESCRIBED: [Described; 3] = [
             ("link", "link to `to` around find or at the end."),
             ("find_pictures", "find_pictures: files that may be added."),
             ("add_picture", "add_picture: file into note path after find, or at the end; text describes it."),
+            ("draw", "draw a diagram into path; without text it says how."),
             ("move", "move to `to`; links follow."),
             ("delete", "delete to trash."),
         ],
@@ -214,7 +215,7 @@ pub fn list(s: &model::McpSettings) -> Value {
         let mut hints = json!({"openWorldHint": false});
         if on.iter().all(|action| write_fields(tool.name, action).is_none()) {
             hints["readOnlyHint"] = true.into();
-        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture")) {
+        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture" | "draw")) {
             hints["destructiveHint"] = false.into();
         }
         tools.push(json!({
@@ -240,6 +241,7 @@ fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("calendar", "delete") => &["id", "date", "series"],
         ("notes", "create" | "append") => &["path", "text"],
         ("notes", "add_picture") => &["path", "file", "find", "text"],
+        ("notes", "draw") => &["path", "find", "text", DRAWN],
         ("notes", "write") => &["path", "text", "version"],
         ("notes", "edit") => &["path", "find", "replace"],
         ("notes", "link") => &["path", "to", "find"],
@@ -333,7 +335,10 @@ const TASK_FIELDS: &[&str] = &[
     "action", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset",
 ];
-pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file"];
+pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", DRAWN];
+/// The finished picture of a `draw`, in hex: the server puts it in place of
+/// what the assistant wrote (`bridge::drawn`).
+pub(super) const DRAWN: &str = "png";
 const EVENT_FIELDS: &[&str] =
     &["action", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query"];
 
@@ -1341,6 +1346,7 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             Ok(String::new())
         }
         "add_picture" => add_picture(cx, a),
+        "draw" => add_drawing(cx, a),
         "create" => {
             let text = a.str("text")?.unwrap_or("");
             let rel = create_note(cx, a.need_str("path")?, text)?;
@@ -1487,14 +1493,51 @@ fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
         storage => storage,
     };
     let added = cx.notes.add_image(&rel, &source, storage, &cx.notes.image_folder).map_err(|e| cannot(e.to_string()))?;
-    let alt = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or(added.alt);
+    let alt = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or_else(|| added.alt.clone());
     let markup = images::links::markup(&alt, &added.dest);
+    show_added(cx, &rel, find, &markup, added).map(|(rel, _)| format!("Added a picture to {rel}\n{markup}"))
+}
+
+/// Keep a drawing the server made from the assistant's text, and show it.
+fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
+    let Some(png) = a.str(DRAWN)? else { return Ok(super::draw::HELP.into()) };
+    let rel = resolve_note(cx.notes, a.need_str("path")?)?;
+    if !cx.notes.holds_image_links(&rel) {
+        return Err(format!("{rel} can't show drawings: only Markdown notes can"));
+    }
+    let byte = |pair: &[u8]| std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok());
+    let png = png.as_bytes().chunks(2).map(byte).collect::<Option<Vec<u8>>>().ok_or("The drawing arrived damaged")?;
+    let opened = crate::notes::drawing::file::read(&png).map_err(|e| e.to_string())?.ok_or("The drawing arrived damaged")?;
+    let find = a.str("find")?.filter(|f| !f.is_empty());
+    with_picture(&read_note(cx.notes, &rel)?, find, "![](a.png)")?;
+    let title = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or_else(|| "Diagram".into());
+    let storage = images::attach::storage_for(&rel, cx.settings.image_storage);
+    let name: String = title.chars().take(60).collect();
+    let added = cx.notes.add_made_image(&rel, &png, name.trim(), opened.shown.round() as u16, storage, &cx.notes.image_folder);
+    let added = added.map_err(|e| format!("The drawing can't be kept: {e}"))?;
+    let (markup, file) = (added.markup.clone(), added.file.clone());
+    let (rel, line) = show_added(cx, &rel, find, &markup, added)?;
+    if let Some(file) = file.filter(|_| cx.settings.mcp.notes_pictures) {
+        // So that the assistant sees how it came out.
+        cx.pictures = Pictures { side: cx.settings.mcp.picture_size.side(), items: vec![Picture { rel: file, line: Some(line) }], ..Default::default() };
+    }
+    Ok(format!("Drew a diagram in {rel}\n{markup}\nThe user can edit it in Magnetite. To change it yourself, draw it again and edit this line out."))
+}
+
+/// Put `markup` for a picture that was just `added` into the note, or take
+/// the picture's file back. Returns the note and the line it is on.
+fn show_added(cx: &mut Cx, rel: &str, find: Option<&str>, markup: &str, added: images::attach::Added) -> Result<(String, usize), String> {
     let copy = added.file.filter(|_| !added.reused).and_then(|f| cx.notes.identity_of(&f).map(|identity| (f, identity)));
-    let changed = change_note(cx, &rel, |old| with_picture(old, find, &markup));
+    let mut line = 0;
+    let changed = change_note(cx, rel, |old| {
+        let new = with_picture(old, find, markup)?;
+        line = new.find(markup).map_or(0, |at| new[..at].matches('\n').count()) + 1;
+        Ok(new)
+    });
     if let (Err(_), Some((file, identity))) = (&changed, copy) {
         let _ = cx.notes.discard_copy(&file, identity);
     }
-    changed.map(|rel| format!("Added a picture to {rel}\n{markup}"))
+    changed.map(|rel| (rel, line))
 }
 
 /// `text` with the picture `markup` in a paragraph of its own: after the
@@ -3090,7 +3133,7 @@ mod tests {
         for (tool, fields) in [("tasks", TASK_FIELDS), ("notes", NOTE_FIELDS), ("calendar", EVENT_FIELDS)] {
             let schema = &all.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"];
             let mut keys: Vec<String> = schema.as_object().unwrap().keys().cloned().collect();
-            let mut want: Vec<String> = fields.iter().map(|s| s.to_string()).collect();
+            let mut want: Vec<String> = fields.iter().filter(|s| **s != DRAWN).map(|s| s.to_string()).collect();
             keys.sort();
             want.sort();
             assert_eq!(keys, want, "{tool}");
