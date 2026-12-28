@@ -2,14 +2,17 @@
 # Decides whether this run of .github/workflows/release.yml publishes a release.
 #
 # Only a merged pull request titled exactly "Release X.Y.Z" does, from a branch
-# of this repository, when Cargo.toml says X.Y.Z, no newer version is tagged and
-# the tests passed on exactly the files being released. Any other merge ends
-# with release=false. A release that can't go ahead fails, so it isn't missed.
+# of this repository, when its last commit has the same title, Cargo.toml says
+# X.Y.Z, no newer version is tagged and the tests passed on exactly the files
+# being released. Any other merge ends with release=false. A release that can't
+# go ahead fails, so it isn't missed.
 #
-# On a pull request it only checks the title against Cargo.toml and the tags,
+# A title can be edited after the review, a commit can't. So both have to say it.
+#
+# On a pull request it only checks the titles against Cargo.toml and the tags,
 # so a mistake shows before the merge.
 #
-# The title is anyone's text: it is only compared, never printed or evaluated.
+# Titles are anyone's text: they are only compared, never printed or evaluated.
 set -euo pipefail
 
 fail() {
@@ -42,18 +45,23 @@ if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
   [[ -n "$pr" ]] || fail "No merged pull request ends in this commit. Run this again if there is one."
   [[ "$pr" != *$'\n'* ]] || fail "More than one pull request ends in this commit."
   IFS=$'\t' read -r head source PR_TITLE <<<"$pr"
-elif [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+  head="$PR_HEAD"
+else
   fail "Releases come only from pull requests merged into main."
 fi
 
 [[ "$PR_TITLE" =~ ^Release\ [0-9] ]] || ordinary "the pull request isn't titled \"Release X.Y.Z\"."
 [[ "$PR_TITLE" == "Release $version" ]] || fail "The pull request's title doesn't match version $version in Cargo.toml."
+subject="$(gh api "repos/$repo/git/commits/$head" --jq '.message | split("\n")[0]')"
+[[ "$subject" == "Release $version" ]] || fail "The pull request's last commit isn't titled \"Release $version\" too."
 
 # A tag that is already on this commit is fine: that is a second try.
 tags="$(git ls-remote --tags --refs "https://github.com/$repo.git" 'v*')"
 tagged="$(awk -v ref="refs/tags/v$version" '$2 == ref { print $1 }' <<<"$tags")"
 [[ -z "$tagged" || "$tagged" == "$GITHUB_SHA" ]] || fail "v$version is already tagged on another commit."
-newest="$( (sed 's|.*refs/tags/||' <<<"$tags"; echo "v$version") | sort -V | tail -n 1)"
+# Other tags, such as v1.2.3-rc.1, say nothing about the order.
+newest="$( (sed 's|.*refs/tags/||' <<<"$tags"; echo "v$version") | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
 [[ "$newest" == "v$version" ]] || fail "$version isn't newer than $newest."
 
 [[ "$GITHUB_EVENT_NAME" == push ]] || ordinary "this pull request isn't merged yet."
@@ -71,11 +79,13 @@ tested() {
   [[ "$result" == success ]]
 }
 
-# A pull request that was up to date with main has the same files as this
-# commit, so its tests count. Otherwise the tests of this commit itself do.
+# A pull request's tests run on its merge with main. They count if it held all of
+# main, since that merge then has the same files as its last commit and as this
+# one. Otherwise the tests of this commit itself do.
 here="$(tree "$GITHUB_SHA")"
 there="$(tree "$head")"
-if ! { [[ -n "$here" && "$here" == "$there" ]] && tested "$head" pull_request; } &&
+behind="$(gh api "repos/$repo/compare/$MAIN_BEFORE...$head" --jq .behind_by)"
+if ! { [[ "$behind" == 0 && -n "$here" && "$here" == "$there" ]] && tested "$head" pull_request; } &&
   ! tested "$GITHUB_SHA" push; then
   fail "The tests haven't passed on these files. Run this again once they have on main."
 fi

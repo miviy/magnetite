@@ -55,6 +55,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MAIN_BEFORE: ${{ github.event.before }}
         run: scripts/release-plan.sh
 
   build:
@@ -185,6 +187,10 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # One at a time, so no older version slips in after the check for newer tags.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
@@ -247,7 +253,7 @@ jobs:
           # Another release may have been published while this one was built.
           tags=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" 'v*')
           tagged=$(awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' <<<"$tags")
-          newest=$( (sed 's|.*refs/tags/||' <<<"$tags"; echo "$tag") | sort -V | tail -n 1)
+          newest=$( (sed 's|.*refs/tags/||' <<<"$tags"; echo "$tag") | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
           if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]] || [ "$newest" != "$tag" ]; then
             echo "::error::$tag is tagged on another commit, or $newest is newer."
             exit 1
