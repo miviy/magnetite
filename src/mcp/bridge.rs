@@ -30,14 +30,15 @@ use serde_json::Value;
 use super::sections::Target;
 use super::access::{self, Refused};
 use super::manage;
-use super::pictures::Pictures;
+use super::pictures::{Picture, Pictures};
+use super::{redraw, web};
 use super::tools::{self, Cx, Outcome};
 use crate::plan::Plan;
 use crate::events::EventStore;
 use crate::history::events::EventHistory;
 use crate::history::log::{History, Versioned};
 use crate::history::tasks::TaskHistory;
-use crate::model::{Settings, TaskStore};
+use crate::model::{PictureSource, Settings, TaskStore};
 use crate::notes::store::NoteStore;
 use crate::state::AppState;
 use crate::storage::{self, Storage};
@@ -59,7 +60,7 @@ const SLOW: &str = "Magnetite took too long to answer; check whether the change 
 const DONE: &str = "This is done, so don't repeat it";
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
-const BRIDGE_VERSION: u32 = 5;
+const BRIDGE_VERSION: u32 = 6;
 const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
@@ -334,6 +335,10 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         return Err(refused.message());
     }
     let writes = tools::check_write(tool, args)?;
+    // Saving the canvas later would go to a drawing the note no longer shows.
+    if tool == "notes" && action(args) == "draw" && args.get("file").is_some_and(|f| !f.is_null()) && !st.in_each(|st| st.notes_ui.drawing.is_none()) {
+        return Err("The user has a drawing open in Magnetite. Nothing was changed. Try again once they have closed it".into());
+    }
     let manage = manage::handles(tool, args);
     if manage && tool == "notes" {
         st.notes.scan();
@@ -553,12 +558,14 @@ struct One {
 /// One call. `used` is how many bytes of the answer are taken already.
 fn run_one(root: &Path, tool: &str, args: &Value, used: usize) -> One {
     let only = |outcome| One { outcome, content: Vec::new(), unanswered: false, renamed: Vec::new() };
-    let drawn = match drawn(root, tool, args) {
-        Ok(args) => args,
-        Err(answer) => return only(answer),
+    let answer = match ready(root, tool, args) {
+        // A downloaded file stays until the call is done.
+        Ok(Ready::As(args, _file)) => reach(root, tool, &args),
+        Ok(Ready::Asked) => reach(root, tool, args),
+        Ok(Ready::Answer(text, pictures)) => Ok((Ok(text), pictures)),
+        Err(why) => return only(Err(why)),
     };
-    let args = drawn.as_ref().unwrap_or(args);
-    let (outcome, mut pictures) = match reach(root, tool, args) {
+    let (outcome, mut pictures) = match answer {
         Ok(answer) => answer,
         Err(why) => return One { unanswered: true, ..only(Err(why)) },
     };
@@ -668,41 +675,84 @@ fn new_name(renamed: &[(String, String)], path: &str) -> Option<String> {
     })
 }
 
-/// For a `draw`, its arguments with the finished picture, made here so that
-/// the window never waits for it. An error is the whole answer: what is
-/// wrong with the text, or how to write one.
-fn drawn(root: &Path, tool: &str, args: &Value) -> Result<Option<Value>, Outcome> {
-    if tool != "notes" || action(args) != "draw" {
-        return Ok(None);
+/// What a call became before it goes to whoever has the data.
+enum Ready {
+    /// As the assistant wrote it.
+    Asked,
+    /// With what the window needs, made or downloaded here so that it never
+    /// waits for that.
+    As(Value, Option<web::Fetched>),
+    /// Nothing is left to do.
+    Answer(String, Pictures),
+}
+
+/// Paint a `draw` and get the picture of an `add_picture` that isn't a file.
+fn ready(root: &Path, tool: &str, args: &Value) -> Result<Ready, String> {
+    let action = action(args);
+    if tool != "notes" || !matches!(action, "draw" | "add_picture") {
+        return Ok(Ready::Asked);
     }
-    let make = || -> Result<Option<Value>, String> {
-        let settings = read_settings(&Storage::new(root.to_path_buf()))?;
-        access::check(&settings.mcp, tool, args).map_err(|r| r.message())?;
-        if args.get(tools::DRAWN).is_some() {
-            return Err(format!("Unknown field \u{201c}{}\u{201d}", tools::DRAWN));
-        }
-        tools::check_write(tool, args)?;
-        let text = match args.get("text") {
-            None | Some(Value::Null) => return Ok(None),
-            Some(Value::String(text)) if text.trim().is_empty() => return Ok(None),
-            Some(Value::String(text)) => text,
-            Some(_) => return Err("text must be a string".into()),
-        };
-        let drawn = super::draw::draw(text, &settings)?;
-        let mut hex = String::with_capacity(drawn.png.len() * 2);
-        for b in &drawn.png {
-            hex.extend([b >> 4, b & 15].map(|d| char::from_digit(d.into(), 16).unwrap_or('0')));
-        }
-        let mut args = args.clone();
-        args["text"] = drawn.title.into();
-        args[tools::DRAWN] = hex.into();
-        Ok(Some(args))
+    if args.get(tools::MADE).is_some() {
+        return Err(format!("Unknown field \u{201c}{}\u{201d}", tools::MADE));
+    }
+    let storage = Storage::new(root.to_path_buf());
+    let settings = read_settings(&storage)?;
+    // Refused where the call runs, so that an open window tells the user.
+    if access::check(&settings.mcp, tool, args).is_err() {
+        return Ok(Ready::Asked);
+    }
+    tools::check_write(tool, args)?;
+    let field = |name: &str| match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str()).filter(|t| !t.trim().is_empty())),
+        Some(_) => Err(format!("{name} must be a string")),
     };
-    match make() {
-        Ok(Some(args)) => Ok(Some(args)),
-        Ok(None) => Err(Ok(super::draw::HELP.into())),
-        Err(why) => Err(Err(why)),
+    let (text, file) = (field("text")?, field("file")?);
+    let mut args = args.clone();
+    if action == "add_picture" {
+        let named = field("path")?.is_some();
+        let Some(file) = file.filter(|f| named && (web::is_address(f) || web::is_data(f))) else { return Ok(Ready::Asked) };
+        let fetched = if web::is_data(file) {
+            web::unpack(file).map_err(|why| format!("The picture can't be added: {why}"))?
+        } else if settings.mcp.pictures_from == PictureSource::Anywhere {
+            web::download(file).map_err(|why| format!("{file} can't be added: {why}"))?
+        } else {
+            return Err(format!("{file} can't be added: {}", super::pictures::NOT_THE_WEB));
+        };
+        args[tools::MADE] = fetched.path().to_str().ok_or("The picture can't be kept")?.into();
+        if web::is_data(file) {
+            args["file"] = "data:".into();
+        }
+        return Ok(Ready::As(args, Some(fetched)));
     }
+    let drawn = match (file, text) {
+        (None, None) => return Ok(Ready::Answer(super::draw::HELP.into(), Pictures::default())),
+        (None, Some(text)) => {
+            args["file"] = Value::Null;
+            super::draw::draw(text, &settings)?
+        }
+        (Some(file), text) => {
+            let file = file.trim().replace('\\', "/").trim_start_matches('/').to_owned();
+            let old = redraw::open(&storage.notes_root(), &file)?;
+            let Some(text) = text else {
+                let mut pictures = Pictures::allowed(&settings.mcp, settings.mcp.picture_size.side());
+                pictures.items.push(Picture { rel: file.clone(), line: None });
+                return Ok(Ready::Answer(redraw::list(&file, &old, &settings), pictures));
+            };
+            if field("version")? != Some(redraw::version(&old.drawing).as_str()) {
+                return Err(redraw::STALE.into());
+            }
+            args["file"] = file.into();
+            redraw::change(old, text, &settings)?
+        }
+    };
+    let mut hex = String::with_capacity(drawn.png.len() * 2);
+    for b in &drawn.png {
+        hex.extend([b >> 4, b & 15].map(|d| char::from_digit(d.into(), 16).unwrap_or('0')));
+    }
+    args["text"] = drawn.title.into();
+    args[tools::MADE] = hex.into();
+    Ok(Ready::As(args, None))
 }
 
 #[cfg(test)]
@@ -1148,7 +1198,7 @@ mod tests {
         // How to, and what is wrong, change nothing.
         assert!(notes(json!({"action": "draw"})).0.unwrap().contains("one thing per line"));
         assert!(notes(json!({"action": "draw", "path": "Plan", "text": "a: what"})).0.unwrap_err().starts_with("Line 1:"));
-        assert!(notes(json!({"action": "draw", "path": "Plan", "png": "00"})).0.unwrap_err().contains("Unknown field"));
+        assert!(notes(json!({"action": "draw", "path": "Plan", "made": "00"})).0.unwrap_err().contains("Unknown field"));
         assert!(notes(json!({"action": "draw", "path": "Plan", "find": "nothing", "text": "a -> b"})).0.is_err());
         let folder = Storage::new(root.clone()).notes_root();
         assert!(!folder.join("Plan.assets").exists());
@@ -1159,7 +1209,86 @@ mod tests {
         let text = fs::read_to_string(folder.join("Plan.md")).unwrap();
         assert!(text.starts_with("# Plan\n\n![The way v1.2|") && text.ends_with(".png>)\n\nEnd"), "{text}");
         let file = fs::read_dir(folder.join("Plan.assets")).unwrap().next().unwrap().unwrap().path();
-        assert!(crate::notes::drawing::file::read(&fs::read(file).unwrap()).unwrap().is_some(), "it can be edited");
+        assert!(crate::notes::drawing::file::read(&fs::read(&file).unwrap()).unwrap().is_some(), "it can be edited");
+
+        // Changed, it is a new file in the same place, and the old one stays.
+        let old = format!("Plan.assets/{}", file.file_name().unwrap().to_str().unwrap());
+        let (said, shown) = notes(json!({"action": "draw", "path": "Plan", "file": old}));
+        let said = said.unwrap();
+        assert!(said.starts_with(&format!("Drawing {old}, version ")) && shown[1]["type"] == "image" && shown[0]["text"].as_str().unwrap().contains("a drawing"), "{said} {}", shown[0]);
+        let version = said.lines().next().unwrap().rsplit(' ').next().unwrap();
+        let edit = |more: Value| {
+            let mut args = json!({"action": "draw", "path": "Plan", "file": old, "version": version, "text": "2: \"Start\" fill yellow"});
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            notes(args)
+        };
+        for (wrong, why) in [
+            (json!({"version": null}), "version must be"),
+            (json!({"version": "0"}), "version must be"),
+            (json!({"file": "Plan.assets/none.png"}), "can't be changed"),
+            (json!({"file": "../settings.json"}), "can't be changed"),
+            (json!({"text": "9: fill red"}), "there is no 9"),
+            (json!({"find": "End"}), "stays where it is"),
+        ] {
+            let e = edit(wrong.clone()).0.unwrap_err();
+            assert!(e.contains(why), "{wrong}: {e}");
+        }
+        assert_eq!(fs::read_dir(folder.join("Plan.assets")).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(folder.join("Plan.md")).unwrap(), text);
+        let (said, shown) = edit(json!({}));
+        let said = said.unwrap();
+        assert!(said.starts_with("Changed a drawing in Plan.md") && said.contains("text \"Start\"") && shown[1]["type"] == "image", "{said}");
+        let now = fs::read_to_string(folder.join("Plan.md")).unwrap();
+        assert!(now.starts_with("# Plan\n\n![The way v1.2|") && now.contains(" 2.png>)") && now.ends_with("\n\nEnd"), "{now}");
+        assert!(file.exists());
+        // The note no longer shows the old one.
+        assert!(edit(json!({})).0.unwrap_err().contains("doesn't show"));
+        assert_eq!(fs::read_dir(folder.join("Plan.assets")).unwrap().count(), 2, "a refused change leaves nothing behind");
+        // It takes the permission to change notes, not only to add to them.
+        let mut s = access::recommended();
+        s.notes_change = false;
+        save_settings(&root, s);
+        assert!(edit(json!({})).0.unwrap_err().starts_with("Not allowed"));
+        assert!(notes(json!({"action": "draw", "path": "Plan", "file": old})).0.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_the_user_has_open_is_not_changed() {
+        let root = tmpdir("open-drawing");
+        save_settings(&root, access::recommended());
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let rel = st.notes.create_note("", "Journal", crate::notes::format::Format::Markdown, "x\n").unwrap();
+        assert!(st.open_note(&rel));
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        crate::notes::drawing::session::new(&ctx, &mut st);
+        assert!(st.notes_ui.drawing.is_some());
+        let args = json!({"action": "draw", "path": "Plan", "file": "Plan.assets/a.png", "version": "1", "text": "", "made": "00"});
+        assert!(run_in_app(&mut st, "notes", &args).unwrap_err().contains("has a drawing open"));
+        st.notes_ui.drawing = None;
+        assert!(run_in_app(&mut st, "notes", &args).unwrap_err().starts_with("No note"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_picture_that_is_not_a_file_is_got_before_the_call() {
+        let root = tmpdir("sent-picture");
+        let mut s = access::recommended();
+        s.pictures_from = PictureSource::Folders;
+        s.picture_folders = vec![root.to_str().unwrap().to_owned()];
+        save_settings(&root, s);
+        run(&root, "notes", &json!({"action": "create", "path": "Lab", "text": "x"})).unwrap();
+        let mut data = "data:image/png;base64,".to_owned();
+        crate::notes::print::base64(&crate::notes::images::test_png(3), &mut data);
+        let add = |file: &str| run(&root, "notes", &json!({"action": "add_picture", "path": "Lab", "file": file, "text": "Cell"}));
+        assert!(add("https://example.org/a.png").unwrap_err().contains("from the web"));
+        let said = add(&data).unwrap();
+        assert!(said.starts_with("Added a picture to Lab.md\n![Cell]("), "{said}");
+        let e = add("data:image/png;base64,aGVsbG8=").unwrap_err();
+        assert!(e.starts_with("The picture can't be added: ") && !e.contains("aGVsbG8"), "{e}");
+        assert!(run(&root, "notes", &json!({"action": "add_picture", "path": "Lab", "file": "/etc/passwd", "made": "/etc/passwd"})).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

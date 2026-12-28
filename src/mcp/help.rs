@@ -66,7 +66,10 @@ How notes are written (Markdown):
 - $x^2$ is an equation in a line; $$ on lines of their own around one shows it large (LaTeX)
 - ```python starts a code block with colours
 - ![description|300](path) shows a picture 300 wide; |left or |right before the width puts text beside it
-draw makes diagrams: call it without text for how. Pictures are copied from folders the user picked: find_pictures lists them.
+draw makes diagrams: call it without text for how. It can change a drawing in a note too, one the user made by hand as well:
+{"action":"draw","path":"Essay","file":"Essay.assets/Plan.png"} lists what is in it and says how.
+add_picture copies a picture into the notes: file is a full path, an https address, or data:image/png;base64,... .
+find_pictures lists the newest of the usual folders, or of the one in path. The user can limit where pictures come from.
 read brings the pictures of a note too; with the path of a picture, only that one. links lists links both ways.
 link writes a link to `to` around find, or at the end; add_picture too goes at the end without find.
 

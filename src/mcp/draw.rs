@@ -29,6 +29,8 @@ Magnetite places the shapes. To place one yourself: at X,Y (its middle, y goes d
 Free lines: line 0,0 100,50 200,0 · arrow 0,0 100,50 · curve 0,0 50,40 100,0, with color, width, dashed.
 paper white|clear|#rrggbb [dots|grid|lines]
 A line that starts with // is skipped. The largest picture is 2400x2400.
+To change a drawing, the user's own too: action=draw, path=the note, file=its picture's path as read shows it. Without text
+that lists what is in it and says how to change it.
 Example call: action=draw, path=Plan, text=the lines above, find=text to put it after (optional)."##;
 
 const MAX_TEXT: usize = 60_000;
@@ -47,18 +49,18 @@ const APART: f32 = 36.0;
 const STEP: f32 = 64.0;
 /// How far an arrow to the same shape goes out.
 const LOOP: f32 = 26.0;
-const FONT: f32 = 16.0;
+pub(super) const FONT: f32 = 16.0;
 const SMALL_FONT: f32 = 14.0;
 /// A label is broken into lines about this wide.
 const WRAP: f32 = 190.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Look {
-    color: Option<Rgba>,
-    fill: Option<Rgba>,
-    width: f32,
-    dash: Dash,
-    font: Option<f32>,
+pub(super) struct Look {
+    pub color: Option<Rgba>,
+    pub fill: Option<Rgba>,
+    pub width: f32,
+    pub dash: Dash,
+    pub font: Option<f32>,
 }
 
 impl Default for Look {
@@ -67,7 +69,16 @@ impl Default for Look {
     }
 }
 
+/// Something drawn already that an arrow can go to.
+#[derive(Clone, Copy)]
+pub(super) struct There {
+    pub form: Form,
+    pub frame: Rect,
+}
+
 struct Node {
+    /// Drawn already.
+    there: bool,
     /// `None`: only its label.
     form: Option<Form>,
     label: String,
@@ -92,11 +103,14 @@ struct Free {
 }
 
 #[derive(Default)]
-struct Plan {
-    title: String,
+pub(super) struct Plan {
+    /// What is in the drawing that this is added to, by its number, and
+    /// where all of it is. `None`: a new drawing.
+    onto: Option<(HashMap<usize, There>, Rect)>,
+    pub title: String,
     right: bool,
-    paper: Option<Rgba>,
-    pattern: Pattern,
+    pub paper: Option<Rgba>,
+    pub pattern: Option<Pattern>,
     nodes: Vec<Node>,
     names: HashMap<String, usize>,
     arrows: Vec<Arrow>,
@@ -113,8 +127,13 @@ pub struct Drawn {
 pub fn draw(text: &str, settings: &Settings) -> Result<Drawn, String> {
     let plan = read(text)?;
     let mut letters = Letters::new(crate::fonts::definitions(&settings.fonts).defs);
-    let paper = Paper { color: plan.paper.or_else(|| Rgba::parse(&settings.drawing.paper)).unwrap_or(Rgba::WHITE), pattern: plan.pattern };
-    let mut drawing = lay_out(&plan, paper, &mut letters)?;
+    let paper = Paper { color: plan.paper.or_else(|| Rgba::parse(&settings.drawing.paper)).unwrap_or(Rgba::WHITE), pattern: plan.pattern.unwrap_or_default() };
+    let drawing = lay_out(&plan, paper, &mut letters)?;
+    Ok(Drawn { png: paint(drawing, false, &mut letters, settings)?, title: plan.title })
+}
+
+/// The picture of `drawing` as a file, with the drawing inside.
+pub(super) fn paint(mut drawing: Drawing, trim: bool, letters: &mut Letters, settings: &Settings) -> Result<Vec<u8>, String> {
     letters.measure_all(&mut drawing);
     let scale = scale_for(drawing.size, session::sharpness(&settings.drawing), usize::MAX);
     // Painting an item takes as long as the rectangle around it is large.
@@ -123,9 +142,8 @@ pub fn draw(text: &str, settings: &Settings) -> Result<Drawn, String> {
         return Err("There are too many long lines in it. Draw fewer, or split it up".into());
     }
     let mut layer = Layer::new(drawing.size, scale);
-    layer.draw_all(&drawing, &mut letters, None);
-    let png = session::encode(&drawing, &layer, false).map_err(|e| format!("The picture couldn't be made: {e}"))?;
-    Ok(Drawn { png, title: plan.title })
+    layer.draw_all(&drawing, letters, None);
+    session::encode(&drawing, &layer, trim).map_err(|e| format!("The picture couldn't be made: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +151,7 @@ pub fn draw(text: &str, settings: &Settings) -> Result<Drawn, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
-enum Token {
+pub(super) enum Token {
     Word(String),
     Quoted(String),
     /// Heads at the start and at the end.
@@ -141,7 +159,7 @@ enum Token {
     Colon,
 }
 
-fn tokens(line: &str) -> Result<Vec<Token>, String> {
+pub(super) fn tokens(line: &str) -> Result<Vec<Token>, String> {
     const LINKS: [(&str, [bool; 2]); 4] = [("<->", [true, true]), ("->", [false, true]), ("<-", [true, false]), ("--", [false, false])];
     let mut out = Vec::new();
     let mut rest = line.trim_start();
@@ -180,15 +198,17 @@ fn tokens(line: &str) -> Result<Vec<Token>, String> {
     Ok(out)
 }
 
-fn read(text: &str) -> Result<Plan, String> {
+/// The lines of `text` that say something, with their place in it.
+pub(super) fn lines(text: &str) -> Result<impl Iterator<Item = (usize, &str)>, String> {
     if text.len() > MAX_TEXT {
         return Err(format!("text is too long: at most {MAX_TEXT} bytes"));
     }
+    Ok(text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty() && !line.trim_start().starts_with("//")))
+}
+
+fn read(text: &str) -> Result<Plan, String> {
     let mut plan = Plan::default();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() || line.trim_start().starts_with("//") {
-            continue;
-        }
+    for (i, line) in lines(text)? {
         tokens(line).and_then(|t| plan.line(&t)).map_err(|why| format!("Line {}: {why}. Call draw without text for how to write it", i + 1))?;
     }
     if plan.nodes.is_empty() && plan.free.is_empty() {
@@ -198,7 +218,15 @@ fn read(text: &str) -> Result<Plan, String> {
 }
 
 impl Plan {
-    fn line(&mut self, tokens: &[Token]) -> Result<(), String> {
+    pub fn onto(things: HashMap<usize, There>, around: Rect) -> Self {
+        Self { onto: Some((things, around)), ..Self::default() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.free.is_empty() && self.arrows.is_empty() && self.nodes.iter().all(|n| n.there)
+    }
+
+    pub fn line(&mut self, tokens: &[Token]) -> Result<(), String> {
         use Token::*;
         match tokens {
             [name @ (Word(_) | Quoted(_)), Colon, rest @ ..] => self.node(name, rest),
@@ -215,7 +243,7 @@ impl Plan {
                 self.paper = Some(if color == "clear" { Rgba([0, 0, 0, 0]) } else { tint(color, false)? });
                 match rest {
                     [] => {}
-                    [Word(p)] if Pattern::ALL.iter().any(|x| x.id() == p) => self.pattern = Pattern::from_id(p),
+                    [Word(p)] if Pattern::ALL.iter().any(|x| x.id() == p) => self.pattern = Some(Pattern::from_id(p)),
                     _ => return Err("after the paper's colour comes dots, grid or lines".into()),
                 }
                 Ok(())
@@ -234,7 +262,12 @@ impl Plan {
         if self.nodes.len() == MAX_SHAPES {
             return Err(format!("at most {MAX_SHAPES} shapes fit"));
         }
-        self.nodes.push(Node { form: Some(Form::Rect), label: name.clone(), look: Look::default(), at: None, size: None });
+        let mut node = Node { there: false, form: Some(Form::Rect), label: name.clone(), look: Look::default(), at: None, size: None };
+        if let Some((things, _)) = self.onto.as_ref().filter(|_| name.bytes().all(|b| b.is_ascii_digit())) {
+            let there = name.parse().ok().and_then(|n| things.get(&n)).ok_or_else(|| format!("there is no {name} in the drawing (names of new shapes need a letter)"))?;
+            node = Node { there: true, form: Some(there.form), label: String::new(), at: Some(there.frame.center()), size: Some(there.frame.size()), ..node };
+        }
+        self.nodes.push(node);
         self.names.insert(name.clone(), self.nodes.len() - 1);
         Ok(self.nodes.len() - 1)
     }
@@ -250,8 +283,7 @@ impl Plan {
                     rest = &rest[1..];
                 }
                 (Token::Word(w), Some(Token::Word(v))) if w == "size" => {
-                    let size = v.split_once(['x', '\u{d7}', ',']).and_then(|(w, h)| Some(vec2(number(w)?, number(h)?)));
-                    node.size = Some(size.filter(|s| s.min_elem() >= 4.0 && s.max_elem() <= MAX_SIDE).ok_or("size is written 160x60, each side from 4 to 2400")?);
+                    node.size = Some(size(v)?);
                     rest = &rest[1..];
                 }
                 (Token::Word(w), _) if w == "text" => node.form = None,
@@ -326,7 +358,7 @@ impl Plan {
 }
 
 /// Take one part of a look off `rest`.
-fn style<'a>(look: &mut Look, rest: &'a [Token]) -> Result<&'a [Token], String> {
+pub(super) fn style<'a>(look: &mut Look, rest: &'a [Token]) -> Result<&'a [Token], String> {
     let word = |t: Option<&'a Token>| if let Some(Token::Word(w)) = t { Some(w.as_str()) } else { None };
     let key = word(rest.first()).ok_or("there is something after the label that isn't known")?;
     let value = word(rest.get(1));
@@ -334,6 +366,7 @@ fn style<'a>(look: &mut Look, rest: &'a [Token]) -> Result<&'a [Token], String> 
         value.and_then(number).filter(|n| range.contains(n)).ok_or_else(|| format!("{key} is a number from {} to {}", range.start(), range.end()))
     };
     match key {
+        "solid" => look.dash = Dash::Solid,
         "dashed" => look.dash = Dash::Dashed,
         "dotted" => look.dash = Dash::Dotted,
         "color" => look.color = Some(tint(value.unwrap_or_default(), false)?),
@@ -342,10 +375,10 @@ fn style<'a>(look: &mut Look, rest: &'a [Token]) -> Result<&'a [Token], String> 
         "font" => look.font = Some(within(crate::notes::drawing::TEXT_SIZE)?),
         _ => return Err(format!("\u{201c}{key}\u{201d} isn't known there")),
     }
-    Ok(&rest[if matches!(key, "dashed" | "dotted") { 1 } else { 2 }..])
+    Ok(&rest[if matches!(key, "solid" | "dashed" | "dotted") { 1 } else { 2 }..])
 }
 
-fn form(word: &str) -> Option<Form> {
+pub(super) fn form(word: &str) -> Option<Form> {
     match word {
         "box" => Some(Form::Rect),
         "circle" => Some(Form::Ellipse),
@@ -357,7 +390,13 @@ fn number(s: &str) -> Option<f32> {
     s.parse().ok().filter(|n: &f32| n.is_finite())
 }
 
-fn point(s: &str) -> Result<Pos2, String> {
+/// `160x60`.
+pub(super) fn size(s: &str) -> Result<Vec2, String> {
+    let size = s.split_once(['x', '\u{d7}', ',']).and_then(|(w, h)| Some(vec2(number(w)?, number(h)?)));
+    size.filter(|s| s.min_elem() >= 4.0 && s.max_elem() <= MAX_SIDE).ok_or_else(|| "size is written 160x60, each side from 4 to 2400".into())
+}
+
+pub(super) fn point(s: &str) -> Result<Pos2, String> {
     s.split_once(',')
         .and_then(|(x, y)| Some(pos2(number(x)?, number(y)?)))
         .filter(|p| p.x.abs() <= 5_000.0 && p.y.abs() <= 5_000.0)
@@ -440,7 +479,33 @@ fn fit(form: Option<Form>) -> (Vec2, Vec2, f32) {
     }
 }
 
-fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, String> {
+/// How much larger than a label on an arrow the paper behind it is.
+pub(super) const BEHIND: Vec2 = vec2(8.0, 2.0);
+
+/// The paper behind a label on an arrow.
+fn behind(r: Rect, paper: Rgba) -> Item {
+    Item { shape: Shape::Form(Form::Rect, r), color: paper, width: 0.5, dash: Dash::Solid, fill: Some(paper) }
+}
+
+/// Whether an item is the paper behind a label.
+pub(super) fn is_behind(item: &Item) -> bool {
+    matches!(item.shape, Shape::Form(Form::Rect, _)) && item.width < 1.0 && item.fill == Some(item.color)
+}
+
+/// The room `text` takes in lines of the usual length.
+pub(super) fn room(text: &str, font: f32, letters: &mut Letters) -> Vec2 {
+    Label::new(text, font, WRAP, letters).room()
+}
+
+/// Label `text` in the middle of a shape, in lines that fit its `size`.
+pub(super) fn label(text: &str, form: Option<Form>, frame: Rect, font: f32, color: Rgba, letters: &mut Letters) -> Vec<Item> {
+    let (scale, pad, low) = fit(form);
+    let label = Label::new(text, font, ((frame.size() - pad) / scale).x.max(1.0), letters);
+    label.items(frame.center() + vec2(0.0, frame.height() * low), color).collect()
+}
+
+/// What `plan` draws, from the back to the front. Nothing is in a canvas yet.
+pub(super) fn pieces(plan: &Plan, paper: Paper, letters: &mut Letters) -> Vec<Item> {
     // On clear paper the page behind may be light or dark: gray shows on both.
     let clear = paper.color.0[3] < 128;
     let ink = if clear { Rgba([0x80, 0x84, 0x8e, 255]) } else if paper.color.is_light() { Rgba::BLACK } else { Rgba::WHITE };
@@ -503,8 +568,7 @@ fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, 
             };
             if !clear && arrow.from != arrow.to {
                 // The line doesn't run through its label.
-                let shape = Shape::Form(Form::Rect, Rect::from_center_size(middle, mark.room() + vec2(8.0, 2.0)));
-                front.push(Item { shape, color: paper.color, width: 0.5, dash: Dash::Solid, fill: Some(paper.color) });
+                front.push(behind(Rect::from_center_size(middle, mark.room() + BEHIND), paper.color));
             }
             front.extend(mark.items(middle, arrow.look.color.unwrap_or(ink)));
         }
@@ -512,6 +576,9 @@ fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, 
     let mut items = back;
     for ((node, r), label) in plan.nodes.iter().zip(&boxes).zip(&labels) {
         let color = node.look.color.unwrap_or(ink);
+        if node.there {
+            continue;
+        }
         if let Some(form) = node.form {
             items.push(Item { shape: Shape::Form(form, *r), color, width: node.look.width, dash: node.look.dash, fill: node.look.fill });
         }
@@ -532,7 +599,11 @@ fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, 
             items.extend(free.points.windows(2).enumerate().map(|(i, p)| line(p[0], p[1], [false, free.head && i == last], &free.look)));
         }
     }
+    items
+}
 
+fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, String> {
+    let items = pieces(plan, paper, letters);
     let around = items.iter().fold(Rect::NOTHING, |r, i| r.union(i.bounds())).expand(MARGIN);
     let size = around.size().ceil();
     if size.max_elem() > MAX_SIDE {
@@ -714,7 +785,7 @@ fn place(plan: &Plan, boxes: &mut [Rect], marks: &[Label]) -> Vec<(Vec<Pos2>, Po
     }
 
     // How far along each layer is, below what has a place of its own.
-    let above = (0..n).filter(|i| !free[*i]).map(|i| boxes[i]).chain(plan.free.iter().flat_map(|f| f.points.iter().map(|p| Rect::from_min_max(*p, *p)))).fold(Rect::NOTHING, Rect::union);
+    let above = (0..n).filter(|i| !free[*i]).map(|i| boxes[i]).chain(plan.free.iter().flat_map(|f| f.points.iter().map(|p| Rect::from_min_max(*p, *p)))).chain(plan.onto.iter().map(|o| o.1)).fold(Rect::NOTHING, Rect::union);
     let from = if above.is_finite() { if plan.right { pos2(above.right() + STEP, above.center().y) } else { pos2(above.center().x, above.bottom() + STEP) } } else { Pos2::ZERO };
     let mut at = main(from.to_vec2());
     let mut place = vec![Pos2::ZERO; wide.len()];

@@ -13,7 +13,7 @@ use eframe::egui::{self, RichText, Ui};
 use super::controls::{action_row, button, choice, group, group_title, notice, row, switch_row, switch_row_if};
 use crate::mcp::access::{Area, Perm};
 use crate::mcp::activity::{self, Entry};
-use crate::model::{McpSettings, PictureSize};
+use crate::model::{McpSettings, PictureSize, PictureSource};
 use crate::theme::Palette;
 
 pub(super) const SETUP_ID: &str = "tempo.settings.mcp_setup";
@@ -282,6 +282,10 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
                         let help = "How large they are sent with a note. Larger ones show more detail and use more of the assistant's limits. \
                                     An assistant can also ask for one picture at full size.";
                         row(ui, "Picture size", Some(help), &mut s.picture_size, d.picture_size, |ui, v| choice(ui, v, &PictureSize::ALL, PictureSize::label));
+                        let help = "Where assistants may look at pictures and copy them into your notes from. Anywhere: any folder on this computer, and \
+                                    web addresses, which Magnetite then downloads from. This computer: any folder, nothing from the web. Picked folders: \
+                                    only the folders below. Your notes folder always counts, and a web picture a note links to is never downloaded by itself.";
+                        row(ui, "Pictures from", Some(help), &mut s.pictures_from, d.pictures_from, |ui, v| choice(ui, v, &PictureSource::ALL, PictureSource::label));
                         picture_folders(ui, s, pick);
                     }
                 }
@@ -323,8 +327,12 @@ fn take_pick(s: &mut McpSettings, pick: &mut Pick) -> Option<String> {
 }
 
 fn picture_folders(ui: &mut Ui, s: &mut McpSettings, pick: &mut Pick) {
-    let help = "Folders outside your notes, such as Downloads or Screenshots, where assistants can find pictures, look at them and add copies to your notes. \
-                Folders inside them count too. Without any, assistants can't add pictures.";
+    let help = if s.pictures_from == PictureSource::Folders {
+        "Folders outside your notes, such as Downloads or Screenshots, where assistants can find pictures, look at them and add copies to your notes. \
+         Folders inside them count too. Without any, assistants can't add pictures."
+    } else {
+        "Where assistants look first when you ask for a picture, besides your Pictures, Downloads and Desktop folders."
+    };
     action_row(ui, "Picture folders", Some(help), |ui| {
         let choosing = pick.is_some();
         let add = ui.add_enabled_ui(!choosing, |ui| button(ui, if choosing { "Choosing\u{2026}" } else { "Add folder\u{2026}" })).inner;
