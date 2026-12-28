@@ -454,6 +454,9 @@ pub fn page_inset(width: f32) -> i8 {
 /// Distance between neighbouring panes, and the padding inside a side panel.
 pub const PANEL_GAP: f32 = 12.0;
 pub const PANEL_PAD: i8 = 12;
+/// Of the padding, the part at the right that a panel's scroll bar runs in:
+/// see `views::beside_scroll_bar`.
+pub const SCROLL_ROOM: i8 = 8;
 
 /// Subordinate separators leave the stronger border for panel edges.
 pub fn divider(border: Color32) -> Stroke {

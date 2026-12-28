@@ -113,7 +113,7 @@ impl SavedTask {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SavedList {
-    list: List,
+    pub list: List,
     folder: Option<Folder>,
     pub tasks: Vec<SavedTask>,
 }

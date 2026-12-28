@@ -171,6 +171,16 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
   `widgets::search_field` for filter fields.
+* **Text fields** (`textbox.rs`). Every field is a `textbox::TextBox` around its `TextEdit` (never
+  a bare `TextEdit`, whose own box is tight and has no visible cursor place), and a number is a
+  `textbox::Number` around its `DragValue`. Three looks: the soft box is the default;
+  `TextBox::title` shows its box only on hover or focus, for a name edited where it is shown;
+  `textbox::card` holds fields and buttons that are one thing (the add-task box, an event's place,
+  link and notes), with `TextBox::in_card` inside and `card_line` between. Don't put a single
+  field in a card. Nothing may move or change size on focus. `textbox::shape` draws the same box
+  for something that isn't a `TextEdit`. The fill comes from the theme's `field` colour, except that
+  a colour lighter than the page is toned a little towards the text. Dialogs need
+  `widgets::dialog_frame`, or their fields touch the edge.
 * **Themes** (`theme.rs`, catalog in `theme/palettes.rs`). A theme is seventeen
   colours (`theme::Colors`: background, sidebar, cards, fields, lines, text, secondary text, accent,
   success, warning, danger, and six for code: keywords, strings, numbers, functions, types,
@@ -744,9 +754,17 @@ call runs.
   That covers memory only: a note call can leave a folder it made, and a later save can still
   fail. Note changes go through `NoteStore::rewrite` / `create_file`, which keep versions; a task
   or whole event deleted in the window gets an Undo toast.
-* Unknown fields and actions are errors. Keep `tools::write_fields` aligned with write actions.
+* Unknown fields and actions are errors, and so is a field that does nothing for the action
+  (`tools::write_fields`, `read_fields`): an ignored filter would pass off everything as what was
+  asked for. Nulls are let through in looks, since some clients send every field.
   Disallow misplaced filters before saving the open note. A recurring deletion needs a date or
   explicit `series=true`. Resolve a folder with a trailing slash if a note matches too.
+* Notes `write` needs the `version` of the text it replaces, a short hash given by a read
+  that gets to the note's end, so a first page alone never passes for the whole note.
+  The check runs inside `NoteStore::rewrite`, after the open note was saved, so text typed since the
+  read is never written over. `edit` and `append` don't need it.
+* Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished
+  tasks are asked for. Archived rows have no id, since no other action can reach them.
 * Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`
   fingerprint of the visible schedule. Both prompts must flag partial results. Note reads use 1-based
   lines and Unicode scalar columns. Edits match the LF read view and keep original bytes outside

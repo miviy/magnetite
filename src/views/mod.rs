@@ -22,6 +22,12 @@ use crate::state::{AppState, Confirm, ConfirmAction, NameDialog, Selection};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DragTask(pub Id);
 
+/// Keep a details panel's contents clear of its scroll bar, which floats over
+/// the right edge. The panel's own margin is smaller by as much.
+pub fn beside_scroll_bar(ui: &mut egui::Ui) {
+    ui.set_max_width(ui.available_width() - f32::from(crate::theme::SCROLL_ROOM));
+}
+
 /// Start adding a task to a folder inside `list`: in the list's own window
 /// it stays there, from anywhere else the folder is shown.
 pub fn add_to_folder(st: &mut AppState, list: Id, folder: Id) {

@@ -52,6 +52,7 @@ use crate::notes::links::{
     external_url, heading_matches, is_file_link, join_rel, link_stem, name_order, other_url_scheme, parse_link,
     LinkIndex, LinkTarget, Names, Retitle,
 };
+use crate::textbox::TextBox;
 #[cfg(test)]
 use crate::notes::links::{percent_decode, slug};
 use crate::notes::marks::NoteMarks;
@@ -1506,7 +1507,7 @@ fn rename_row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, r: &mut Rename, ind
     // `place` (not `put`): the row is already allocated, so the cursor must not move.
     let resp = ui.place(
         edit_rect,
-        egui::TextEdit::singleline(&mut r.buf).id(id).char_limit(NAME_LIMIT).desired_width(edit_rect.width()),
+        TextBox::new(egui::TextEdit::singleline(&mut r.buf).id(id).char_limit(NAME_LIMIT).desired_width(edit_rect.width())).margin(egui::Margin::symmetric(4, 2)),
     );
     if resp.lost_focus() {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -1791,11 +1792,11 @@ fn new_folder_prompt(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, action
         nf.focus = false;
     }
     let r = ui.add(
-        egui::TextEdit::singleline(&mut nf.buf)
+        TextBox::new(egui::TextEdit::singleline(&mut nf.buf)
             .id(id)
             .hint_text(hint)
             .char_limit(NAME_LIMIT)
-            .desired_width(ui.available_width().min(360.0)),
+            .desired_width(ui.available_width().min(360.0))),
     );
     if r.lost_focus() {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -2189,18 +2190,13 @@ fn location(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actions: &mut V
     let shown = if nui.title_buf.is_empty() { UNTITLED } else { nui.title_buf.as_str() };
     let text_w = ui.painter().layout_no_wrap(shown.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x;
     let r = ui.add(
-        egui::TextEdit::singleline(&mut nui.title_buf)
+        TextBox::title(egui::TextEdit::singleline(&mut nui.title_buf)
             .id(id)
             .font(font)
-            .frame(egui::Frame::NONE)
-            .margin(Margin::symmetric(4, 2))
             .hint_text(UNTITLED)
             .char_limit(NAME_LIMIT)
-            .desired_width((text_w + 10.0).clamp(20.0, room)),
+            .desired_width((text_w + 10.0).clamp(20.0, room))),
     );
-    if r.hovered() && !r.has_focus() {
-        ui.painter().rect_stroke(r.rect, theme::radius(), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
-    }
     if r.lost_focus() {
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
         if escape {

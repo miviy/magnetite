@@ -39,6 +39,7 @@ mod spell;
 mod split;
 mod state;
 mod storage;
+mod textbox;
 mod theme;
 mod trash;
 mod updates;

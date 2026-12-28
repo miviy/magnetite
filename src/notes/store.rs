@@ -1310,6 +1310,87 @@ impl NoteStore {
     }
 }
 
+/// A note that a search for several words found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub rel: String,
+    /// The line that has the most of the words, and what it says around
+    /// them. `None` when the name alone has all of them.
+    pub line: Option<(usize, String)>,
+}
+
+impl NoteStore {
+    /// Every note with all of `terms` (lowercase) in its name or text, the
+    /// best first: by name, then with them on one line, then the latest.
+    pub fn search_all(&self, terms: &[String], wanted: impl Fn(&str) -> bool) -> Vec<Hit> {
+        let named: Vec<_> = terms.iter().map(|t| display_name(t)).collect();
+        let mut found = Vec::new();
+        let mut bytes = Vec::new();
+        for e in self.notes().filter(|e| wanted(&e.rel)) {
+            let label = e.label();
+            let name = display_name(&label);
+            // The words still to be found in the text.
+            let rest: Vec<bool> = named.iter().map(|t| !crate::model::contains_ci(&name, t)).collect();
+            if !rest.contains(&true) {
+                found.push((0, e, None));
+                continue;
+            }
+            if e.len > MAX_EDIT_BYTES {
+                continue;
+            }
+            let Ok(file) = self.abs(&e.rel).and_then(fs::File::open) else { continue };
+            if let Some((count, line)) = best_line(file, terms, &rest, &mut bytes) {
+                found.push((1 + terms.len() - count, e, Some(line)));
+            }
+        }
+        found.sort_by(|(a, x, _), (b, y, _)| a.cmp(b).then_with(|| y.modified.cmp(&x.modified)).then_with(|| x.rel.cmp(&y.rel)));
+        found.into_iter().map(|(_, e, line)| Hit { rel: e.rel.clone(), line }).collect()
+    }
+}
+
+/// The line of a text file with the most of `terms`, and how many those are,
+/// if the file has every one marked in `rest`.
+fn best_line(file: fs::File, terms: &[String], rest: &[bool], bytes: &mut Vec<u8>) -> Option<(usize, (usize, String))> {
+    bytes.clear();
+    // The file may have grown since the last directory scan.
+    file.take(MAX_EDIT_BYTES + 1).read_to_end(bytes).ok()?;
+    if bytes.len() as u64 > MAX_EDIT_BYTES || bytes.contains(&0) || not_text(bytes).is_some() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    // Most notes stop here, so this comes before a look at each line.
+    let lower = if text.is_ascii() { text.to_ascii_lowercase() } else { text.to_lowercase() };
+    if terms.iter().zip(rest).any(|(term, missing)| *missing && !lower.contains(term.as_str())) {
+        return None;
+    }
+    let mut best: Option<(usize, usize, &str)> = None;
+    // Lowercasing keeps the line breaks.
+    for (i, (line, lower)) in text.split('\n').zip(lower.split('\n')).enumerate() {
+        let count = terms.iter().filter(|t| lower.contains(t.as_str())).count();
+        if count > best.map_or(0, |b| b.0) {
+            best = Some((count, i + 1, line));
+            if count == terms.len() {
+                break;
+            }
+        }
+    }
+    best.map(|(count, number, line)| (count, (number, snippet(line.trim(), terms))))
+}
+
+/// At most 140 characters of `line`, with the first of `terms` it has in view.
+fn snippet(line: &str, terms: &[String]) -> String {
+    const LEN: usize = 140;
+    if line.chars().count() <= LEN {
+        return line.to_owned();
+    }
+    let lower = line.to_lowercase();
+    // Close enough where a letter's lowercase has another length.
+    let at = terms.iter().filter_map(|t| lower.find(t.as_str())).min().map_or(0, |i| lower[..i].chars().count());
+    let skip = if at + 40 < LEN { 0 } else { at - 40 };
+    let text: String = line.chars().skip(skip).take(LEN).collect();
+    if skip > 0 { format!("\u{2026}{text}") } else { text }
+}
+
 /// The names in the trash folder. An item whose deletion was cut short (the
 /// app was closed, say) gets its name back first, so it is never left out of
 /// sight: it can be restored, or deleted again.

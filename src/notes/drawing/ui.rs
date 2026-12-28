@@ -912,9 +912,9 @@ fn paper_menu(ui: &mut egui::Ui, canvas: &mut Canvas, s: &mut DrawingSettings) {
         });
         ui.horizontal(|ui| {
             let mut new = size;
-            ui.add(egui::DragValue::new(&mut new.x).range(MIN_SIDE..=MAX_SIDE).speed(2.0).update_while_editing(false));
+            ui.add(crate::textbox::Number(egui::DragValue::new(&mut new.x).range(MIN_SIDE..=MAX_SIDE).speed(2.0).update_while_editing(false)));
             ui.label("×");
-            ui.add(egui::DragValue::new(&mut new.y).range(MIN_SIDE..=MAX_SIDE).speed(2.0).update_while_editing(false));
+            ui.add(crate::textbox::Number(egui::DragValue::new(&mut new.y).range(MIN_SIDE..=MAX_SIDE).speed(2.0).update_while_editing(false)));
             if new != size {
                 canvas.board.set_size(new);
             }

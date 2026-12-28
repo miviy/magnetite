@@ -161,6 +161,31 @@ impl Event {
             || model::contains_ci(&self.notes, needle_lower)
     }
 
+    /// The first occurrence that isn't over at `at`.
+    pub fn next_from(&self, at: NaiveDateTime) -> Option<NaiveDateTime> {
+        let mut starts = Vec::new();
+        // Most repeats come round soon, and looking near finds few of them.
+        [Some(7), Some(366), Some(3660), None].into_iter().find_map(|days| {
+            let until = days.and_then(|d| at.checked_add_signed(Duration::days(d))).unwrap_or(NaiveDateTime::MAX);
+            starts.clear();
+            self.occurrences(at, until, &mut starts);
+            starts.first().copied()
+        })
+    }
+
+    /// The last occurrence that started before `at`.
+    pub fn last_before(&self, at: NaiveDateTime) -> Option<NaiveDateTime> {
+        let ended = self.repeat_until.filter(|_| self.repeat.is_some()).and_then(|d| d.succ_opt()).map(|d| d.and_time(NaiveTime::MIN));
+        let until = ended.map_or(at, |e| e.min(at));
+        let mut starts = Vec::new();
+        [Some(7), Some(366), Some(3660), None].into_iter().find_map(|days| {
+            let from = days.and_then(|d| until.checked_sub_signed(Duration::days(d))).map_or(self.start, |f| f.max(self.start));
+            starts.clear();
+            self.occurrences(from, until, &mut starts);
+            starts.last().copied()
+        })
+    }
+
     /// Push the start of every occurrence that overlaps `[from, until)`.
     ///
     /// Repeating events jump straight to the first occurrence near `from`

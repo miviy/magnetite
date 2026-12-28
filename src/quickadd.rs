@@ -56,6 +56,7 @@ use eframe::egui::{self, Align, Key, Layout, RichText};
 
 use crate::model::{clean_tag, tag_eq, Id, Priority, RecurUnit, Recurrence, Status, Task, TaskPlace, TaskStore};
 use crate::state::{AppState, Selection, Smart};
+use crate::textbox;
 use crate::theme;
 use crate::widgets;
 use draft::Chips;
@@ -2810,14 +2811,19 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
     };
     let mut add_clicked = false;
     let mut field: Option<egui::Response> = None;
+    let mut change = None;
     let c = theme::current(ui);
-    let border = if had_focus { c.accent } else { c.border };
-    egui::Frame::new()
-        .fill(c.field)
-        .stroke(egui::Stroke::new(1.0, border))
-        .corner_radius(theme::card_radius())
-        .inner_margin(4)
-        .show(ui, |ui| {
+    // The details stay while one is being picked: that takes the cursor out
+    // of the field.
+    let row_id = id.with("details");
+    let row_used = ctx.data(|d| d.get_temp::<egui::Rect>(row_id)).is_some_and(|card| {
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));
+        egui::Popup::is_any_open(&ctx)
+            || ctx.pointer_latest_pos().is_some_and(|at| card.contains(at))
+            || focused.is_some_and(|r| card.contains(r.rect.center()))
+    });
+    let mut open = had_focus || row_used;
+    let card = textbox::card(ui, had_focus, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
                 if !st.quick_add_text.trim().is_empty() {
@@ -2844,7 +2850,17 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
                 crate::icons::paint(ui.painter(), center, crate::icons::Icon::Plus, c.accent);
                 field = Some(response);
             });
+            let Some(resp) = &field else { return };
+            open |= resp.has_focus() || !st.quick_add_text.trim().is_empty();
+            if open {
+                change = details_row(ui, st, cache_id, resp);
+            }
         });
+    if open {
+        ctx.data_mut(|d| d.insert_temp(row_id, card.response.rect));
+    } else {
+        ctx.data_mut(|d| d.remove::<egui::Rect>(row_id));
+    }
     let Some(resp) = field else { return };
 
     if st.focus_quick_add {
@@ -2855,6 +2871,8 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
     if escape && owned_focus && !has_focus {
         st.quick_add_text.clear();
         st.new_task = None;
+        change = None;
+        ctx.data_mut(|d| d.remove::<egui::Rect>(row_id));
         ctx.request_repaint(); // the panel was drawn already
     }
     ctx.data_mut(|d| d.insert_temp(owned_id, has_focus));
@@ -2873,26 +2891,158 @@ pub fn quick_add_bar(ui: &mut egui::Ui, st: &mut AppState) {
         st.quick_add_folder = None;
     }
 
+    if let Some(text) = change {
+        st.quick_add_text = text;
+        // Carry on typing at the end.
+        let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+        let end = egui::text::CCursor::new(st.quick_add_text.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(&ctx, id);
+        resp.request_focus();
+    }
     if st.quick_add_text.trim().is_empty() {
         ctx.data_mut(|d| d.remove::<Arc<PreviewCache>>(cache_id));
         draft::sync(&ctx, st, None);
         back_to_draft(st, &resp);
+    }
+}
+
+/// Under the text: a chip for each detail it sets, then a button for each of
+/// the usual ones it doesn't. Returns the text changed by a click on either.
+fn details_row(ui: &mut egui::Ui, st: &mut AppState, cache_id: egui::Id, resp: &egui::Response) -> Option<String> {
+    let ctx = ui.ctx().clone();
+    let cache = cached_parse(&ctx, cache_id, &st.quick_add_text, st.now, st.settings.week_starts_monday);
+    let (chips, of) = if st.quick_add_text.trim().is_empty() {
+        (Chips::Words, None)
     } else {
-        let cache = cached_parse(&ctx, cache_id, &st.quick_add_text, st.now, st.settings.week_starts_monday);
         draft::sync(&ctx, st, Some(&cache.parsed));
-        back_to_draft(st, &resp);
-        let (chips, of) = draft::chips(st, &cache.parsed);
-        let shown = of.as_ref().unwrap_or(&cache.parsed);
-        if let Some(detail) = preview_row(ui, st, shown, chips) {
-            st.quick_add_text = keep_words(&st.quick_add_text, &shown.words_for(detail));
-            // Carry on typing at the end.
-            let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
-            let end = egui::text::CCursor::new(st.quick_add_text.chars().count());
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(&ctx, id);
-            resp.request_focus();
+        back_to_draft(st, resp);
+        draft::chips(st, &cache.parsed)
+    };
+    let shown = of.as_ref().unwrap_or(&cache.parsed);
+    let mut change = None;
+    ui.add_space(2.0);
+    // A margin and not a space, so that further rows start in line.
+    let row = egui::Frame::new().inner_margin(egui::Margin { left: 4, ..Default::default() });
+    row.show(ui, |ui| ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        if let Some(detail) = preview_chips(ui, st, shown, chips) {
+            change = Some(keep_words(&st.quick_add_text, &shown.words_for(detail)));
+        }
+        if let Some((detail, words)) = detail_buttons(ui, st, shown) {
+            change = Some(with_words(&st.quick_add_text, detail, &words, st.now, st.settings.week_starts_monday));
+        }
+    }));
+    ui.add_space(4.0);
+    change.filter(|text| text.chars().count() <= MAX_INPUT_CHARS)
+}
+
+/// `text` with the words for `detail` added, so that they set it whatever is
+/// before them: "Prepare for tomorrow" is a title.
+fn with_words(text: &str, detail: Detail, words: &str, now: NaiveDateTime, monday: bool) -> String {
+    let text = text.trim();
+    if words == "#" {
+        return format!("{text} #").trim_start().to_owned(); // the name comes next
+    }
+    if text.is_empty() {
+        return format!("{words} ");
+    }
+    // Ends in a space, ready for the next word.
+    let ways = [format!("{text} {words} "), format!("{text} due {words} "), format!("{words} {text} ")];
+    let sets = |line: &&String| {
+        parse(line, now, monday).sources.iter().any(|s| s.0 == detail && line.get(s.1.clone()).is_some_and(|w| w.contains(words)))
+    };
+    ways.iter().find(sets).unwrap_or(&ways[0]).clone()
+}
+
+/// A date as typed in the box: "today", "oct 16", or "2028-01-03" when the
+/// day and month alone would mean another year.
+fn date_words(d: NaiveDate, today: NaiveDate) -> String {
+    match (d - today).num_days() {
+        0 => "today".into(),
+        1 => "tomorrow".into(),
+        2..=364 => d.format("%b %-d").to_string().to_lowercase(),
+        _ => d.format("%Y-%m-%d").to_string(),
+    }
+}
+
+/// The choices of the buttons under the box, with the words they type.
+const TIMES: [u32; 5] = [9, 12, 15, 17, 20];
+const PRIORITIES: [(Priority, &str); 3] = [(Priority::High, "!high"), (Priority::Medium, "!medium"), (Priority::Low, "!low")];
+const REPEATS: [(&str, &str); 4] = [("Every day", "every day"), ("Weekdays", "every weekday"), ("Every week", "every week"), ("Every month", "every month")];
+
+/// Buttons for the usual details that `p` leaves out and that weren't set in
+/// the details panel. Each types its words, so using them shows how to do
+/// without. Returns the words picked, and what they set.
+fn detail_buttons(ui: &mut egui::Ui, st: &AppState, p: &Parsed) -> Option<(Detail, String)> {
+    use crate::icons::Icon;
+    let mut picked = None;
+    let missing = |d: Detail| !p.sources.iter().any(|s| s.0 == d) && !st.new_task.as_ref().is_some_and(|new| new.set_by_hand(d));
+    // The buttons are in a scope each, which doesn't wrap by itself.
+    let make_room = |ui: &mut egui::Ui, name: &str| {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let text = ui.painter().layout_no_wrap(name.to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
+        let needed = text + crate::icons::BOX + ui.spacing().icon_spacing + 2.0 * ui.spacing().button_padding.x + 2.0;
+        if ui.available_size_before_wrap().x < needed {
+            ui.end_row();
+        }
+    };
+    let quiet = |ui: &mut egui::Ui| {
+        let muted = ui.visuals().weak_text_color();
+        let w = &mut ui.visuals_mut().widgets;
+        (w.inactive.weak_bg_fill, w.inactive.bg_stroke) = (egui::Color32::TRANSPARENT, egui::Stroke::NONE);
+        w.inactive.fg_stroke.color = muted;
+    };
+    let menu = |ui: &mut egui::Ui, icon: Icon, name: &str, detail: Detail, choices: &mut dyn Iterator<Item = (String, String)>| {
+        let mut found = None;
+        make_room(ui, name);
+        let open = ui.scope(|ui| { quiet(ui); crate::icons::labeled_button(ui, icon, name) }).inner;
+        egui::Popup::menu(&open).show(|ui| {
+            widgets::menu(ui);
+            for (label, words) in choices {
+                if ui.button(label).clicked() {
+                    found = Some((detail, words));
+                }
+            }
+        });
+        found
+    };
+    if missing(Detail::Due) {
+        let mut date = None;
+        make_room(ui, "Date");
+        let monday = st.settings.week_starts_monday;
+        let changed = ui.scope(|ui| { quiet(ui); widgets::date_picker_labeled(ui, "quick_add_date", "Date", &mut date, st.today, monday) }).inner;
+        if let Some(d) = date.filter(|_| changed) {
+            picked = Some((Detail::Due, date_words(d, st.today)));
         }
     }
+    if missing(Detail::Time) {
+        let mut times = TIMES.map(|h| widgets::friendly_time(hm(h, 0))).into_iter().map(|t| (t.clone(), t));
+        picked = picked.or(menu(ui, Icon::Clock, "Time", Detail::Time, &mut times));
+    }
+    if missing(Detail::Priority) {
+        let mut all = PRIORITIES.into_iter().map(|(p, w)| (p.label().to_owned(), w.to_owned()));
+        picked = picked.or(menu(ui, Icon::Flag, "Priority", Detail::Priority, &mut all));
+    }
+    if missing(Detail::Repeat) {
+        let mut all = REPEATS.into_iter().map(|(l, w)| (l.to_owned(), w.to_owned()));
+        picked = picked.or(menu(ui, Icon::Repeat, "Repeat", Detail::Repeat, &mut all));
+    }
+    // Tags are named by typing: the menu starts one, or takes one in use. Not
+    // one that can't be typed ("deep work"): the details panel has those.
+    let mut tags = std::iter::once(("New tag".to_owned(), "#".to_owned())).chain(
+        // Read only once the menu is open.
+        std::iter::once(()).flat_map(|()| st.store.all_tags())
+            .filter(|t| !p.tags.iter().any(|x| tag_eq(x, t)) && can_be_typed(t))
+            .take(8)
+            .map(|t| (format!("#{t}"), format!("#{t}"))),
+    );
+    picked.or(menu(ui, Icon::Hash, "Tag", Detail::Tag(p.tags.len()), &mut tags))
+}
+
+/// Whether `#tag` in the box means this tag, all of it.
+fn can_be_typed(tag: &str) -> bool {
+    tag_body(&format!("#{tag}")) == Some(tag)
 }
 
 /// Going back to the box brings back the task being typed, in place of one
@@ -2968,7 +3118,7 @@ fn chip_filled(
 /// Live chips showing what the parser understood, or the task it became.
 /// Returns the detail whose words should go back to the title, when its chip
 /// was clicked.
-fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed, chips: Chips) -> Option<Detail> {
+fn preview_chips(ui: &mut egui::Ui, st: &AppState, p: &Parsed, chips: Chips) -> Option<Detail> {
     let mut undo = None;
     // The panel shows the title, so the chips leave it out.
     let panel = chips == Chips::Words;
@@ -2979,112 +3129,108 @@ fn preview_row(ui: &mut egui::Ui, st: &AppState, p: &Parsed, chips: Chips) -> Op
     if panel && p.sources.is_empty() {
         return None;
     }
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        ui.label(RichText::new("\u{203a}").color(pal.muted));
-        if !panel {
-            ui.label(RichText::new(widgets::ellipsize(&p.title, 80)).color(pal.muted).italics())
-                .on_hover_text("Title");
-        }
+    // Not when it is the whole text, just above.
+    if !panel && p.title != st.quick_add_text.trim() {
+        ui.label(RichText::new(widgets::ellipsize(&p.title, 80)).color(pal.muted).italics())
+            .on_hover_text("Title");
+    }
 
-        // Destination list.
-        match p.list.as_deref() {
-            Some(name) => match match_place(&st.store, name).and_then(|to| st.store.list(to.list).map(|l| (to, l))) {
-                Some((to, l)) => {
-                    let label = format!("@{}", st.store.place_name(to));
-                    if chip(ui, p, Detail::List, &label, theme::rgb(l.color), "List") {
-                        undo = Some(Detail::List);
-                    }
+    // Destination list.
+    match p.list.as_deref() {
+        Some(name) => match match_place(&st.store, name).and_then(|to| st.store.list(to.list).map(|l| (to, l))) {
+            Some((to, l)) => {
+                let label = format!("@{}", st.store.place_name(to));
+                if chip(ui, p, Detail::List, &label, theme::rgb(l.color), "List") {
+                    undo = Some(Detail::List);
                 }
-                None => {
-                    let fallback = st.store.place_name(quick_add_place(st));
-                    let tip = format!("No list matches; the task will go to {fallback}");
-                    if chip(ui, p, Detail::List, &format!("@{name} not found"), pal.warn, tip) {
-                        undo = Some(Detail::List);
-                    }
-                }
-            },
-            None if panel => {}
+            }
             None => {
-                let to = if let Chips::Task(to) = chips { to } else { quick_add_place(st) };
-                widgets::pill(ui, &st.store.place_name(to), pal.muted).on_hover_text("List (type @name to choose)");
-            }
-        }
-
-        let due = p.due.or((defaults && auto_due_today(st, p)).then_some(today));
-        if let Some(d) = due {
-            let s = format!("\u{1f4c5} {}", widgets::friendly_date(d, today));
-            let days = (d - today).num_days();
-            let color = if days < 0 {
-                pal.danger
-            } else if days == 0 {
-                pal.ok
-            } else if days <= 2 {
-                pal.warn
-            } else {
-                pal.accent
-            };
-            if chip(ui, p, Detail::Due, &s, color, format!("Due {}", d.format("%A, %B %-d, %Y"))) {
-                undo = Some(Detail::Due);
-            }
-            if let Some(t) = p.due_time {
-                if chip(ui, p, Detail::Time, &widgets::friendly_time(t), color, "Due time") {
-                    undo = Some(Detail::Time);
+                let fallback = st.store.place_name(quick_add_place(st));
+                let tip = format!("No list matches; the task will go to {fallback}");
+                if chip(ui, p, Detail::List, &format!("@{name} not found"), pal.warn, tip) {
+                    undo = Some(Detail::List);
                 }
             }
+        },
+        None if panel => {}
+        None => {
+            let to = if let Chips::Task(to) = chips { to } else { quick_add_place(st) };
+            widgets::pill(ui, &st.store.place_name(to), pal.muted).on_hover_text("List (type @name to choose)");
         }
-        if let Some(s) = p.start {
-            let label = format!("\u{23f3} Starts {}", widgets::friendly_date(s, today));
-            if chip(ui, p, Detail::Start, &label, pal.muted, "Hidden from Today / Upcoming until this date") {
-                undo = Some(Detail::Start);
+    }
+
+    let due = p.due.or((defaults && auto_due_today(st, p)).then_some(today));
+    if let Some(d) = due {
+        let s = format!("\u{1f4c5} {}", widgets::friendly_date(d, today));
+        let days = (d - today).num_days();
+        let color = if days < 0 {
+            pal.danger
+        } else if days == 0 {
+            pal.ok
+        } else if days <= 2 {
+            pal.warn
+        } else {
+            pal.accent
+        };
+        if chip(ui, p, Detail::Due, &s, color, format!("Due {}", d.format("%A, %B %-d, %Y"))) {
+            undo = Some(Detail::Due);
+        }
+        if let Some(t) = p.due_time {
+            if chip(ui, p, Detail::Time, &widgets::friendly_time(t), color, "Due time") {
+                undo = Some(Detail::Time);
             }
         }
-        if let Some(pr) = p.priority.filter(|pr| *pr != Priority::None) {
-            if chip(ui, p, Detail::Priority, &format!("\u{2691} {}", pr.label()), widgets::priority_color(pr, &pal), "Priority") {
-                undo = Some(Detail::Priority);
-            }
+    }
+    if let Some(s) = p.start {
+        let label = format!("\u{23f3} Starts {}", widgets::friendly_date(s, today));
+        if chip(ui, p, Detail::Start, &label, pal.muted, "Hidden from Today / Upcoming until this date") {
+            undo = Some(Detail::Start);
         }
-        let important = p.important || (defaults && matches!(st.selection, Selection::Smart(Smart::Important)));
-        if important && chip(ui, p, Detail::Important, "\u{2605} Important", pal.warn, "Important") {
-            undo = Some(Detail::Important);
+    }
+    if let Some(pr) = p.priority.filter(|pr| *pr != Priority::None) {
+        if chip(ui, p, Detail::Priority, &format!("\u{2691} {}", pr.label()), widgets::priority_color(pr, &pal), "Priority") {
+            undo = Some(Detail::Priority);
         }
-        let bg = theme::current(ui).base;
-        for (i, tag) in p.tags.iter().enumerate() {
-            let colors = crate::views::tags::colors(&st.store, tag, bg);
-            if chip_filled(ui, p, Detail::Tag(i), &format!("#{tag}"), colors, "Tag") {
-                undo = Some(Detail::Tag(i));
-            }
+    }
+    let important = p.important || (defaults && matches!(st.selection, Selection::Smart(Smart::Important)));
+    if important && chip(ui, p, Detail::Important, "\u{2605} Important", pal.warn, "Important") {
+        undo = Some(Detail::Important);
+    }
+    let bg = theme::current(ui).base;
+    for (i, tag) in p.tags.iter().enumerate() {
+        let colors = crate::views::tags::colors(&st.store, tag, bg);
+        if chip_filled(ui, p, Detail::Tag(i), &format!("#{tag}"), colors, "Tag") {
+            undo = Some(Detail::Tag(i));
         }
-        if let Selection::Tag(tag) = &st.selection {
-            if defaults && !p.tags.iter().any(|x| tag_eq(x, tag)) {
-                let (text, fill) = crate::views::tags::colors(&st.store, tag, bg);
-                widgets::pill_filled(ui, &format!("#{tag}"), text, fill).on_hover_text("Added from the current tag view");
-            }
+    }
+    if let Selection::Tag(tag) = &st.selection {
+        if defaults && !p.tags.iter().any(|x| tag_eq(x, tag)) {
+            let (text, fill) = crate::views::tags::colors(&st.store, tag, bg);
+            widgets::pill_filled(ui, &format!("#{tag}"), text, fill).on_hover_text("Added from the current tag view");
         }
-        if let Some(r) = p.recurrence {
-            if chip(ui, p, Detail::Repeat, &format!("\u{1f501} {}", r.describe()), pal.accent, "Repeats") {
-                undo = Some(Detail::Repeat);
-            }
+    }
+    if let Some(r) = p.recurrence {
+        if chip(ui, p, Detail::Repeat, &format!("\u{1f501} {}", r.describe()), pal.accent, "Repeats") {
+            undo = Some(Detail::Repeat);
         }
-        let reminder = resolve_reminder(st, p, due, due.and(p.due_time));
-        if let Some(r) = reminder {
-            let at_due = due.map(|d| d.and_time(p.due_time.unwrap_or_else(|| hm(9, 0))));
-            let label = match (p.reminder, p.reminder_offset_min) {
-                (None, Some(m)) if p.due_time.is_some() && at_due != Some(r) => format!("\u{23f0} {} before", format_minutes(m)),
-                _ => format!("\u{23f0} {} {}", widgets::friendly_date(r.date(), today), widgets::friendly_time(r.time())),
-            };
-            let tip = format!("Reminder at {} {}", r.date().format("%a %b %-d"), widgets::friendly_time(r.time()));
-            if chip(ui, p, Detail::Reminder, &label, pal.warn, tip) {
-                undo = Some(Detail::Reminder);
-            }
+    }
+    let reminder = resolve_reminder(st, p, due, due.and(p.due_time));
+    if let Some(r) = reminder {
+        let at_due = due.map(|d| d.and_time(p.due_time.unwrap_or_else(|| hm(9, 0))));
+        let label = match (p.reminder, p.reminder_offset_min) {
+            (None, Some(m)) if p.due_time.is_some() && at_due != Some(r) => format!("\u{23f0} {} before", format_minutes(m)),
+            _ => format!("\u{23f0} {} {}", widgets::friendly_date(r.date(), today), widgets::friendly_time(r.time())),
+        };
+        let tip = format!("Reminder at {} {}", r.date().format("%a %b %-d"), widgets::friendly_time(r.time()));
+        if chip(ui, p, Detail::Reminder, &label, pal.warn, tip) {
+            undo = Some(Detail::Reminder);
         }
-        if let Some(m) = p.estimate_min {
-            if chip(ui, p, Detail::Estimate, &format!("\u{23f1} ~{}", format_minutes(m)), pal.muted, "Estimated effort") {
-                undo = Some(Detail::Estimate);
-            }
+    }
+    if let Some(m) = p.estimate_min {
+        if chip(ui, p, Detail::Estimate, &format!("\u{23f1} ~{}", format_minutes(m)), pal.muted, "Estimated effort") {
+            undo = Some(Detail::Estimate);
         }
-    });
+    }
     undo
 }
 
@@ -3117,7 +3263,7 @@ fn syntax_help(ui: &mut egui::Ui) {
         }
     });
     ui.add_space(6.0);
-    ui.weak("Recognised words are coloured and leave the title. Click a detail below the box to put its words back.");
+    ui.weak("Recognised words are coloured and leave the title. Click a detail under the text to put its words back.");
     ui.weak("Enter adds the task and keeps the cursor here; Esc clears.");
     ui.weak("Example: Essay draft fri 5pm !high #english every week remind 1h");
 }
@@ -3145,6 +3291,81 @@ mod tests {
     }
     fn p(s: &str) -> Parsed {
         parse(s, now(), true)
+    }
+
+    /// What the buttons under the box type is read as what they are named.
+    #[test]
+    fn picked_details_are_set_whatever_the_title_ends_with() {
+        for title in ["", "Essay draft", "Prepare for", "Email after", "Notes from", "Read until", "Call before", "Meet at", "Chapter", "Due", "Pay rent every"] {
+            for days in [0, 1, 2, 9, 400] {
+                let day = now().date() + TimeDelta::days(days);
+                let line = with_words(title, Detail::Due, &date_words(day, now().date()), now(), true);
+                assert_eq!(p(&line).due, Some(day), "{line}");
+            }
+            for h in TIMES {
+                let line = with_words(title, Detail::Time, &widgets::friendly_time(hm(h, 0)), now(), true);
+                assert_eq!(p(&line).due_time, Some(t(h, 0)), "{line}");
+            }
+            for (level, words) in PRIORITIES {
+                let line = with_words(title, Detail::Priority, words, now(), true);
+                assert_eq!(p(&line).priority, Some(level), "{line}");
+            }
+            for (_, words) in REPEATS {
+                let line = with_words(title, Detail::Repeat, words, now(), true);
+                assert!(p(&line).recurrence.is_some(), "{line}");
+            }
+        }
+        assert_eq!(with_words("Essay draft", Detail::Due, "tomorrow", now(), true), "Essay draft tomorrow ");
+        assert_eq!(with_words("Essay", Detail::Tag(0), "#", now(), true), "Essay #");
+    }
+
+    #[test]
+    fn only_tags_that_can_be_typed_are_offered() {
+        assert!(can_be_typed("exam") && can_be_typed("Exam-2"));
+        assert!(!can_be_typed("deep work") && !can_be_typed("C++"));
+    }
+
+    /// The card stays inside a narrow window, with the buttons on more rows.
+    #[test]
+    fn the_detail_buttons_wrap() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("magnetite-add-wrap-{}", std::process::id()));
+        let mut st = AppState::new(crate::storage::Storage::new(dir.clone()));
+        for width in [150.0, 200.0, 260.0, 600.0] {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0))), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                let resp = ui.label("");
+                details_row(ui, &mut st, egui::Id::new("cache"), &resp);
+                assert!(ui.min_rect().right() <= width, "{} in {width}", ui.min_rect().right());
+            });
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_detail_buttons_type_words_that_are_understood() {
+        for clock_24h in [false, true] {
+            widgets::set_clock_24h(clock_24h);
+            for h in TIMES {
+                let q = p(&format!("Essay draft {}", widgets::friendly_time(hm(h, 0))));
+                assert_eq!((q.title.as_str(), q.due_time), ("Essay draft", Some(t(h, 0))));
+            }
+        }
+        widgets::set_clock_24h(false);
+        for (level, words) in PRIORITIES {
+            let q = p(&format!("Essay draft {words}"));
+            assert_eq!((q.title.as_str(), q.priority), ("Essay draft", Some(level)));
+        }
+        for (_, words) in REPEATS {
+            let q = p(&format!("Essay draft {words}"));
+            assert!(q.title == "Essay draft" && q.recurrence.is_some(), "{words}");
+        }
+        let today = now().date();
+        for days in [0, 1, 2, 5, 40, 200, 364, 365, 366, 800, -1, -30] {
+            let day = today + TimeDelta::days(days);
+            let q = p(&format!("Essay draft {}", date_words(day, today)));
+            assert_eq!((q.title.as_str(), q.due), ("Essay draft", Some(day)), "{days}");
+        }
     }
     fn p_sun(s: &str) -> Parsed {
         parse(s, now(), false)

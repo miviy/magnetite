@@ -205,7 +205,7 @@ pub fn ask(ctx: &egui::Context, st: &mut AppState) {
     // What was chosen: with a backup first (or the only choice), or without.
     let mut chosen = None;
     let mut close = false;
-    let modal = egui::Modal::new(egui::Id::new("backup_ask")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::new("backup_ask")).frame(crate::widgets::dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(440.0_f32.min(ctx.content_rect().width() - 60.0));
         ui.heading(title);
         ui.add_space(6.0);

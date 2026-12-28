@@ -50,7 +50,7 @@ const PICK_UP: Duration = Duration::from_secs(20);
 const REACH: Duration = Duration::from_secs(5);
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
-const BRIDGE_VERSION: u32 = 2;
+const BRIDGE_VERSION: u32 = 3;
 const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
@@ -367,6 +367,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
             events: &mut st.events,
             notes: &mut st.notes,
             settings: &st.settings,
+            storage: &st.storage,
             now: crate::model::now(),
             touched: Vec::new(),
         };
@@ -549,7 +550,7 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     notes.markdown_in_text = settings.markdown_in_text;
     let mut task_log = (writes && tool == "tasks").then(|| TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path()));
     let mut event_log = (writes && tool == "calendar").then(|| EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path()));
-    let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, now: crate::model::now(), touched: Vec::new() };
+    let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, storage: &storage, now: crate::model::now(), touched: Vec::new() };
     let mut outcome = tools::call(&mut cx, tool, args);
     if outcome.is_err() || !writes {
         return outcome;
@@ -1409,6 +1410,26 @@ mod tests {
         assert!(may_serve(&root).is_err());
         storage.save_settings(&safe).unwrap();
         assert_eq!(may_serve(&root), Err(access::OFF.to_owned()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_typed_since_a_read_survives_a_rewrite_in_the_window() {
+        let root = tmpdir("window-stale");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::recommended();
+        let rel = st.notes.create_note("", "Journal", crate::notes::format::Format::Markdown, "Monday\n").unwrap();
+        let read = run_in_app(&mut st, "notes", &json!({"action": "read", "path": "Journal"})).unwrap();
+        let version = &read.split_once("version ").unwrap().1[..8];
+        assert!(st.open_note(&rel));
+        if let Some(n) = st.open_note.as_mut() {
+            n.text.push_str("typed\n");
+            n.last_edit = Some(Instant::now());
+        }
+        let e = run_in_app(&mut st, "notes", &json!({"action": "write", "path": "Journal", "text": "gone", "version": version})).unwrap_err();
+        assert!(e.contains("Read it again"), "{e}");
+        assert_eq!(fs::read_to_string(root.join("Notes database/Journal.md")).unwrap(), "Monday\ntyped\n");
+        assert_eq!(st.open_note.as_ref().unwrap().text, "Monday\ntyped\n");
         fs::remove_dir_all(root).unwrap();
     }
 

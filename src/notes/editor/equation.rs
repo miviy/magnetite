@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 
 use crate::notes::math::{self, edit};
+use crate::textbox::TextBox;
 use crate::theme;
 
 /// The buttons' pages. Each part is what it writes: a selection goes in its
@@ -163,14 +164,14 @@ impl Form {
         });
         self.buttons(ui, field, drawn);
         ui.add_space(4.0);
-        let edit = TextEdit::multiline(&mut self.tex)
+        let edit = TextBox::new(TextEdit::multiline(&mut self.tex)
             .id(field)
             .font(egui::TextStyle::Monospace)
             .hint_text(r"Or write LaTeX, such as \frac{a}{b}")
             .desired_width(f32::INFINITY)
             .desired_rows(1)
             .lock_focus(true)
-            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)));
         egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(110.0).show(ui, |ui| ui.add(edit));
         if focus {
             // A field not shown yet can't keep it.

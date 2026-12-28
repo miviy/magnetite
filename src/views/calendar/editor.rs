@@ -19,6 +19,7 @@ use crate::history::events::{changed_fields, Field};
 use crate::icons::{self, Icon};
 use crate::model::{Id, RecurUnit, Recurrence};
 use crate::state::{AppState, ConfirmAction, EventRef};
+use crate::textbox::{self, TextBox};
 use crate::theme::{self, Palette};
 use crate::views::history;
 use crate::widgets;
@@ -294,7 +295,7 @@ pub fn new_event_popup(ctx: &egui::Context, st: &mut AppState, pal: &Palette) {
             });
             ui.add_space(4.0);
             let hint = if na.as_task { "Task title, e.g. \u{201c}Lab report\u{201d}" } else { "Title, e.g. \u{201c}Biology 9\u{2013}10:15am every mon wed\u{201d}" };
-            let te = ui.add(egui::TextEdit::singleline(&mut na.text).id(crate::split::id(POPUP_TEXT_ID)).hint_text(hint).desired_width(f32::INFINITY));
+            let te = ui.add(TextBox::new(egui::TextEdit::singleline(&mut na.text).id(crate::split::id(POPUP_TEXT_ID)).hint_text(hint).desired_width(f32::INFINITY)));
             if na.fresh {
                 te.request_focus();
             }
@@ -400,6 +401,7 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         st.event_history.load_view(&orig);
     }
     egui::ScrollArea::vertical().id_salt("magnetite.event.scroll").auto_shrink([false, false]).show(ui, |ui| {
+        crate::views::beside_scroll_bar(ui);
         ui.add_space(4.0);
         // Header: calendar and close.
         ui.horizontal(|ui| {
@@ -427,11 +429,11 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         let draft_id = title_id.with(("draft", sel.id));
         let focused = ui.memory(|m| m.has_focus(title_id));
         let mut text = if focused { ui.data(|d| d.get_temp::<String>(draft_id)) } else { None }.unwrap_or_else(|| e.title.clone());
-        let out = egui::TextEdit::singleline(&mut text)
+        let out = TextBox::title(egui::TextEdit::singleline(&mut text)
             .id(title_id)
             .font(egui::FontId::proportional(18.0))
             .hint_text("Event title")
-            .desired_width(f32::INFINITY)
+            .desired_width(f32::INFINITY))
             .show(ui);
         crate::spell::field(ui, &out, &mut text);
         let title = out.response.response;
@@ -450,27 +452,8 @@ pub fn panel(ui: &mut egui::Ui, st: &mut AppState) {
         ui.add_space(4.0);
         row(ui, Icon::Bell, "Alert", &pal, |ui| alert_combo(ui, &mut e));
         ui.add_space(8.0);
-        row(ui, Icon::Pin, "Place", &pal, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut e.location).id(crate::split::id(PLACE_ID)).hint_text("Room, building or address").desired_width(f32::INFINITY));
-        });
-        row(ui, Icon::Link, "Link", &pal, |ui| {
-            ui.horizontal(|ui| {
-                let open = crate::ics::safe_link(&e.url);
-                let w = ui.available_width() - if open.is_some() { 56.0 } else { 0.0 };
-                ui.add(egui::TextEdit::singleline(&mut e.url).id(crate::split::id(LINK_ID)).hint_text("Meeting or course page").desired_width(w.max(60.0)));
-                if let Some(url) = open {
-                    if ui.button("Open").on_hover_text(&url).clicked() {
-                        if let Err(err) = crate::feeds::open_link(&url) {
-                            st.toast_err(err);
-                        }
-                    }
-                }
-            });
-        });
-        row(ui, Icon::Text, "Notes", &pal, |ui| {
-            let out = egui::TextEdit::multiline(&mut e.notes).id(crate::split::id(NOTES_ID)).hint_text("Notes").desired_rows(4).desired_width(f32::INFINITY).show(ui);
-            crate::spell::field(ui, &out, &mut e.notes);
-        });
+        let in_use = ui.memory(|m| [PLACE_ID, LINK_ID, NOTES_ID].iter().any(|id| m.has_focus(crate::split::id(id))));
+        textbox::card(ui, in_use, |ui| extras(ui, st, &mut e, &pal));
         ui.add_space(10.0);
         ui.separator();
         ui.horizontal(|ui| {
@@ -590,6 +573,46 @@ fn forget_fields(ctx: &egui::Context) {
         ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
         crate::spell::forget(ctx, id);
     }
+}
+
+/// Place, link and notes: often empty, so they share one card instead of
+/// being three empty boxes.
+fn extras(ui: &mut egui::Ui, st: &mut AppState, e: &mut Event, pal: &Palette) {
+    /// Room for the icon before each line.
+    const ICON: f32 = 26.0;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let line = |ui: &mut egui::Ui, icon: Icon, tip: &str, edit: TextBox<'_>, below: f32| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let height = ui.text_style_height(&egui::TextStyle::Body) + textbox::margin(ui).sum().y;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ICON, height), Sense::hover());
+            icons::paint(ui.painter(), rect.center() - egui::vec2(4.0, 0.0), icon, pal.muted);
+            resp.on_hover_text(tip);
+            let room = egui::Margin { left: 0, right: 0, ..textbox::margin(ui) };
+            let width = (ui.available_width() - below).max(60.0);
+            ui.allocate_ui_with_layout(egui::vec2(width, height), Layout::top_down(Align::Min), |ui| edit.margin(room).show(ui)).inner
+        })
+        .inner
+    };
+    let place = egui::TextEdit::singleline(&mut e.location).id(crate::split::id(PLACE_ID)).hint_text("Add a room, building or address").desired_width(f32::INFINITY);
+    line(ui, Icon::Pin, "Place", TextBox::in_card(place), 0.0);
+    textbox::card_line(ui, ICON);
+    ui.horizontal_top(|ui| {
+        let open = crate::ics::safe_link(&e.url);
+        let link = egui::TextEdit::singleline(&mut e.url).id(crate::split::id(LINK_ID)).hint_text("Add a meeting or course link").desired_width(f32::INFINITY);
+        line(ui, Icon::Link, "Link", TextBox::in_card(link), if open.is_some() { 56.0 } else { 0.0 });
+        if let Some(url) = open {
+            if ui.button("Open").on_hover_text(&url).clicked() {
+                if let Err(err) = crate::feeds::open_link(&url) {
+                    st.toast_err(err);
+                }
+            }
+        }
+    });
+    textbox::card_line(ui, ICON);
+    let notes = egui::TextEdit::multiline(&mut e.notes).id(crate::split::id(NOTES_ID)).hint_text("Add notes").desired_rows(3).desired_width(f32::INFINITY);
+    let out = line(ui, Icon::Text, "Notes", TextBox::in_card(notes), 0.0);
+    crate::spell::field(ui, &out, &mut e.notes);
 }
 
 /// One labelled property row with an icon.
@@ -714,7 +737,7 @@ fn repeat_editor(ui: &mut egui::Ui, st: &AppState, e: &mut Event, pal: &Palette)
                 RecurUnit::Year => "year",
             };
             let mut every = rule.every;
-            ui.add(egui::DragValue::new(&mut every).range(1..=99).speed(0.1));
+            ui.add(crate::textbox::Number(egui::DragValue::new(&mut every).range(1..=99).speed(0.1)));
             ui.label(RichText::new(if every == 1 { unit.to_string() } else { format!("{unit}s") }).color(pal.muted));
             rule.every = every.max(1);
         });
@@ -860,7 +883,7 @@ pub fn time_combo(ui: &mut egui::Ui, combo: egui::ComboBox, id_salt: &str, value
             ui.set_min_width(150.0);
             let mut typed = ui.data(|d| d.get_temp::<String>(id.with("typed"))).unwrap_or_default();
             // Above the list, so it stays in view and takes what is typed right after opening.
-            let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("Type a time").desired_width(140.0));
+            let r = ui.add(TextBox::new(egui::TextEdit::singleline(&mut typed).hint_text("Type a time").desired_width(140.0)));
             if !opened {
                 r.request_focus();
             }
