@@ -6,14 +6,14 @@ Merging a pull request titled `Release X.Y.Z` publishes that version. GitHub bui
 
 To release a version:
 
-1. On an up-to-date branch of this repository, change `version` in `Cargo.toml` and run `cargo check`, so `Cargo.lock` records it too (the release builds use `--locked` and stop on a stale lock file).
+1. On an up-to-date branch of this repository, change `version` in `Cargo.toml` and run `cargo check`, so `Cargo.lock` records it too (the release builds use `--locked` and stop on a stale lock file). Commit both as `Release X.Y.Z`.
 2. Open a pull request titled exactly `Release X.Y.Z`. Say in its description what people should know: the release notes only list pull request titles and link to them.
 3. Wait for the checks. They include a build and privacy scan for all four platforms.
 4. Merge it with `scripts/merge-pr.sh <number> <reviewed-sha>`.
 
 Any other merge publishes nothing, even one that changes the version. `scripts/release-plan.sh` decides, and stops a release when:
 
-- the title and `Cargo.toml` name different versions
+- the pull request, its last commit and `Cargo.toml` don't all name the same version
 - the version is already tagged on another commit, or a newer one is
 - the pull request came from a fork
 - the tests haven't passed on the same files. If `main` moved on before the merge, wait for the tests on `main`, then run the failed job again
