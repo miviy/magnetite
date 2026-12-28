@@ -148,6 +148,7 @@ pub struct EditorState {
     /// Vim mode, if it is on, starts typing in this note.
     vim_begins: bool,
     zoomed: Zoomed,
+    page: Seen,
 }
 
 /// What keeps the text in place when the note's zoom changes: what is under
@@ -234,6 +235,33 @@ fn keep_in_place(ui: &egui::Ui, now: f32, y: f32) {
         ui.scroll_with_delta(egui::vec2(0.0, y - now));
         ui.ctx().request_discard("the note was zoomed");
     }
+}
+
+/// Where the page was drawn last. A click is aimed at that, but the page may
+/// have moved by the frame that takes it (a wheel still gliding, a jump on its
+/// way), which would put the caret in another place or line.
+#[derive(Default)]
+struct Seen {
+    top: f32,
+    pass: u64,
+}
+
+impl Seen {
+    /// Where to draw a page that starts at `now` on screen: there, or, with
+    /// `hold`, where the last pass drew it.
+    fn top(&mut self, ctx: &egui::Context, now: f32, hold: bool) -> f32 {
+        let pass = ctx.cumulative_pass_nr();
+        if !hold || self.pass + 1 != pass {
+            self.top = now;
+        }
+        self.pass = pass;
+        self.top
+    }
+}
+
+/// Whether a mouse button went down or up in this frame.
+fn clicking(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released())
 }
 
 /// The format painter. What it picked up in one note goes into others too.
@@ -1404,7 +1432,13 @@ pub fn show(
         }
         ed.reset_widget = false;
     }
-    ed.images.begin_frame();
+    let clicking = clicking(ui);
+    if clicking {
+        // A picture's size arriving now would move what is clicked.
+        ui.ctx().request_repaint();
+    } else {
+        ed.images.begin_frame();
+    }
     if ed.images.held.is_some() && ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
         // Let go of where nothing saw it, such as in another note.
         ed.images.hold(None);
@@ -1786,6 +1820,7 @@ pub fn show(
     let broken = |dest: &str| links.is_some_and(|l| l.index.broken(dest, &cur_rel));
     scroll.show(ui, |ui| {
         let place = note_look.place(ui.available_width());
+        let still = clicking && !opened && hold.is_none() && scroll_to.or(rescroll).is_none();
         // Notebook paper is ruled across the whole page, margins included.
         let ruled = note_look.paper.then_some(ui.max_rect().x_range());
         let width = place.width;
@@ -1793,7 +1828,13 @@ pub fn show(
         ui.add_space(place.top);
         let height = (ui.available_height() - 24.0).max(48.0);
         let held = hold.filter(|_| reading).and_then(|y| ed.zoomed.block_at(y));
-        ui.scope_builder(place.column(ui), |ui| {
+        let mut column = place.column(ui);
+        if !reading {
+            let top = ui.cursor().top();
+            let moved = ed.page.top(ui.ctx(), top, still) - top;
+            column.max_rect = column.max_rect.map(|r| r.translate(egui::vec2(0.0, moved)));
+        }
+        ui.scope_builder(column, |ui| {
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                 if reading && format == Format::Latex {
                     ed.focused = false;
@@ -4105,6 +4146,28 @@ mod tests {
         h.frame(vec![Event::Text("Done.".into())], Modifiers::NONE);
         assert_eq!(h.note.text, format!("{text}Done."));
         h.assert_rules_follow_the_text(pitch);
+    }
+
+    #[test]
+    fn a_click_while_the_wheel_glides_goes_where_it_was_seen() {
+        let text = "some words\n".repeat(80);
+        for frames in 1..6 {
+            let mut h = Harness::new(&text);
+            jump_to(&mut h.editor, 11 * 40);
+            (0..60).for_each(|_| h.frame(Vec::new(), Modifiers::NONE));
+            let modifiers = Modifiers::NONE;
+            let (unit, phase) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move);
+            let pos = egui::pos2(200.0, 300.0);
+            let delta = egui::vec2(0.0, 150.0);
+            h.frame(vec![Event::PointerMoved(pos), Event::MouseWheel { unit, delta, phase, modifiers }], modifiers);
+            (1..frames).for_each(|_| h.frame(Vec::new(), modifiers));
+            // The line drawn at the pointer.
+            let (at, _) = h.editor.zoomed.char_at(h.editor.layout.as_ref().unwrap().shown(), pos.y).unwrap();
+            for pressed in [true, false] {
+                h.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }], modifiers);
+            }
+            assert_eq!(h.editor.selection.start / 11, at.index.0 / 11, "after {frames} frames");
+        }
     }
 
     #[test]

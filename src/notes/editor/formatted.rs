@@ -4560,9 +4560,11 @@ pub(super) fn show(
     let sig = (style, ui.ctx().pixels_per_point().to_bits(), crate::theme::font_generation());
     f.layouts.begin(sig);
     let mut scroll = egui::ScrollArea::vertical().id_salt("formatted").auto_shrink([false, false]).animated(hold.is_none());
-    if std::mem::take(&mut ed.reset_scroll[0]) || cx.note.text.is_empty() {
+    let opened = std::mem::take(&mut ed.reset_scroll[0]) || cx.note.text.is_empty();
+    if opened {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
+    let still = super::clicking(ui) && !opened && hold.is_none() && scroll_to.is_none();
     let mut marked = None;
     if let Some(vim) = &mut ed.vim {
         scroll = scroll.animated(false);
@@ -4593,7 +4595,10 @@ pub(super) fn show(
         let width = place.width.max(MIN_WRAP * 2.0);
         ui.add_space(place.top);
         let left = ui.max_rect().left() + place.left;
-        let origin = egui::pos2(left.round(), ui.cursor().top().round());
+        let top = ui.cursor().top().round();
+        let origin = egui::pos2(left.round(), ed.page.top(ui.ctx(), top, still));
+        // How far from its place a click holds the page in this frame.
+        let moved = vec2(0.0, origin.y - top);
         let held = hold.map(|at| at.unwrap_or(ui.clip_rect().top())).and_then(|y| Some((y, f.place_at(y)?)));
         f.origin = origin;
         f.view = Some(ui.clip_rect().translate(-origin.to_vec2()));
@@ -4610,6 +4615,7 @@ pub(super) fn show(
         let slot = look.paper.then(|| paper::reserve(ui));
         f.rules = slot.map(|_| paper::Lines::new(ui, page));
         let (area, _) = ui.allocate_exact_size(vec2(avail, f.total + room), Sense::hover());
+        let area = area.translate(moved);
         f.drag_select(ui, base);
         f.paint(ui, origin, width, &style, &mut cx, area, &mut pics);
         if let (Some(slot), Some(lines)) = (slot, f.rules.take()) {
@@ -4633,7 +4639,7 @@ pub(super) fn show(
             f.reveal_in_code(ui.ctx(), &style.code);
             if let Some(rect) = f.spot_rect(f.sel.head(), width) {
                 let rect = rect.translate(origin.to_vec2());
-                ui.scroll_to_rect(rect, (wanted == Scroll::Center).then_some(Align::Center));
+                ui.scroll_to_rect(rect.translate(-moved), (wanted == Scroll::Center).then_some(Align::Center));
                 // Asked for while the page is still moving, it stops as far
                 // off as the page moved in this frame: ask until it's there.
                 let seen = view.top() <= rect.top() && rect.bottom() <= view.bottom() || rect.height() >= view.height();
@@ -6964,6 +6970,64 @@ mod tests {
         let line = doc.rich(FieldKey::body(2));
         assert_eq!(line.content.text, "See last week first. Then quiz.");
         assert!(line.content.attr[4].link.as_deref() == Some(&Link::Wiki(Some("Week 2".into()))));
+    }
+
+    /// The press and the release each find the page where the last frame drew
+    /// it, however far it has moved by the frame that takes them.
+    #[test]
+    fn a_click_on_a_moving_page_goes_where_it_was_seen() {
+        let table = "| Organelle | Job |\n| --- | --- |\n| Nucleus | DNA |\n| Ribosome | RNA |\n";
+        let text = format!("{}{table}{}", "above\n\n".repeat(20), "\nbelow\n".repeat(40));
+        let wheel = |y| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        let key = cell(40, 1, 1);
+        let mut moved = 0;
+        // A wheel's glide up and down, and jumps on their way there.
+        for (by, jump) in [(120.0, None), (-120.0, None), (0.0, Some(0)), (0.0, Some(text.len()))] {
+            for frames in 1..8 {
+                let mut h = H::new(&text);
+                let at = text.find("DNA").unwrap();
+                jump_to(&mut h.ed, at);
+                (0..60).for_each(|_| h.frame(Vec::new()));
+                let pos = h.field_pos(key, Vec2::ZERO);
+                match jump {
+                    Some(to) => {
+                        jump_to(&mut h.ed, to);
+                        h.frame(Vec::new());
+                    }
+                    None => h.frame(vec![Event::PointerMoved(pos), wheel(by)]),
+                }
+                (1..frames).for_each(|_| h.frame(Vec::new()));
+                if !(20.0..560.0).contains(&h.field_pos(key, Vec2::ZERO).y) {
+                    continue;
+                }
+                let before = h.f().origin.y;
+                h.click_end(key);
+                moved += usize::from((h.f().origin.y - before).abs() > 8.0);
+                assert_eq!(h.sel(), Sel::caret(key, 3), "{by} {jump:?}, after {frames} frames");
+            }
+        }
+        assert!(moved > 4, "the page moved under {moved} clicks");
+    }
+
+    #[test]
+    fn a_picture_that_loads_as_the_mouse_is_pressed_moves_nothing_yet() {
+        let root = folder_with_picture("press");
+        let mut h = H::new("one");
+        h.root.clone_from(&root);
+        h.note.text = "one\n![cell](cell.png)\nthree\nfour\nfive\nsix".into();
+        h.frame(Vec::new());
+        // Its size is known by now, and the next frame would take it.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let key = FieldKey::body(2);
+        h.click_end(key);
+        assert_eq!(h.sel(), Sel::caret(key, 5));
+        h.until("the picture", |h| !pictures(&h.shapes).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
