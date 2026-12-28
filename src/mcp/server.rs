@@ -15,6 +15,9 @@ use serde_json::{json, Map, Value};
 
 use super::tools::{self, Outcome};
 
+/// What a tool answers, and the content blocks of the pictures it brings.
+pub type Answer = (Outcome, Vec<Value>);
+
 /// Revisions that use the `initialize` handshake, newest first.
 const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Revisions that carry the version in each request's `_meta`.
@@ -48,7 +51,7 @@ const PROMPTS: [(&str, &str, &str, u8); 2] = [
 /// its turn, and one that arrives while a call runs keeps its answer back,
 /// as the protocol asks. A call that has started finishes: Magnetite never
 /// stops a change halfway.
-pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> io::Result<()> {
+pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, call: &mut dyn FnMut(&str, &Value) -> Answer) -> io::Result<()> {
     let (tx, lines) = mpsc::sync_channel(16);
     std::thread::Builder::new().name("mcp-stdin".into()).spawn(move || read_lines(input, &tx))?;
     let mut queue = VecDeque::new();
@@ -176,7 +179,7 @@ fn write(output: &mut impl Write, msg: &Value) -> io::Result<()> {
 
 /// The answer to one message, or `None` for a notification.
 #[cfg(test)]
-fn handle(text: &str, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Option<Value> {
+fn handle(text: &str, call: &mut dyn FnMut(&str, &Value) -> Answer) -> Option<Value> {
     match serde_json::from_str(text) {
         Ok(Value::Object(msg)) => respond(msg, call),
         Ok(_) => Some(error(Value::Null, -32600, "Expected one JSON-RPC request per line")),
@@ -185,7 +188,7 @@ fn handle(text: &str, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Option<V
 }
 
 /// The answer to one message, or `None` for a notification.
-fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcome) -> Option<Value> {
+fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Answer) -> Option<Value> {
     // Notifications (initialized, cancelled, …) need no answer.
     let id = msg.get("id").cloned()?;
     let method = match msg.get("method") {
@@ -260,7 +263,7 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
                 Some(_) => return Some(error(id, -32602, "question must be a string")),
             };
             // The same call, and the same permissions, as the agenda tool.
-            let agenda = match call("agenda", &json!({"days": days})) {
+            let agenda = match call("agenda", &json!({"days": days})).0 {
                 Ok(text) => text,
                 Err(why) => return Some(error(id, -32603, &why)),
             };
@@ -284,12 +287,15 @@ fn respond(msg: Map<String, Value>, call: &mut dyn FnMut(&str, &Value) -> Outcom
                 return Some(error(id, -32602, &format!("Unknown tool: {name}")));
             }
             let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-            let (text, is_error) = match call(name, &args) {
+            let (outcome, pictures) = call(name, &args);
+            let (text, is_error) = match outcome {
                 Ok(text) => (text, false),
                 Err(text) => (text, true),
             };
             // Only the closing newline goes: trailing spaces can be note text.
-            json!({"resultType": "complete", "content": [{"type": "text", "text": text.trim_end_matches('\n')}], "isError": is_error})
+            let mut content = vec![json!({"type": "text", "text": text.trim_end_matches('\n')})];
+            content.extend(pictures);
+            json!({"resultType": "complete", "content": content, "isError": is_error})
         }
         _ => return Some(error(id, -32601, &format!("Method not found: {method}"))),
     };
@@ -318,10 +324,15 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 mod tests {
     use super::*;
 
+    fn only(outcome: Outcome) -> Answer {
+        (outcome, Vec::new())
+    }
+
     fn ask(msg: Value) -> Option<Value> {
         handle(&msg.to_string(), &mut |tool, args| match tool {
-            "tasks" if args["action"] == "fail" => Err("it failed".into()),
-            _ => Ok(format!("ran {tool} {args}\n")),
+            "tasks" if args["action"] == "fail" => only(Err("it failed".into())),
+            "notes" => (Ok("a note\n".into()), vec![json!({"type": "image", "data": "AA==", "mimeType": "image/png"})]),
+            _ => only(Ok(format!("ran {tool} {args}\n"))),
         })
     }
 
@@ -348,11 +359,13 @@ mod tests {
         assert_eq!(ok["result"]["isError"], false);
         let failed = call(json!({"action": "fail"}));
         assert_eq!((failed["result"]["isError"].clone(), failed["result"]["content"][0]["text"].clone()), (json!(true), json!("it failed")));
+        let note = ask(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "notes"}})).unwrap();
+        assert_eq!(note["result"]["content"], json!([{"type": "text", "text": "a note"}, {"type": "image", "data": "AA==", "mimeType": "image/png"}]));
         let unknown = ask(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "shell"}})).unwrap();
         assert_eq!(unknown["error"]["code"], -32602);
         assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"})).unwrap()["error"]["code"], -32601);
-        assert_eq!(handle("{not json", &mut |_, _| Ok(String::new())).unwrap()["error"]["code"], -32700);
-        assert_eq!(handle("[1, 2]", &mut |_, _| Ok(String::new())).unwrap()["error"]["code"], -32600);
+        assert_eq!(handle("{not json", &mut |_, _| only(Ok(String::new()))).unwrap()["error"]["code"], -32700);
+        assert_eq!(handle("[1, 2]", &mut |_, _| only(Ok(String::new()))).unwrap()["error"]["code"], -32600);
         // A request with a broken method is answered, so the client doesn't wait.
         for bad in [json!({"jsonrpc": "2.0", "id": 17, "method": 1}), json!({"jsonrpc": "2.0", "id": 18})] {
             let r = ask(bad.clone()).unwrap_or_else(|| panic!("no answer to {bad}"));
@@ -418,7 +431,7 @@ mod tests {
                 all_read.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
             }
             ran.push(args["action"].as_str().unwrap_or_default().to_owned());
-            Ok("done".into())
+            only(Ok("done".into()))
         })
         .unwrap();
         assert_eq!(ran, ["slow", "after"], "the waiting call was dropped");
@@ -429,7 +442,7 @@ mod tests {
     #[test]
     fn tool_text_keeps_its_trailing_spaces() {
         let r = handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"notes","arguments":{}}}"#, &mut |_, _| {
-            Ok("Note.md (1 lines)\nhard break  \n\n".into())
+            only(Ok("Note.md (1 lines)\nhard break  \n\n".into()))
         })
         .unwrap();
         assert_eq!(r["result"]["content"][0]["text"], "Note.md (1 lines)\nhard break  ");
@@ -472,7 +485,7 @@ mod tests {
     fn both_prompts_flag_partial_agendas_before_the_first_row() {
         for name in ["today", "week"] {
             let request = json!({"jsonrpc":"2.0", "id":1, "method":"prompts/get", "params":{"name":name}});
-            let result = handle(&request.to_string(), &mut |_, _| Ok("Partial agenda, rows remaining 1. Continue with agenda days=1 offset=200 view=abc\n".into())).unwrap();
+            let result = handle(&request.to_string(), &mut |_, _| only(Ok("Partial agenda, rows remaining 1. Continue with agenda days=1 offset=200 view=abc\n".into()))).unwrap();
             let text = result["result"]["messages"][0]["content"]["text"].as_str().unwrap();
             assert!(text.starts_with("This is only part") && text.contains("Fetch all remaining pages"));
             assert!(text.contains("offset=200 view=abc"));
@@ -500,7 +513,7 @@ mod tests {
         assert_eq!(get("today", json!({"question": 3}))["error"]["code"], -32602);
         // A refusal (assistants off, nothing shared) is the client's error to show.
         let refused = handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": {"name": "today"}}).to_string(), &mut |_, _| {
-            Err("Assistant access is turned off".into())
+            only(Err("Assistant access is turned off".into()))
         })
         .unwrap();
         assert_eq!((refused["error"]["code"].clone(), refused["error"]["message"].clone()), (json!(-32603), json!("Assistant access is turned off")));
@@ -517,7 +530,7 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"notes\",\"arguments\":{}}}"
         );
         let mut out = Vec::new();
-        serve(input.as_bytes(), &mut out, &mut |_, _| Ok("line one\nline two".into())).unwrap();
+        serve(input.as_bytes(), &mut out, &mut |_, _| only(Ok("line one\nline two".into()))).unwrap();
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["result"]["content"][0]["text"], "line one\nline two");

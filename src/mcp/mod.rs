@@ -9,6 +9,7 @@
 pub mod access;
 mod manage;
 pub mod bridge;
+mod pictures;
 mod server;
 pub mod tools;
 
@@ -21,5 +22,5 @@ pub fn run(root: &Path) -> std::io::Result<()> {
     bridge::may_serve(root).map_err(std::io::Error::other)?;
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    server::serve(stdin, stdout.lock(), &mut |tool, args| bridge::run(root, tool, args))
+    server::serve(stdin, stdout.lock(), &mut |tool, args| bridge::run_all(root, tool, args))
 }

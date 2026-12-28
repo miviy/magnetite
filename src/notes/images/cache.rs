@@ -724,9 +724,9 @@ fn describe(e: &image::ImageError) -> String {
     }
 }
 
-/// Decode the picture, turn it upright, scale it to fit `fit` pixels and
-/// upload it.
-fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<TextureHandle, String> {
+/// Decode the picture, turn it upright and scale it to fit `fit` pixels.
+/// Also returns the size it had.
+pub(crate) fn decode(path: &Path, fit: [u32; 2]) -> Result<([u32; 2], image::DynamicImage), String> {
     let mut picture = (|| -> image::ImageResult<image::DynamicImage> {
         use image::ImageDecoder;
         let mut decoder = reader(path)?.into_decoder()?;
@@ -743,11 +743,18 @@ fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<Tex
         Ok(picture)
     })()
     .map_err(|e| describe(&e))?;
-    let [w, h] = fitted([picture.width(), picture.height()], fit);
-    if [w, h] != [picture.width(), picture.height()] {
+    let size = [picture.width(), picture.height()];
+    let [w, h] = fitted(size, fit);
+    if [w, h] != size {
         // Release the full-size photo before allocating the upload buffers.
         picture = picture.resize_exact(w, h, image::imageops::FilterType::Triangle);
     }
+    Ok((size, picture))
+}
+
+/// Decode the picture to fit `fit` pixels and upload it.
+fn decode_texture(ctx: &egui::Context, path: &Path, fit: [u32; 2]) -> Result<TextureHandle, String> {
+    let (_, picture) = decode(path, fit)?;
     let rgba = picture.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());

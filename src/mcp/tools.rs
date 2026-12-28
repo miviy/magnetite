@@ -10,6 +10,8 @@
 //! same code runs inside the app and in the stand-alone server.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::path::Path;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{json, Map, Value};
@@ -17,10 +19,12 @@ use serde_json::{json, Map, Value};
 use crate::events::{Calendar, Event, EventStore, Scope};
 use crate::model::{self, Id, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::notes::format::{self, Format};
+use crate::notes::images;
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
 use crate::storage::Storage;
 
 use super::access;
+use super::pictures::{Picture, Pictures, FULL_SIDE};
 
 /// The stores a tool call works on, and the moment it runs at.
 pub struct Cx<'a> {
@@ -33,6 +37,8 @@ pub struct Cx<'a> {
     pub now: NaiveDateTime,
     /// Notes whose files this call changed or created.
     pub touched: Vec<String>,
+    /// Pictures to send along with the answer.
+    pub pictures: Pictures,
 }
 
 /// A tool's answer: text for the assistant, and whether it is an error.
@@ -46,7 +52,8 @@ const MAX_ROWS: usize = 200;
 const READ_LINES: usize = 400;
 const READ_CHARS: usize = 40_000;
 
-/// The tool list, as `tools/list` returns it.
+/// The tool list, as `tools/list` returns it. A field no schema has is
+/// refused by `Args::new`, so the schemas don't spend words on that.
 pub fn list() -> Value {
     json!([
         {
@@ -59,8 +66,7 @@ pub fn list() -> Value {
                     "days": {"type": "integer", "minimum": 1, "maximum": 14, "description": "Days from today (default 1)"},
                     "offset": {"type": "integer", "minimum": 0},
                     "view": {"type": "string"}
-                },
-                "additionalProperties": false
+                }
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
@@ -89,15 +95,14 @@ pub fn list() -> Value {
                     "limit": {"type": "integer"},
                     "offset": {"type": "integer"}
                 },
-                "required": ["action"],
-                "additionalProperties": false
+                "required": ["action"]
             },
             "annotations": {"destructiveHint": true, "openWorldHint": false}
         },
         {
             "name": "notes",
             "title": "Notes",
-            "description": "list, or search for all words (\"exact phrase\" in quotes), in folder path. read by line (offset, limit; column in long lines). links: both ways. create, append. write replaces all, with version from read. edit: unique find, required replace. link to `to` around find or at end. move to `to` with links. delete to trash. Folder/ means a folder.",
+            "description": "list, or search for all words (\"exact phrase\" in quotes), in folder path. read: lines offset, limit (column in long ones), with pictures unless pictures=false; or a picture by path. links: both ways. create, append. write replaces all, needs version from read. edit: unique find, required replace. link to `to` around find or at end. move to `to` with links. delete to trash. Folder/ is a folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -109,12 +114,12 @@ pub fn list() -> Value {
                     "replace": {"type": "string"},
                     "version": {"type": "string"},
                     "column": {"type": "integer", "minimum": 1},
+                    "pictures": {"type": "boolean"},
                     "query": {"type": "string"},
                     "offset": {"type": "integer"},
                     "limit": {"type": "integer"}
                 },
-                "required": ["action"],
-                "additionalProperties": false
+                "required": ["action"]
             },
             "annotations": {"destructiveHint": true, "openWorldHint": false}
         },
@@ -140,8 +145,7 @@ pub fn list() -> Value {
                     "series": {"type": "boolean"},
                     "query": {"type": "string"}
                 },
-                "required": ["action"],
-                "additionalProperties": false
+                "required": ["action"]
             },
             "annotations": {"destructiveHint": true, "openWorldHint": false}
         }
@@ -177,7 +181,7 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("tasks", "lists") => &[],
         ("calendar", "list") => &["query", "from", "days", "calendar"],
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
-        ("notes", "read") => &["path", "offset", "limit", "column"],
+        ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
         ("notes", "links") => &["path"],
         _ => return None,
     })
@@ -251,7 +255,7 @@ const TASK_FIELDS: &[&str] = &[
     "action", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset",
 ];
-pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column"];
+pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures"];
 const EVENT_FIELDS: &[&str] =
     &["action", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query"];
 
@@ -271,6 +275,13 @@ impl<'a> Args<'a> {
         Ok(Self(map))
     }
 
+    fn bool(&self, key: &str) -> Result<Option<bool>, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            _ => Err(format!("{key} must be true or false")),
+        }
+    }
 
     pub(super) fn str(&self, key: &str) -> Result<Option<&'a str>, String> {
         match self.0.get(key) {
@@ -1091,7 +1102,8 @@ fn edit_text(old: &str, find: &str, replace: &str) -> Result<String, String> {
 
 /// Read complete lines when possible. Split a very long first line at a
 /// character boundary, with a 1-based continuation on that same line.
-fn read_page(rel: &str, text: &str, a: &Args) -> Outcome {
+/// Also returns the bytes of the text it holds.
+fn read_page(rel: &str, text: &str, a: &Args) -> Result<(String, Range<usize>), String> {
     let first = a.count("offset", 1, usize::MAX >> 1)?.max(1);
     let column = a.count("column", 1, usize::MAX >> 1)?.max(1);
     let limit = a.limit(READ_LINES, 5_000)?;
@@ -1100,16 +1112,22 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Outcome {
     // after a first page the rest would be lost unseen.
     let version = version_of(text);
     if first > total {
-        return Ok(format!("{rel} ({total} lines, end of note)\n"));
+        return Ok((format!("{rel} ({total} lines, end of note)\n"), 0..0));
     }
     let mut out = String::new();
     let mut last = first - 1;
     let mut remaining = READ_CHARS;
+    let mut shown = 0..0;
+    let at = |part: &str| part.as_ptr() as usize - text.as_ptr() as usize;
     for (i, line) in text.lines().skip(first - 1).take(limit).enumerate() {
         let skip = if i == 0 { column - 1 } else { 0 };
         let mut chars = line.chars().skip(skip);
         if skip > 0 && chars.clone().next().is_none() {
             return Err(format!("column {column} is past the end of line {first}"));
+        }
+        if i == 0 {
+            let rest = if skip > 0 { line.char_indices().nth(skip).map_or(line.len(), |(b, _)| b) } else { 0 };
+            shown.start = at(line) + rest;
         }
         let len = chars.clone().take(remaining + 1).count();
         if len > remaining {
@@ -1117,10 +1135,12 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Outcome {
                 break;
             }
             out.extend(chars.take(remaining));
-            return Ok(format!("{rel} line {first} of {total}, column {column}\n{out}\n(more: offset={first}, column={})\n", column + remaining));
+            shown.end = shown.start + out.len();
+            return Ok((format!("{rel} line {first} of {total}, column {column}\n{out}\n(more: offset={first}, column={})\n", column + remaining), shown));
         }
         out.extend(&mut chars);
         out.push('\n');
+        shown.end = at(line) + line.len();
         remaining = remaining.saturating_sub(len + 1);
         last += 1;
         if remaining == 0 {
@@ -1138,6 +1158,43 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Outcome {
     if last < total {
         out.push_str(&format!("(more: offset={})\n", last + 1));
     }
+    Ok((out, shown))
+}
+
+fn read(cx: &mut Cx, a: &Args) -> Outcome {
+    let path = a.need_str("path")?;
+    let allowed = cx.settings.mcp.notes_pictures;
+    let rel = match resolve_note(cx.notes, path) {
+        // Not a note: a picture in the notes folder, shown larger than in one.
+        Err(_) if images::attach::looks_like_image(Path::new(path.trim())) => {
+            if !allowed {
+                return Err("Not allowed: the user has turned off seeing pictures for assistants in Magnetite (Settings > AI assistants).".into());
+            }
+            let rel = path.trim().trim_start_matches('/').replace('\\', "/");
+            cx.pictures = Pictures { side: FULL_SIDE, items: vec![Picture { rel: rel.clone(), line: None }] };
+            return Ok(rel);
+        }
+        found => found?,
+    };
+    let text = read_note(cx.notes, &rel)?;
+    let (mut out, shown) = read_page(&rel, &text, a)?;
+    let wanted = a.bool("pictures")?.unwrap_or(true);
+    let markdown = Format::of(&rel).is_some_and(|f| f.editing(cx.settings.markdown_in_text) == Format::Markdown);
+    if !markdown || !wanted {
+        return Ok(out);
+    }
+    let (pictures, outside) = Pictures::in_note(&rel, &text, shown, &cx.notes.root, cx.settings.mcp.picture_size.side());
+    if !allowed {
+        if !pictures.items.is_empty() {
+            out.push_str("(The user has turned off pictures for assistants)\n");
+        }
+        return Ok(out);
+    }
+    if !outside.is_empty() {
+        let lines: Vec<String> = outside.iter().map(usize::to_string).collect();
+        out.push_str(&format!("(Not shown, kept outside the notes folder: pictures on line {})\n", lines.join(", ")));
+    }
+    cx.pictures = pictures;
     Ok(out)
 }
 
@@ -1190,11 +1247,7 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             }
             Ok(out)
         }
-        "read" => {
-            let rel = resolve_note(cx.notes, a.need_str("path")?)?;
-            let text = read_note(cx.notes, &rel)?;
-            read_page(&rel, &text, a)
-        }
+        "read" => read(cx, a),
         "create" => {
             let text = a.str("text")?.unwrap_or("");
             let rel = create_note(cx, a.need_str("path")?, text)?;
@@ -1603,11 +1656,7 @@ fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
                 return Err("That event is in a subscribed calendar, which is read-only".into());
             }
             let date = a.str("date")?;
-            let series = match a.0.get("series") {
-                None => false,
-                Some(Value::Bool(b)) => *b,
-                _ => return Err("series must be a boolean".into()),
-            };
+            let series = a.bool("series")?.unwrap_or(false);
             if series && (date.is_some() || e.repeat.is_none()) {
                 return Err("series=true only deletes a whole repeating event. Omit date for the whole series.".into());
             }
@@ -1870,6 +1919,8 @@ mod tests {
         notes: NoteStore,
         settings: Settings,
         root: PathBuf,
+        /// What the last call sends along.
+        pictures: Pictures,
     }
 
     impl World {
@@ -1880,7 +1931,7 @@ mod tests {
             let notes = NoteStore::new(root.join("Notes database"));
             // Every permission on: these tests are about what the tools do.
             let settings = Settings { mcp: access::everything(), ..Settings::default() };
-            Self { store: TaskStore::with_defaults(), events: EventStore::with_defaults(), notes, settings, root }
+            Self { store: TaskStore::with_defaults(), events: EventStore::with_defaults(), notes, settings, root, pictures: Pictures::default() }
         }
 
         fn call(&mut self, tool: &str, args: Value) -> Outcome {
@@ -1892,8 +1943,11 @@ mod tests {
                 storage: &Storage::new(self.root.clone()),
                 now: d(2026, 12, 9).and_hms_opt(8, 0, 0).unwrap(),
                 touched: Vec::new(),
+                pictures: Pictures::default(),
             };
-            call(&mut cx, tool, &args)
+            let outcome = call(&mut cx, tool, &args);
+            self.pictures = cx.pictures;
+            outcome
         }
 
         fn ok(&mut self, tool: &str, args: Value) -> String {
@@ -2034,6 +2088,7 @@ mod tests {
             storage: &Storage::new(w.root.clone()),
             now: at(2026, 12, 9, 8, 0),
             touched: Vec::new(),
+            pictures: Pictures::default(),
         };
         let t = |h, m| NaiveTime::from_hms_opt(h, m, 0);
         assert_eq!(when("2026-12-12", &cx), Ok((d(2026, 12, 12), None)));
@@ -2723,6 +2778,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer");
         // Line endings don't show in a read, so they don't count.
         assert_eq!(version_of("a\r\nb"), version_of("a\nb"));
+    }
+
+    #[test]
+    fn a_read_brings_the_pictures_on_the_lines_it_shows() {
+        let mut w = World::new("pictures");
+        let far = std::env::temp_dir().join("elsewhere.png");
+        let text = format!("![a](Lab.assets/a.png) ![b](../b%20c.png)\n`![no](no.png)`\n![far](<{}>)\n![a](Lab.assets/a.png)\n", far.display());
+        w.ok("notes", json!({"action":"create","path":"Physics/Lab","text":text}));
+        let seen = |w: &mut World, more: Value| {
+            let mut args = json!({"action":"read","path":"Lab"});
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let out = w.ok("notes", args);
+            let found: Vec<_> = w.pictures.items.iter().map(|p| (p.rel.clone(), p.line.unwrap())).collect();
+            (out, found, w.pictures.side)
+        };
+        let (out, found, side) = seen(&mut w, json!({}));
+        assert_eq!(found, [("Physics/Lab.assets/a.png".to_owned(), 1), ("b c.png".to_owned(), 1)]);
+        assert!(out.ends_with("(Not shown, kept outside the notes folder: pictures on line 3)\n"), "{out}");
+        assert_eq!(side, 1024);
+        assert_eq!(seen(&mut w, json!({"offset":4})).1, [("Physics/Lab.assets/a.png".to_owned(), 4)]);
+        assert_eq!(seen(&mut w, json!({"offset":1,"limit":1,"column":10})).1, [("b c.png".to_owned(), 1)]);
+        assert_eq!(seen(&mut w, json!({"limit":1,"pictures":false})).1, []);
+        w.settings.mcp.notes_pictures = false;
+        let (out, found, _) = seen(&mut w, json!({}));
+        assert!(found.is_empty() && out.ends_with("(The user has turned off pictures for assistants)\n"), "{out}");
+        assert!(w.call("notes", json!({"action":"read","path":"b c.png"})).unwrap_err().starts_with("Not allowed"));
+        w.settings.mcp.notes_pictures = true;
+        assert_eq!(w.ok("notes", json!({"action":"read","path":"/b c.png"})), "b c.png");
+        assert_eq!(w.pictures, Pictures { side: FULL_SIDE, items: vec![Picture { rel: "b c.png".into(), line: None }] });
+        assert!(w.call("notes", json!({"action":"read","path":"Lab","pictures":"no"})).is_err());
     }
 
     #[test]

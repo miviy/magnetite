@@ -53,6 +53,7 @@ pub enum Perm {
     CalendarChange,
     CalendarDelete,
     NotesRead,
+    NotesPictures,
     NotesAdd,
     NotesChange,
     NotesMove,
@@ -60,7 +61,7 @@ pub enum Perm {
 }
 
 impl Perm {
-    pub const ALL: [Perm; 13] = [
+    pub const ALL: [Perm; 14] = [
         Perm::TasksRead,
         Perm::TasksAdd,
         Perm::TasksChange,
@@ -70,6 +71,7 @@ impl Perm {
         Perm::CalendarChange,
         Perm::CalendarDelete,
         Perm::NotesRead,
+        Perm::NotesPictures,
         Perm::NotesAdd,
         Perm::NotesChange,
         Perm::NotesMove,
@@ -81,7 +83,7 @@ impl Perm {
         match self {
             TasksRead | TasksAdd | TasksChange | TasksDelete => Area::Tasks,
             CalendarRead | CalendarAdd | CalendarChange | CalendarDelete => Area::Calendar,
-            NotesRead | NotesAdd | NotesChange | NotesMove | NotesDelete => Area::Notes,
+            NotesRead | NotesPictures | NotesAdd | NotesChange | NotesMove | NotesDelete => Area::Notes,
         }
     }
 
@@ -98,6 +100,7 @@ impl Perm {
             CalendarChange => "Change events",
             CalendarDelete => "Delete events",
             NotesRead => "Read and search notes",
+            NotesPictures => "See pictures in notes",
             NotesAdd => "Create and append",
             NotesChange => "Replace and edit text",
             NotesMove => "Rename and move",
@@ -117,6 +120,7 @@ impl Perm {
             CalendarChange => "Edit and move events. Earlier versions are kept in the event history.",
             CalendarDelete => "Move events to the trash, where you can restore them, or delete one day of a repeating event.",
             NotesRead => "List, search and read notes, and see what links to them.",
+            NotesPictures => "Send the pictures in a note along when an assistant reads it. Only pictures kept in the notes folder.",
             NotesAdd => "Create notes, and add text at the end of a note.",
             NotesChange => "Replace a note's text, edit part of it, or add a link to another note. Replaced text stays in the note's history.",
             NotesMove => "Rename and move notes and folders. Links to them in other notes are updated, as when you move them.",
@@ -137,6 +141,7 @@ impl Perm {
             CalendarChange => "changing events",
             CalendarDelete => "deleting events",
             NotesRead => "reading notes",
+            NotesPictures => "seeing pictures",
             NotesAdd => "adding notes",
             NotesChange => "changing note text",
             NotesMove => "renaming and moving notes",
@@ -156,6 +161,7 @@ impl Perm {
             CalendarChange => &mut s.calendar_change,
             CalendarDelete => &mut s.calendar_delete,
             NotesRead => &mut s.notes_read,
+            NotesPictures => &mut s.notes_pictures,
             NotesAdd => &mut s.notes_add,
             NotesChange => &mut s.notes_change,
             NotesMove => &mut s.notes_move,
@@ -185,6 +191,7 @@ impl Perm {
             CalendarChange => s.calendar_change,
             CalendarDelete => s.calendar_delete,
             NotesRead => s.notes_read,
+            NotesPictures => s.notes_pictures,
             NotesAdd => s.notes_add,
             NotesChange => s.notes_change,
             NotesMove => s.notes_move,
