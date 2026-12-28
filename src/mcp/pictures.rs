@@ -36,6 +36,7 @@ const LARGE_PNG: usize = 160 * 1024;
 
 /// Pictures an answer brings along, in order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Pictures {
     /// The longest side they are sent at, in pixels.
     pub side: u32,
@@ -65,8 +66,8 @@ pub struct Picture {
 
 impl Pictures {
     /// The pictures in the part `shown` of the note `rel`, each once, and
-    /// the lines of those outside the notes folder when the user picked no
-    /// other `folders`.
+    /// the lines of those outside both the notes folder and the `folders`
+    /// the user picked.
     pub fn in_note(rel: &str, text: &str, shown: Range<usize>, root: &Path, side: u32, folders: &[String]) -> (Self, Vec<usize>) {
         let (mut items, mut outside) = (Vec::<Picture>::new(), Vec::new());
         for image in markdown::images(text) {
@@ -74,13 +75,16 @@ impl Pictures {
                 continue;
             }
             let Some(dest) = links::parse_destination(&text[image.dest]) else { continue };
-            let full = |path: PathBuf| path.to_str().filter(|_| !folders.is_empty()).map(str::to_owned);
+            let picked = |path: &Path| {
+                let path = plain(path);
+                folders.iter().any(|f| path.starts_with(f)).then(|| path.to_str().map(str::to_owned)).flatten()
+            };
             let inside = match &dest.target {
                 links::Target::Relative(to) => {
                     let to = links::resolve(rel, to);
-                    to.rel().or_else(|| full(to.to_path(root)))
+                    to.rel().or_else(|| picked(&to.to_path(root)))
                 }
-                links::Target::Absolute(path) => links::root_parts(root, path).map(|parts| parts.join("/")).or_else(|| full(path.clone())),
+                links::Target::Absolute(path) => links::root_parts(root, path).map(|parts| parts.join("/")).or_else(|| picked(path)),
                 // On the web: its address is in the text, and nothing is downloaded.
                 links::Target::Remote => continue,
             };
@@ -141,33 +145,39 @@ impl Find {
     /// through too, a few levels down, never hidden ones or links.
     fn list(&self, folders: &[String]) -> String {
         const DEPTH: usize = 4;
-        const MOST: usize = 20_000;
-        let mut todo: Vec<(PathBuf, usize)> = folders.iter().rev().map(|f| (PathBuf::from(f), 0)).collect();
-        let (mut found, mut looked) = (std::collections::BTreeMap::new(), 0);
+        const MOST: usize = 40_000;
+        let mut found = std::collections::BTreeMap::new();
         let mut unread = Vec::new();
-        'all: while let Some((dir, depth)) = todo.pop() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(e) if depth == 0 => {
-                    unread.push(format!("({} can't be read: {e})\n", dir.display()));
-                    continue;
-                }
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                looked += 1;
-                if looked > MOST {
-                    break 'all;
-                }
-                let name = entry.file_name();
-                let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else { continue };
-                let Ok(kind) = entry.file_type() else { continue };
-                let path = entry.path();
-                if kind.is_dir() && depth < DEPTH {
-                    todo.push((path, depth + 1));
-                } else if kind.is_file() && can_show(&path) && crate::model::contains_ci(name, &self.query) {
-                    if let Ok(meta) = entry.metadata() {
-                        found.insert(path, (meta.modified().ok(), meta.len()));
+        for folder in folders {
+            // Each has its share, so a large one can't hide the others, and
+            // what is directly in it comes before the folders inside.
+            let mut left = MOST / folders.len();
+            let mut todo = std::collections::VecDeque::from([(PathBuf::from(folder), 0)]);
+            'folder: while let Some((dir, depth)) = todo.pop_front() {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if depth == 0 => {
+                        unread.push(format!("({folder} can't be read: {e})\n"));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                for entry in entries.flatten() {
+                    if left == 0 {
+                        unread.push(format!("({folder} has more files than were looked through)\n"));
+                        break 'folder;
+                    }
+                    left -= 1;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else { continue };
+                    let Ok(kind) = entry.file_type() else { continue };
+                    let path = entry.path();
+                    if kind.is_dir() && depth < DEPTH {
+                        todo.push_back((path, depth + 1));
+                    } else if kind.is_file() && can_show(&path) && crate::model::contains_ci(name, &self.query) {
+                        if let Ok(meta) = entry.metadata() {
+                            found.insert(path, (meta.modified().ok(), meta.len()));
+                        }
                     }
                 }
             }
@@ -179,9 +189,6 @@ impl Find {
             format!("{} \u{b7} {} \u{b7} {}", path.display(), when.unwrap_or_default(), super::tools::size(*len))
         });
         let mut out = super::tools::page(found.len(), self.offset, "pictures", rows);
-        if looked > MOST {
-            out.push_str("(There are more files than were looked through)\n");
-        }
         out.extend(unread);
         out.trim_end().to_owned()
     }
@@ -192,15 +199,33 @@ fn can_show(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "gif", "webp", "bmp"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
+/// `path` without `.` and `..`, going by its text alone.
+fn plain(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
 /// The picture file that `path` really is, wherever links lead, if it is in
 /// one of `folders` and not in a hidden folder there.
 pub fn picture_in<'a>(path: &Path, folders: impl Iterator<Item = &'a Path>, whose: &str) -> Result<PathBuf, String> {
     let read = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { "no such file".into() } else { format!("it can't be read ({e})") };
     let mut real = None;
+    let named = plain(path);
     for folder in folders {
-        // Before anything looks at the file, which could contact another
+        // Before anything looks at the file. The answer must not tell
+        // whether one exists elsewhere, and looking could contact another
         // computer: only one the folder itself is on.
-        if network::elsewhere(path, folder) {
+        if !named.starts_with(folder) || network::elsewhere(path, folder) {
             continue;
         }
         let real = match &real {
@@ -409,6 +434,9 @@ mod tests {
         let one = |folders: &[String]| Pictures { side: 512, items: vec![Picture { rel: path.clone(), line: None }], folders: folders.to_vec(), find: None };
         assert_eq!(one(&folders).content(&root, 0).unwrap()[1]["type"], "image");
         assert!(one(&[]).content(&root, 0).is_err() && one(&folders[1..]).content(&root, 0).is_err());
+        // Links to pictures elsewhere take no room.
+        let (found, outside) = Pictures::in_note("Lab.md", "![x](/other/a.png) ![y](../Gone/../b.png)", 0..40, &root, 512, &folders);
+        assert_eq!((found.items.len(), outside), (0, vec![1, 1]));
         // A note that links to it where it is.
         let text = format!("![x](<{path}>) ![y](../Camera/old.png)");
         let (found, outside) = Pictures::in_note("Lab.md", &text, 0..text.len(), &root, 512, &folders);
