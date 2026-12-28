@@ -477,6 +477,12 @@ fn action(args: &Value) -> &str {
 /// open, else directly on the files.
 pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
     let (outcome, pictures) = reach(root, tool, args).unwrap_or_else(|why| (Err(why), Pictures::default()));
+    if pictures.find.is_some() && outcome.is_ok() {
+        // The list is the whole answer. It is made here, since looking
+        // through folders can take a while.
+        let found = pictures.content(root, 0).map(|content| content[0]["text"].as_str().unwrap_or_default().to_owned());
+        return (found, Vec::new());
+    }
     let text_len = outcome.as_ref().map_or(0, |text| Value::from(text.as_str()).to_string().len());
     match pictures.content(&Storage::new(root.to_path_buf()).notes_root(), text_len) {
         Ok(content) => (outcome, content),

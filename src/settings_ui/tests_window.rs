@@ -584,6 +584,27 @@ fn setting_changes_and_individual_reset_survive_restart() {
 }
 
 #[test]
+fn picture_folders_are_picked_and_removed() {
+    let mut window = Window::new("mcp-folders", egui::vec2(1180.0, 760.0));
+    window.click_label("AI assistants");
+    window.click_switch("Allow assistants");
+    let choose = |w: &mut Window, picked: crate::feeds::Picked| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(picked).unwrap();
+        w.st.picture_folder_pick = Some(rx);
+        w.settle();
+        assert!(w.st.picture_folder_pick.is_none());
+    };
+    for picked in [Ok(Some("/photos".into())), Ok(Some("/photos".into())), Ok(None), Err("No folder chooser".into()), Ok(Some("/scans".into()))] {
+        choose(&mut window, picked);
+    }
+    assert_eq!(window.st.settings.mcp.picture_folders, ["/photos", "/scans"]);
+    window.scroll_to("/scans");
+    window.click_label("Remove");
+    assert_eq!(window.st.settings.mcp.picture_folders, ["/scans"]);
+}
+
+#[test]
 fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     use crate::model::McpSettings;
     let mut window = Window::new("mcp", egui::vec2(1180.0, 760.0));

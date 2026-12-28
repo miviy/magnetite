@@ -769,8 +769,10 @@ call runs.
 * Pictures (`mcp/pictures.rs`): a note read only names them, as paths in the notes folder; the server
   process opens, shrinks and encodes them once the call is done, so the window never waits for one.
   Every path is checked to lie in the notes folder (links followed) and out of hidden folders. An
-  assistant can write a link to any file on the computer, so don't widen this without the user
-  choosing the folder. Each picture is encoded anew, which drops its metadata.
+  assistant can write a link to any file on the computer, so the only other places are
+  `McpSettings::picture_folders`, which the user picks in the system's dialog and no tool can change.
+  `add_picture` always leaves a copy with the note (`NoteStore::add_image`), and takes it back if the
+  note can't be changed. `find_pictures` runs in the server process too. Each picture is encoded anew, which drops its metadata.
 * Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished
   tasks are asked for. Archived rows have no id, since no other action can reach them.
 * Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`

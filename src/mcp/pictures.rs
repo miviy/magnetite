@@ -4,11 +4,12 @@
 //! opening and shrinking them is slow, so the server does it, not the
 //! window. Only files inside the notes folder are sent. An assistant that
 //! may write notes could otherwise link to any picture on the computer and
-//! look at it that way.
+//! look at it that way. The user can pick more folders in Settings, which
+//! is also where pictures may be added to notes from.
 
 use std::io::Cursor;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
@@ -39,11 +40,24 @@ pub struct Pictures {
     /// The longest side they are sent at, in pixels.
     pub side: u32,
     pub items: Vec<Picture>,
+    /// The folders the user picked, besides the notes folder.
+    pub folders: Vec<String>,
+    /// The answer is a list of the pictures in `folders`.
+    pub find: Option<Find>,
+}
+
+/// Which pictures in the user's folders to list.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Find {
+    /// Lowercase; empty for all.
+    pub query: String,
+    pub offset: usize,
+    pub limit: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Picture {
-    /// Its path in the notes folder.
+    /// Its path in the notes folder, or a full path elsewhere.
     pub rel: String,
     /// The line of the note it is on, from 1.
     pub line: Option<usize>,
@@ -51,17 +65,22 @@ pub struct Picture {
 
 impl Pictures {
     /// The pictures in the part `shown` of the note `rel`, each once, and
-    /// the lines of those that are kept outside the notes folder.
-    pub fn in_note(rel: &str, text: &str, shown: Range<usize>, root: &Path, side: u32) -> (Self, Vec<usize>) {
+    /// the lines of those outside the notes folder when the user picked no
+    /// other `folders`.
+    pub fn in_note(rel: &str, text: &str, shown: Range<usize>, root: &Path, side: u32, folders: &[String]) -> (Self, Vec<usize>) {
         let (mut items, mut outside) = (Vec::<Picture>::new(), Vec::new());
         for image in markdown::images(text) {
             if !shown.contains(&image.markup.start) {
                 continue;
             }
             let Some(dest) = links::parse_destination(&text[image.dest]) else { continue };
+            let full = |path: PathBuf| path.to_str().filter(|_| !folders.is_empty()).map(str::to_owned);
             let inside = match &dest.target {
-                links::Target::Relative(to) => links::resolve(rel, to).rel(),
-                links::Target::Absolute(path) => links::root_parts(root, path).map(|parts| parts.join("/")),
+                links::Target::Relative(to) => {
+                    let to = links::resolve(rel, to);
+                    to.rel().or_else(|| full(to.to_path(root)))
+                }
+                links::Target::Absolute(path) => links::root_parts(root, path).map(|parts| parts.join("/")).or_else(|| full(path.clone())),
                 // On the web: its address is in the text, and nothing is downloaded.
                 links::Target::Remote => continue,
             };
@@ -72,13 +91,16 @@ impl Pictures {
                 None => outside.push(line),
             }
         }
-        (Self { side, items }, outside)
+        (Self { side, items, folders: folders.to_vec(), find: None }, outside)
     }
 
     /// The answer's content after its text, which is `text_len` bytes long:
     /// for each picture a line that says which it is, and the picture. A
     /// picture asked for by its own path is an error when it can't be shown.
     pub fn content(&self, root: &Path, text_len: usize) -> Result<Vec<Value>, String> {
+        if let Some(find) = &self.find {
+            return Ok(vec![json!({"type": "text", "text": find.list(&self.folders)})]);
+        }
         let mut out = Vec::new();
         let text = |t: String| json!({"type": "text", "text": t});
         let mut room = MAX_BYTES.min(MAX_ANSWER.saturating_sub(text_len) / 4 * 3);
@@ -87,7 +109,7 @@ impl Pictures {
         let mut opened = 0;
         for p in self.items.iter().take(MAX_PICTURES) {
             let line = p.line.map_or(String::new(), |n| format!("Line {n}: "));
-            match load(root, &p.rel, self.side, most) {
+            match load(root, &self.folders, &p.rel, self.side, most) {
                 // Opening more would only take time.
                 Ok(l) if l.bytes.len() > room => break,
                 Ok(l) => {
@@ -114,6 +136,90 @@ impl Pictures {
     }
 }
 
+impl Find {
+    /// The newest first, by full path. Folders inside a picked one are looked
+    /// through too, a few levels down, never hidden ones or links.
+    fn list(&self, folders: &[String]) -> String {
+        const DEPTH: usize = 4;
+        const MOST: usize = 20_000;
+        let mut todo: Vec<(PathBuf, usize)> = folders.iter().rev().map(|f| (PathBuf::from(f), 0)).collect();
+        let (mut found, mut looked) = (std::collections::BTreeMap::new(), 0);
+        let mut unread = Vec::new();
+        'all: while let Some((dir, depth)) = todo.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if depth == 0 => {
+                    unread.push(format!("({} can't be read: {e})\n", dir.display()));
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                looked += 1;
+                if looked > MOST {
+                    break 'all;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else { continue };
+                let Ok(kind) = entry.file_type() else { continue };
+                let path = entry.path();
+                if kind.is_dir() && depth < DEPTH {
+                    todo.push((path, depth + 1));
+                } else if kind.is_file() && can_show(&path) && crate::model::contains_ci(name, &self.query) {
+                    if let Ok(meta) = entry.metadata() {
+                        found.insert(path, (meta.modified().ok(), meta.len()));
+                    }
+                }
+            }
+        }
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort_by_key(|(_, (modified, _))| std::cmp::Reverse(*modified));
+        let rows = found.iter().skip(self.offset).take(self.limit).map(|(path, (modified, len))| {
+            let when = modified.map(|m| chrono::DateTime::<chrono::Local>::from(m).format("%Y-%m-%d %H:%M").to_string());
+            format!("{} \u{b7} {} \u{b7} {}", path.display(), when.unwrap_or_default(), super::tools::size(*len))
+        });
+        let mut out = super::tools::page(found.len(), self.offset, "pictures", rows);
+        if looked > MOST {
+            out.push_str("(There are more files than were looked through)\n");
+        }
+        out.extend(unread);
+        out.trim_end().to_owned()
+    }
+}
+
+/// Whether a file's name says that it is a picture that can be sent.
+fn can_show(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "gif", "webp", "bmp"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// The picture file that `path` really is, wherever links lead, if it is in
+/// one of `folders` and not in a hidden folder there.
+pub fn picture_in<'a>(path: &Path, folders: impl Iterator<Item = &'a Path>, whose: &str) -> Result<PathBuf, String> {
+    let read = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { "no such file".into() } else { format!("it can't be read ({e})") };
+    let mut real = None;
+    for folder in folders {
+        // Before anything looks at the file, which could contact another
+        // computer: only one the folder itself is on.
+        if network::elsewhere(path, folder) {
+            continue;
+        }
+        let real = match &real {
+            Some(real) => real,
+            None => real.insert(path.canonicalize().map_err(read)?),
+        };
+        let Ok(folder) = folder.canonicalize() else { continue };
+        let hidden = |part: std::path::Component| part.as_os_str().as_encoded_bytes().starts_with(b".");
+        if !real.strip_prefix(&folder).is_ok_and(|inside| !inside.components().any(hidden)) {
+            continue;
+        }
+        return match attach::sniff(real).map_err(read)? {
+            Some(attach::Kind::Picture(_)) => Ok(real.clone()),
+            _ => Err(format!("only {} can be", attach::SHOWN_FORMATS)),
+        };
+    }
+    Err(format!("it isn't in {whose}"))
+}
+
 struct Loaded {
     bytes: Vec<u8>,
     mime: &'static str,
@@ -121,28 +227,12 @@ struct Loaded {
     shown: [u32; 2],
 }
 
-/// Read a picture in the notes folder, shrunk to `side` and to `most`
-/// bytes. It is always written anew, so where and when a photo was taken
-/// stays behind.
-fn load(root: &Path, rel: &str, side: u32, most: usize) -> Result<Loaded, String> {
-    let path = root.join(rel);
-    // Before anything looks at the file, which could contact another computer.
-    if network::elsewhere(&path, root) {
-        return Err("it is on another computer".into());
-    }
-    let missing = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { "no such file".into() } else { format!("it can't be read ({e})") };
-    // The file it really is, wherever links lead: in the folder, and not in
-    // a hidden one, which holds the trash and earlier versions.
-    let path = path.canonicalize().map_err(missing)?;
-    let root = root.canonicalize().map_err(missing)?;
-    let hidden = |part: std::path::Component| part.as_os_str().as_encoded_bytes().starts_with(b".");
-    if path.strip_prefix(&root).map_or(true, |inside| inside.components().any(hidden)) {
-        return Err("it isn't in the notes folder".into());
-    }
-    match attach::sniff(&path).map_err(missing)? {
-        Some(attach::Kind::Picture(_)) => {}
-        _ => return Err(format!("only {} can be", attach::SHOWN_FORMATS)),
-    }
+/// Read a picture in the notes folder or in one of `folders`, shrunk to
+/// `side` and to `most` bytes. It is always written anew, so where and when
+/// a photo was taken stays behind.
+fn load(root: &Path, folders: &[String], rel: &str, side: u32, most: usize) -> Result<Loaded, String> {
+    let whose = if folders.is_empty() { "the notes folder" } else { "the notes folder or a picture folder" };
+    let path = picture_in(&root.join(rel), std::iter::once(root).chain(folders.iter().map(Path::new)), whose)?;
     let (size, picture) = cache::decode(&path, [side, side])?;
     let (bytes, mime, shown) = encode(on_paper(picture), most)?;
     Ok(Loaded { bytes, mime, size, shown })
@@ -226,7 +316,7 @@ mod tests {
     }
 
     fn one(rel: &str) -> Pictures {
-        Pictures { side: 512, items: vec![Picture { rel: rel.into(), line: Some(3) }] }
+        Pictures { side: 512, items: vec![Picture { rel: rel.into(), line: Some(3) }], ..Pictures::default() }
     }
 
     #[test]
@@ -241,7 +331,7 @@ mod tests {
         let end = png.len() - 12;
         png.splice(end..end, [0, 0, 0, 8].into_iter().chain(*b"tEXta\0secret").chain([0, 0, 0, 0]));
         fs::write(root.join("Lab.assets/a.png"), &png).unwrap();
-        let l = load(&root, "Lab.assets/a.png", 512, MAX_BYTES).unwrap();
+        let l = load(&root, &[], "Lab.assets/a.png", 512, MAX_BYTES).unwrap();
         assert_eq!((l.size, l.shown, l.mime), ([1024, 256], [512, 128], "image/png"));
         assert!(!l.bytes.windows(6).any(|w| w == b"secret"));
         assert_eq!(image::load_from_memory(&l.bytes).unwrap().into_rgb8().get_pixel(300, 60).0, [255; 3]);
@@ -286,13 +376,43 @@ mod tests {
             let content = one(rel).content(&root, 0).unwrap();
             assert_eq!(content.len(), 1, "{rel}");
             assert!(content[0]["text"].as_str().unwrap().contains("can't be shown"), "{rel}: {content:?}");
-            let by_path = Pictures { side: 512, items: vec![Picture { rel: rel.into(), line: None }] };
+            let by_path = Pictures { side: 512, items: vec![Picture { rel: rel.into(), line: None }], ..Pictures::default() };
             assert!(by_path.content(&root, 0).unwrap_err().contains("can't be shown"), "{rel}");
         }
         let text = format!("![](Lab.assets/a.png)\n\n![b](../secret.png) ![c](<{absolute}>)\n![](https://example.org/x.png)\n![again](Lab.assets/a.png)\n");
-        let (found, outside) = Pictures::in_note("Lab.md", &text, 0..text.len(), &root, 512);
+        let (found, outside) = Pictures::in_note("Lab.md", &text, 0..text.len(), &root, 512, &[]);
         assert_eq!(found.items, [Picture { rel: "Lab.assets/a.png".into(), line: Some(1) }]);
         assert_eq!(outside, [3, 3]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pictures_in_picked_folders_are_listed_and_shown() {
+        let dir = folder("picked");
+        let root = dir.join("Notes");
+        let picked = dir.join("Camera");
+        fs::create_dir_all(picked.join("2026/.cache")).unwrap();
+        let png = crate::notes::images::test_png(5);
+        for (i, name) in ["old.png", "2026/New.PNG", "2026/.cache/thumb.png", "notes.txt"].into_iter().enumerate() {
+            fs::write(picked.join(name), &png).unwrap();
+            let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + i as u64);
+            fs::File::options().write(true).open(picked.join(name)).unwrap().set_modified(time).unwrap();
+        }
+        let folders = vec![picked.to_str().unwrap().to_owned(), dir.join("Gone").to_str().unwrap().to_owned()];
+        let list = |query: &str, limit| Find { query: query.into(), offset: 0, limit }.list(&folders);
+        let all = list("", 30);
+        let rows: Vec<&str> = all.lines().collect();
+        assert!(rows[0] == "2 pictures:" && rows[1].contains("New.PNG") && rows[2].contains("old.png") && rows[3].contains("Gone can't be read"), "{all}");
+        assert!(list("", 1).contains("(more: offset=1)") && !list("new", 30).contains("old.png"));
+
+        let path = picked.join("old.png").to_str().unwrap().to_owned();
+        let one = |folders: &[String]| Pictures { side: 512, items: vec![Picture { rel: path.clone(), line: None }], folders: folders.to_vec(), find: None };
+        assert_eq!(one(&folders).content(&root, 0).unwrap()[1]["type"], "image");
+        assert!(one(&[]).content(&root, 0).is_err() && one(&folders[1..]).content(&root, 0).is_err());
+        // A note that links to it where it is.
+        let text = format!("![x](<{path}>) ![y](../Camera/old.png)");
+        let (found, outside) = Pictures::in_note("Lab.md", &text, 0..text.len(), &root, 512, &folders);
+        assert!(outside.is_empty() && found.content(&root, 0).unwrap().iter().any(|c| c["type"] == "image"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -300,7 +420,7 @@ mod tests {
     fn one_answer_has_room_for_its_pictures() {
         let dir = folder("room");
         let root = dir.join("Notes");
-        let mut many = Pictures { side: 1024, items: Vec::new() };
+        let mut many = Pictures { side: 1024, items: Vec::new(), ..Pictures::default() };
         for i in 0..12 {
             let rel = format!("Lab.assets/{i}.png");
             fs::write(root.join(&rel), crate::notes::images::test_png(i)).unwrap();
@@ -320,7 +440,7 @@ mod tests {
             assert!(content.last().unwrap()["text"].as_str().unwrap().ends_with(" more"));
         }
         // By its path, even the most detailed one is shown.
-        let alone = Pictures { side: FULL_SIDE, items: vec![noisy(None)] };
+        let alone = Pictures { side: FULL_SIDE, items: vec![noisy(None)], ..Pictures::default() };
         assert_eq!(alone.content(&root, 100).unwrap()[1]["type"], "image");
         fs::remove_dir_all(dir).unwrap();
     }
