@@ -313,6 +313,11 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
   the time and the modifiers it came with. So code that reacts to a press
   (`is_pointer_button_down_on`) needs nothing for it. Tests that give a `Context` its input
   themselves have to call it too, or send the press and the release apart.
+* **Clicks on a moving page** (`Seen` in `notes/editor.rs`). egui finds what is clicked by where the
+  last frame drew it, but a scrolling page has moved on by the frame that takes the click, so a caret
+  placed by the new position lands a line off, or at the wrong end of a table cell. In a frame where a
+  mouse button goes down or up, both note editors draw the page where it was last, and pictures that
+  finished loading wait for the next frame.
 * **Save state** is a single indicator in the top bar (a quiet check mark, or "Saving…"), with the
   data folder or note path on hover. There is no separate status bar.
 
