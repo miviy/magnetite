@@ -975,10 +975,15 @@ pub struct McpSettings {
     pub tasks_read: bool,
     pub tasks_add: bool,
     pub tasks_change: bool,
+    /// Move tasks and lists to the archive, and bring them back.
+    pub tasks_archive: bool,
+    /// Run the focus timer and log sessions.
+    pub tasks_focus: bool,
     pub tasks_delete: bool,
     pub calendar_read: bool,
     pub calendar_add: bool,
     pub calendar_change: bool,
+    pub calendar_archive: bool,
     pub calendar_delete: bool,
     pub notes_read: bool,
     pub notes_pictures: bool,
@@ -1005,12 +1010,15 @@ impl Default for McpSettings {
             tasks_add: true,
             // Tasks keep their earlier versions.
             tasks_change: true,
+            tasks_archive: true,
+            tasks_focus: true,
             tasks_delete: false,
             calendar_read: true,
             calendar_add: true,
             // Events keep earlier versions too, but a permission people
             // already have as off isn't widened for them.
             calendar_change: false,
+            calendar_archive: false,
             calendar_delete: false,
             notes_read: true,
             notes_pictures: true,
@@ -1027,6 +1035,26 @@ impl Default for McpSettings {
             activity: true,
         }
     }
+}
+
+/// The assistants' permissions from a settings file. One saved before
+/// archiving and the focus timer had their own takes what it says of
+/// changes: someone who lets assistants only look keeps it that way.
+fn read_mcp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<McpSettings, D::Error> {
+    let saved = serde_json::Value::deserialize(d)?;
+    let new = |field: &str| saved.get(field).is_none();
+    let (archive, focus, calendar) = (new("tasks_archive"), new("tasks_focus"), new("calendar_archive"));
+    let mut s: McpSettings = serde_json::from_value(saved).map_err(serde::de::Error::custom)?;
+    if archive {
+        s.tasks_archive = s.tasks_change;
+    }
+    if focus {
+        s.tasks_focus = s.tasks_change;
+    }
+    if calendar {
+        s.calendar_archive = s.calendar_change;
+    }
+    Ok(s)
 }
 
 /// The section the window opens in. Saved as its [`StartSection::id`], so a
@@ -1372,6 +1400,7 @@ pub struct Settings {
     /// (see `shortcuts`). An empty list turns an action's shortcut off.
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
     /// AI assistant access (Settings > AI assistants).
+    #[serde(deserialize_with = "read_mcp")]
     pub mcp: McpSettings,
     /// Ask GitHub for a new version while the window is open, as often as
     /// `update_frequency` says (`updates`). Off unless chosen.
@@ -2776,6 +2805,24 @@ impl TaskStore {
         for (i, tid) in seq.iter().enumerate() {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == *tid) {
                 t.order = i as i64 + 1;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The tasks of `list` in the user's own order (sort by Manual).
+    pub fn in_order(&self, list: Id) -> Vec<Id> {
+        let mut ids: Vec<(i64, Id)> = self.tasks.iter().filter(|t| t.list == list).map(|t| (t.order, t.id)).collect();
+        ids.sort_unstable();
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Number the tasks in `seq` as they come in it.
+    pub fn set_order(&mut self, seq: &[Id]) {
+        let at: std::collections::HashMap<Id, i64> = seq.iter().zip(1..).map(|(id, n)| (*id, n)).collect();
+        for t in &mut self.tasks {
+            if let Some(n) = at.get(&t.id) {
+                t.order = *n;
             }
         }
         self.dirty = true;

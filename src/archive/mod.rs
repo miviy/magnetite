@@ -185,24 +185,30 @@ pub fn prepare(storage: &Storage) -> io::Result<()> {
     Ok(())
 }
 
+/// What is archived of these kinds (not notes), the latest of each first.
+pub fn archived(st: &AppState, kinds: &[Kind]) -> (Vec<Row>, Report) {
+    let (mut rows, mut report) = (Vec::new(), Report::default());
+    for &kind in kinds {
+        let mut index = 0;
+        let result = st.storage.archive_lines(kind.label(), |line| {
+            index += 1;
+            match Record::read(kind, line) {
+                Ok(item) => rows.push(item.row(Key::Record(kind, index, record_fingerprint(line)), &st.store)),
+                Err(_) => report.warn(format!("{} line {index} could not be read. The original was kept.", kind.label())),
+            }
+            Ok(())
+        });
+        if let Err(e) = result { report.warn(format!("{}: {e}", kind.label())); }
+    }
+    rows.reverse();
+    (rows, report)
+}
+
 pub fn browse(st: &AppState, archived: bool) -> (Vec<Row>, Report) {
     let mut rows = Vec::new();
     let mut report = Report::default();
     if archived {
-        for kind in Kind::ALL {
-            if kind == Kind::Notes { continue; }
-            let mut index = 0;
-            let result = st.storage.archive_lines(kind.label(), |line| {
-                index += 1;
-                match Record::read(kind, line) {
-                    Ok(item) => rows.push(item.row(Key::Record(kind, index, record_fingerprint(line)), &st.store)),
-                    Err(_) => report.warn(format!("{} line {index} could not be read. The original was kept.", kind.label())),
-                }
-                Ok(())
-            });
-            if let Err(e) = result { report.warn(format!("{}: {e}", kind.label())); }
-        }
-        rows.reverse();
+        (rows, report) = self::archived(st, &[Kind::Lists, Kind::Tasks, Kind::Calendars, Kind::Events]);
     } else {
         let mut counts = HashMap::<Id, usize>::new();
         let lists: HashMap<_, _> = st.store.lists.iter().map(|l| (l.id, l)).collect();

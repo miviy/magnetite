@@ -60,7 +60,7 @@ const SLOW: &str = "Magnetite took too long to answer; check whether the change 
 const DONE: &str = "This is done, so don't repeat it";
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
-const BRIDGE_VERSION: u32 = 6;
+const BRIDGE_VERSION: u32 = 7;
 const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
@@ -434,6 +434,11 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     }
     if let Some((rel, before)) = target.filter(|(rel, _)| touched.contains(rel)) {
         keep_auto_name(st, &rel, before);
+    }
+    if writes && outcome.is_ok() && tool == "tasks" && action(args) == "update" {
+        // The card of a reminder that was put off.
+        let (store, now) = (&st.store, st.now);
+        st.reminder_alerts.retain(|id| store.task(*id).is_none_or(|t| t.snoozed_until.is_none_or(|at| at <= now)));
     }
     if !touched.is_empty() {
         // Show the new text now, and new notes in the tree.
@@ -916,12 +921,29 @@ fn history_on_files(storage: Storage, settings: Settings, tool: &str, args: &Val
     let events = if tool == "calendar" { read_events(&storage)? } else { EventStore::default() };
     let log = TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path());
     let mut st = AppState::from_parts(storage, settings, store, events, log, Default::default(), Default::default());
+    if tool == "tasks" && writes && super::archive::handles(args) {
+        // An archived task takes its days in the plan along.
+        let (plan, problem) = read_plan(&st.storage);
+        if let Some(problem) = problem {
+            return Err(problem);
+        }
+        st.plan = plan;
+    }
+    if action(args) == "focus" {
+        if let Some(answer) = super::focus::without_window(&st, args)? {
+            return Ok(answer);
+        }
+    }
     let outcome = manage::call(&mut st, tool, args);
     if !writes || outcome.is_err() {
         return outcome;
     }
     st.toast_log = Some(Vec::new());
     let saved = if tool == "tasks" { st.save_tasks() } else { st.save_events() };
+    if super::archive::handles(args) {
+        // Archiving saved its own; what is left only tidies up after it.
+        return manage::with_said(&mut st, outcome);
+    }
     saved.map_err(|e| format!("Couldn't save it: {e}. Nothing was changed."))?;
     manage::with_said(&mut st, outcome)
 }

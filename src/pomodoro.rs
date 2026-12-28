@@ -96,7 +96,7 @@ pub fn phase_len(phase: Phase, s: &Settings) -> Duration {
     Duration::from_secs(u64::from(min) * 60)
 }
 
-fn minutes_of(d: Duration) -> u32 {
+pub fn minutes_of(d: Duration) -> u32 {
     u32::try_from((d.as_secs() + 30) / 60).unwrap_or(u32::MAX)
 }
 
@@ -202,12 +202,25 @@ impl Pomodoro {
 
     /// Start a focus session (replacing whatever was running).
     pub fn start_work(&mut self, task: Option<Id>, now: SystemTime, s: &Settings) {
+        self.start_for(task, phase_len(Phase::Work, s), now);
+    }
+
+    /// The same, for as long as `len`.
+    pub fn start_for(&mut self, task: Option<Id>, len: Duration, now: SystemTime) {
         self.credit_partial(now);
         self.task = task;
         if task.is_some() {
             self.last_task = task;
         }
-        self.begin(Phase::Work, phase_len(Phase::Work, s), now);
+        self.begin(Phase::Work, len, now);
+    }
+
+    /// Count sessions of `len` that the timer didn't time today, or with a
+    /// negative number take some back.
+    pub fn log(&mut self, sessions: i32, len: Duration) {
+        self.sessions_today = self.sessions_today.saturating_add_signed(sessions);
+        let secs = len.as_secs().saturating_mul(sessions.unsigned_abs().into());
+        self.focus_secs_today = if sessions < 0 { self.focus_secs_today.saturating_sub(secs) } else { self.focus_secs_today.saturating_add(secs) };
     }
 
     pub fn pause(&mut self, now: SystemTime) {
@@ -495,7 +508,7 @@ pub fn compact(ui: &mut egui::Ui, st: &mut AppState) {
     }
 }
 
-fn stats_line(p: &Pomodoro) -> String {
+pub fn stats_line(p: &Pomodoro) -> String {
     let n = p.sessions_today;
     let s = if n == 1 { "" } else { "s" };
     format!("{n} session{s} ({} min today)", p.focus_minutes_today())

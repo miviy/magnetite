@@ -18,9 +18,9 @@ use crate::model::{McpSettings, PictureSource};
 pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > AI assistants). Nothing was read or changed.";
 
 /// The actions of each tool, as their schemas list them.
-pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists", "organize", "history", "restore", "help"];
+pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists", "organize", "archive", "focus", "history", "restore", "help"];
 pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "outline", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "draw", "move", "organize", "delete", "history", "restore", "help"];
-pub const EVENT_ACTIONS: &[&str] = &["list", "free", "add", "update", "delete", "organize", "history", "restore", "help"];
+pub const EVENT_ACTIONS: &[&str] = &["list", "free", "add", "update", "delete", "organize", "archive", "history", "restore", "help"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -47,10 +47,13 @@ pub enum Perm {
     TasksRead,
     TasksAdd,
     TasksChange,
+    TasksArchive,
+    TasksFocus,
     TasksDelete,
     CalendarRead,
     CalendarAdd,
     CalendarChange,
+    CalendarArchive,
     CalendarDelete,
     NotesRead,
     NotesPictures,
@@ -61,14 +64,17 @@ pub enum Perm {
 }
 
 impl Perm {
-    pub const ALL: [Perm; 14] = [
+    pub const ALL: [Perm; 17] = [
         Perm::TasksRead,
         Perm::TasksAdd,
         Perm::TasksChange,
+        Perm::TasksArchive,
+        Perm::TasksFocus,
         Perm::TasksDelete,
         Perm::CalendarRead,
         Perm::CalendarAdd,
         Perm::CalendarChange,
+        Perm::CalendarArchive,
         Perm::CalendarDelete,
         Perm::NotesRead,
         Perm::NotesPictures,
@@ -81,8 +87,8 @@ impl Perm {
     pub fn area(self) -> Area {
         use Perm::*;
         match self {
-            TasksRead | TasksAdd | TasksChange | TasksDelete => Area::Tasks,
-            CalendarRead | CalendarAdd | CalendarChange | CalendarDelete => Area::Calendar,
+            TasksRead | TasksAdd | TasksChange | TasksArchive | TasksFocus | TasksDelete => Area::Tasks,
+            CalendarRead | CalendarAdd | CalendarChange | CalendarArchive | CalendarDelete => Area::Calendar,
             NotesRead | NotesPictures | NotesAdd | NotesChange | NotesMove | NotesDelete => Area::Notes,
         }
     }
@@ -94,10 +100,13 @@ impl Perm {
             TasksRead => "See tasks and lists",
             TasksAdd => "Add tasks",
             TasksChange => "Change tasks",
+            TasksArchive => "Archive tasks and lists",
+            TasksFocus => "Use the focus timer",
             TasksDelete => "Delete tasks",
             CalendarRead => "See events",
             CalendarAdd => "Add events",
             CalendarChange => "Change events",
+            CalendarArchive => "Archive events and calendars",
             CalendarDelete => "Delete events",
             NotesRead => "Read and search notes",
             NotesPictures => "See pictures in notes",
@@ -111,13 +120,16 @@ impl Perm {
     pub fn help(self) -> &'static str {
         use Perm::*;
         match self {
-            TasksRead => "List and search tasks and lists, and see them in the agenda, their earlier versions and what is in the trash.",
+            TasksRead => "List and search tasks and lists, and see them in the agenda, their earlier versions and what is in the trash and the archive.",
             TasksAdd => "Add new tasks, lists and folders, and bring them back from the trash.",
-            TasksChange => "Edit, complete, reschedule and move tasks, and rename and color lists and tags. Earlier versions are kept in the task history.",
+            TasksChange => "Edit, complete, reschedule, snooze and move tasks, and rename, color and reorder lists, folders and tags. Earlier versions are kept in the task history.",
+            TasksArchive => "Move tasks and whole lists to the archive. Settings > Archive has them, and an assistant that may also add tasks can bring them back.",
+            TasksFocus => "Start, pause and stop the focus timer, and log focus sessions. The timer runs only while Magnetite is open and Settings > Focus timer has it on.",
             TasksDelete => "Move tasks and lists to the trash, and remove folders and tags. You can restore tasks and lists from the Trash.",
-            CalendarRead => "List and search events, and see them in the agenda, their earlier versions and what is in the trash.",
+            CalendarRead => "List and search events, and see them in the agenda, their earlier versions and what is in the trash and the archive.",
             CalendarAdd => "Add new events and calendars, and bring them back from the trash.",
-            CalendarChange => "Edit and move events, and rename, color and hide calendars. Earlier versions are kept in the event history.",
+            CalendarChange => "Edit and move events, and rename, color, reorder and hide calendars. Earlier versions are kept in the event history.",
+            CalendarArchive => "Move events and whole calendars to the archive. Settings > Archive has them, and an assistant that may also add events can bring them back.",
             CalendarDelete => "Move events and calendars to the trash, where you can restore them, or delete one day of a repeating event.",
             NotesRead => "List, search and read notes and their earlier versions, and see what links to them and what is in the trash.",
             NotesPictures => "Send the pictures in a note along when an assistant reads it, and let it look at others from where you choose below.",
@@ -135,10 +147,13 @@ impl Perm {
             TasksRead => "seeing tasks",
             TasksAdd => "adding tasks",
             TasksChange => "changing tasks",
+            TasksArchive => "archiving tasks",
+            TasksFocus => "using the focus timer",
             TasksDelete => "deleting tasks",
             CalendarRead => "seeing the calendar",
             CalendarAdd => "adding events",
             CalendarChange => "changing events",
+            CalendarArchive => "archiving events",
             CalendarDelete => "deleting events",
             NotesRead => "reading notes",
             NotesPictures => "seeing pictures",
@@ -155,10 +170,13 @@ impl Perm {
             TasksRead => &mut s.tasks_read,
             TasksAdd => &mut s.tasks_add,
             TasksChange => &mut s.tasks_change,
+            TasksArchive => &mut s.tasks_archive,
+            TasksFocus => &mut s.tasks_focus,
             TasksDelete => &mut s.tasks_delete,
             CalendarRead => &mut s.calendar_read,
             CalendarAdd => &mut s.calendar_add,
             CalendarChange => &mut s.calendar_change,
+            CalendarArchive => &mut s.calendar_archive,
             CalendarDelete => &mut s.calendar_delete,
             NotesRead => &mut s.notes_read,
             NotesPictures => &mut s.notes_pictures,
@@ -185,10 +203,13 @@ impl Perm {
             TasksRead => s.tasks_read,
             TasksAdd => s.tasks_add,
             TasksChange => s.tasks_change,
+            TasksArchive => s.tasks_archive,
+            TasksFocus => s.tasks_focus,
             TasksDelete => s.tasks_delete,
             CalendarRead => s.calendar_read,
             CalendarAdd => s.calendar_add,
             CalendarChange => s.calendar_change,
+            CalendarArchive => s.calendar_archive,
             CalendarDelete => s.calendar_delete,
             NotesRead => s.notes_read,
             NotesPictures => s.notes_pictures,
@@ -202,17 +223,20 @@ impl Perm {
 
 /// The permission an action needs, or `None` for one Magnetite doesn't
 /// know (which is refused). `organize` and `restore` need more for what is
-/// there already (`organize.rs`, `manage.rs`, `history.rs`).
+/// there already (`organize.rs`, `manage.rs`, `history.rs`, `archive.rs`).
 pub fn needs(tool: &str, action: &str) -> Option<Perm> {
     use Perm::*;
     Some(match (tool, action) {
         ("tasks", "list" | "get" | "lists" | "history" | "help") => TasksRead,
         ("tasks", "add" | "organize" | "restore") => TasksAdd,
         ("tasks", "update") => TasksChange,
+        ("tasks", "archive") => TasksArchive,
+        ("tasks", "focus") => TasksFocus,
         ("tasks", "delete") => TasksDelete,
         ("calendar", "list" | "free" | "history" | "help") => CalendarRead,
         ("calendar", "add" | "organize" | "restore") => CalendarAdd,
         ("calendar", "update") => CalendarChange,
+        ("calendar", "archive") => CalendarArchive,
         ("calendar", "delete") => CalendarDelete,
         ("notes", "list" | "search" | "read" | "outline" | "links" | "history" | "help") => NotesRead,
         ("notes", "find_pictures") => NotesPictures,
@@ -362,7 +386,7 @@ mod tests {
         for p in Perm::ALL {
             let label = p.label();
             match p {
-                Perm::TasksDelete | Perm::CalendarDelete | Perm::CalendarChange | Perm::NotesMove | Perm::NotesDelete => {
+                Perm::TasksDelete | Perm::CalendarDelete | Perm::CalendarChange | Perm::CalendarArchive | Perm::NotesMove | Perm::NotesDelete => {
                     assert!(!p.allowed(&s), "{label}")
                 }
                 _ => assert!(p.allowed(&s), "{label}"),
@@ -429,5 +453,13 @@ mod tests {
         assert_eq!(s, McpSettings { tasks_delete: true, ..McpSettings::default() });
         let off: crate::model::Settings = serde_json::from_str(r#"{"mcp": {"enabled": false}}"#).unwrap();
         assert!(!off.mcp.enabled && off.mcp.tasks_read);
+        assert_eq!(off.mcp, McpSettings::default());
+        // Permissions that came later go by what the file says of changes.
+        let read = |mcp: &str| serde_json::from_str::<crate::model::Settings>(&format!(r#"{{"mcp": {mcp}}}"#)).unwrap().mcp;
+        let looks = read(r#"{"tasks_change": false}"#);
+        assert!(!looks.tasks_archive && !looks.tasks_focus && !looks.calendar_archive);
+        assert!(read(r#"{"calendar_change": true}"#).calendar_archive);
+        let own = read(r#"{"tasks_change": false, "tasks_focus": true, "calendar_change": true, "calendar_archive": false}"#);
+        assert!(!own.tasks_archive && own.tasks_focus && !own.calendar_archive);
     }
 }

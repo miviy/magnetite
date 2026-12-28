@@ -264,8 +264,8 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
 
     ui.add_enabled_ui(s.enabled, |ui| {
         group(ui, "Permissions", |ui| {
-            let help = "Look only: see tasks, events and notes, change nothing. Recommended: also add, and change what keeps earlier versions. \
-                        Everything: also delete, change events and move notes. Below you can set each one yourself.";
+            let help = "Look only: see tasks, events and notes, change nothing. Recommended: also add, change what keeps earlier versions, archive tasks and use the focus timer. \
+                        Everything: also delete, change and archive events, and move notes. Below you can set each one yourself.";
             let mut level = Level::of(s, d);
             row(ui, "What assistants may do", Some(help), &mut level, Level::Recommended, |ui, v| choice(ui, v, &Level::CHOICES, Level::label));
             level.set(s, d);
@@ -294,8 +294,8 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
         notice(
             ui,
             "An assistant can only add, change or delete what it may see. \
-             Recommended: assistants can see and add everything, and change what Magnetite keeps earlier versions of (tasks and notes). \
-             Deleting, changing events, and renaming or moving notes stay off. These limits cover Magnetite's own tools: an assistant that can also run commands \
+             Recommended: assistants can see and add everything, and change what Magnetite keeps earlier versions of (tasks and notes), archive tasks and use the focus timer. \
+             Deleting, changing and archiving events, and renaming or moving notes stay off. These limits cover Magnetite's own tools: an assistant that can also run commands \
              or edit files on this computer isn't held by them.",
         );
     });

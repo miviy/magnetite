@@ -14,10 +14,6 @@ use crate::model::Id;
 use crate::state::AppState;
 use crate::trash::{self, Bin, Entry, Key, Kind};
 
-/// Versions, or things in the trash, listed at once unless asked for more.
-const ROWS: usize = 50;
-const MOST_ROWS: usize = 200;
-
 /// Run it on tasks or events.
 pub fn call(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     let writes = tools::check_write(tool, args)?;
@@ -165,7 +161,7 @@ fn list<T>(what: &str, versions: &[Version<T>], now: &T, title: impl Fn(&T) -> &
     if versions.is_empty() {
         return Ok(format!("{what} has no earlier versions\n"));
     }
-    let (limit, offset) = (a.limit(ROWS, MOST_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?);
+    let (limit, offset) = tools::rows(a)?;
     let rows = names(versions).into_iter().enumerate().skip(offset).take(limit).map(|(i, name)| {
         let next = i.checked_sub(1).map_or(now, |newer| &versions[newer].item);
         let what = changed(&versions[i].item, next).join(", ").to_lowercase();
@@ -213,7 +209,7 @@ pub fn notes_in_trash(st: &mut AppState, a: &Args) -> Outcome {
     trashed(items.len(), rows, a)
 }
 
-fn query(a: &Args) -> Result<impl Fn(&str) -> bool, String> {
+pub(super) fn query(a: &Args) -> Result<impl Fn(&str) -> bool, String> {
     let words: Vec<String> = a.str("query")?.unwrap_or_default().split_whitespace().map(str::to_lowercase).collect();
     Ok(move |text: &str| {
         let text = text.to_lowercase();
@@ -222,7 +218,7 @@ fn query(a: &Args) -> Result<impl Fn(&str) -> bool, String> {
 }
 
 fn trashed(total: usize, rows: impl Iterator<Item = (String, String, Option<chrono::NaiveDateTime>)>, a: &Args) -> Outcome {
-    let (limit, offset) = (a.limit(ROWS, MOST_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?);
+    let (limit, offset) = tools::rows(a)?;
     let rows = rows.skip(offset).take(limit).map(|(key, what, deleted)| {
         let when = deleted.map(|at| format!(" (deleted {})", at.format("%Y-%m-%d %H:%M"))).unwrap_or_default();
         format!("trash=\"{key}\": {what}{when}")
@@ -258,11 +254,10 @@ pub fn note_versions(cx: &mut Cx, a: &Args) -> Outcome {
     if a.str("query")?.is_some() {
         return Err("query looks through the trash, without path".into());
     }
-    let offset = a.count("offset", 0, usize::MAX >> 1)?;
     if versions.is_empty() {
         return Ok(format!("{rel} has no earlier versions\n"));
     }
-    let limit = a.limit(ROWS, MOST_ROWS)?;
+    let (limit, offset) = tools::rows(a)?;
     let rows = versions.iter().rev().skip(offset).take(limit).map(|v| {
         let lines = cx.notes.version_text(&rel, v).map_or_else(|_| "can't be read".to_owned(), |t| {
             let first = t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
@@ -299,42 +294,11 @@ pub fn note_to_version(cx: &mut Cx, a: &Args) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::super::bridge::{run, run_in_app};
+    use super::super::tools::tests_support::{id, World};
     use super::*;
     use crate::storage::Storage;
     use serde_json::json;
-    use std::path::{Path, PathBuf};
-
-    /// A data folder, used through the files or in a window.
-    struct World(PathBuf);
-
-    impl World {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("magnetite-restore-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            let w = Self(root);
-            w.allow(access::everything());
-            w
-        }
-
-        fn allow(&self, mcp: crate::model::McpSettings) {
-            Storage::new(self.0.clone()).save_settings(&crate::model::Settings { mcp, ..Default::default() }).unwrap();
-        }
-
-        fn ok(&self, tool: &str, args: Value) -> String {
-            run(&self.0, tool, &args).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
-        }
-
-        fn err(&self, tool: &str, args: Value) -> String {
-            run(&self.0, tool, &args).expect_err(&args.to_string())
-        }
-    }
-
-    impl Drop for World {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use std::path::Path;
 
     /// The names a listing of the trash gives.
     fn keys(list: &str) -> Vec<String> {
@@ -344,10 +308,6 @@ mod tests {
     /// The version named first (the newest).
     fn newest(list: &str) -> String {
         list.lines().nth(1).and_then(|l| l.split_once(": ")).unwrap_or_else(|| panic!("{list}")).0.to_owned()
-    }
-
-    fn id(said: &str) -> i64 {
-        said.split_once('#').unwrap().1.split(' ').next().unwrap().parse().unwrap()
     }
 
     #[test]
