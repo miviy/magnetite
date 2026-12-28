@@ -362,6 +362,8 @@ pub struct AppState {
     pub updater: crate::updates::Updater,
     /// Backups made before updates (Settings > Updates).
     pub backups: crate::updates::backup::Backups,
+    /// A picture folder for assistants being chosen in Settings.
+    pub picture_folder_pick: crate::settings_ui::PictureFolderPick,
     /// How this window's Magnetite folder was chosen (`--data-dir` and the
     /// environment keep Settings from changing it).
     pub folder_chosen: crate::folder::Chosen,
@@ -556,6 +558,7 @@ impl AppState {
             fonts_stale: false,
             updater: Default::default(),
             backups: Default::default(),
+            picture_folder_pick: None,
             folder_chosen: crate::folder::Chosen::Saved,
             folder_request: None,
             welcome: None,

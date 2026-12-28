@@ -17,14 +17,14 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{json, Map, Value};
 
 use crate::events::{Calendar, Event, EventStore, Scope};
-use crate::model::{self, Id, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
+use crate::model::{self, Id, ImageStorage, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::notes::format::{self, Format};
 use crate::notes::images;
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
 use crate::storage::Storage;
 
 use super::access;
-use super::pictures::{Picture, Pictures, FULL_SIDE};
+use super::pictures::{picture_in, Find, Picture, Pictures, FULL_SIDE};
 
 /// The stores a tool call works on, and the moment it runs at.
 pub struct Cx<'a> {
@@ -51,6 +51,8 @@ const MAX_ROWS: usize = 200;
 /// characters one read returns at most.
 const READ_LINES: usize = 400;
 const READ_CHARS: usize = 40_000;
+/// The largest picture file an assistant adds. The window copies it.
+const MAX_ADDED: u64 = 40 * 1024 * 1024;
 
 /// What the tool list says of one tool: every conversation of a connected
 /// assistant carries this, whether it uses Magnetite or not, so it is only
@@ -85,6 +87,8 @@ const DESCRIBED: [Described; 3] = [
             ("write", "write replaces all and needs version from read."),
             ("edit", "edit: unique find, required replace."),
             ("link", "link to `to` around find or at the end."),
+            ("find_pictures", "find_pictures: files that may be added."),
+            ("add_picture", "add_picture: file into note path after find, or at the end; text describes it."),
             ("move", "move to `to`; links follow."),
             ("delete", "delete to trash."),
         ],
@@ -133,6 +137,7 @@ fn field_schemas(tool: &str) -> Value {
             "version": {"type": "string"},
             "column": {"type": "integer"},
             "pictures": {"type": "boolean"},
+            "file": {"type": "string"},
             "query": {"type": "string"},
             "offset": {"type": "integer"},
             "limit": {"type": "integer"}
@@ -200,7 +205,7 @@ pub fn list(s: &model::McpSettings) -> Value {
         let mut hints = json!({"openWorldHint": false});
         if on.iter().all(|action| write_fields(tool.name, action).is_none()) {
             hints["readOnlyHint"] = true.into();
-        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append")) {
+        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture")) {
             hints["destructiveHint"] = false.into();
         }
         tools.push(json!({
@@ -225,6 +230,7 @@ fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("calendar", "update") => &["id", "date", "title", "start", "end", "calendar", "location", "notes", "repeat"],
         ("calendar", "delete") => &["id", "date", "series"],
         ("notes", "create" | "append") => &["path", "text"],
+        ("notes", "add_picture") => &["path", "file", "find", "text"],
         ("notes", "write") => &["path", "text", "version"],
         ("notes", "edit") => &["path", "find", "replace"],
         ("notes", "link") => &["path", "to", "find"],
@@ -245,6 +251,7 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
         ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
         ("notes", "links") => &["path"],
+        ("notes", "find_pictures") => &["query", "limit", "offset"],
         _ => return None,
     })
 }
@@ -317,7 +324,7 @@ const TASK_FIELDS: &[&str] = &[
     "action", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset",
 ];
-pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures"];
+pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file"];
 const EVENT_FIELDS: &[&str] =
     &["action", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query"];
 
@@ -1088,7 +1095,7 @@ fn task_detail(cx: &Cx, t: &Task) -> String {
 }
 
 /// A page of rows with a header that says what is left.
-fn page(total: usize, offset: usize, noun: &str, rows: impl Iterator<Item = String>) -> String {
+pub(super) fn page(total: usize, offset: usize, noun: &str, rows: impl Iterator<Item = String>) -> String {
     let rows: Vec<String> = rows.collect();
     let mut out = if total == 0 {
         format!("No {noun}\n")
@@ -1233,7 +1240,11 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
                 return Err("Not allowed: the user has turned off seeing pictures for assistants in Magnetite (Settings > AI assistants).".into());
             }
             let rel = path.trim().trim_start_matches('/').replace('\\', "/");
-            cx.pictures = Pictures { side: FULL_SIDE, items: vec![Picture { rel: rel.clone(), line: None }] };
+            // In a folder the user picked, its full path; else one in the notes folder.
+            let folders = cx.settings.mcp.picture_folders.clone();
+            let picked = folders.iter().any(|f| Path::new(path.trim()).starts_with(f));
+            let rel = if picked { path.trim().to_owned() } else { rel };
+            cx.pictures = Pictures { side: FULL_SIDE, items: vec![Picture { rel: rel.clone(), line: None }], folders, find: None };
             return Ok(rel);
         }
         found => found?,
@@ -1245,7 +1256,7 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
     if !markdown || !wanted {
         return Ok(out);
     }
-    let (pictures, outside) = Pictures::in_note(&rel, &text, shown, &cx.notes.root, cx.settings.mcp.picture_size.side());
+    let (pictures, outside) = Pictures::in_note(&rel, &text, shown, &cx.notes.root, cx.settings.mcp.picture_size.side(), &cx.settings.mcp.picture_folders);
     if !allowed {
         if !pictures.items.is_empty() {
             out.push_str("(The user has turned off pictures for assistants)\n");
@@ -1310,6 +1321,12 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             Ok(out)
         }
         "read" => read(cx, a),
+        "find_pictures" => {
+            let find = Find { query: a.str("query")?.unwrap_or("").trim().to_lowercase(), offset: a.count("offset", 0, usize::MAX >> 1)?, limit: a.limit(DEFAULT_ROWS, MAX_ROWS)? };
+            cx.pictures = Pictures { folders: cx.settings.mcp.picture_folders.clone(), find: Some(find), ..Pictures::default() };
+            Ok(String::new())
+        }
+        "add_picture" => add_picture(cx, a),
         "create" => {
             let text = a.str("text")?.unwrap_or("");
             let rel = create_note(cx, a.need_str("path")?, text)?;
@@ -1430,6 +1447,87 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
     Ok(format!("Linked {rel} to {target} with {link}"))
 }
 
+/// Copy a picture from a folder the user picked into the notes folder, and
+/// show it in a note.
+fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
+    let rel = resolve_note(cx.notes, a.need_str("path")?)?;
+    if !cx.notes.holds_image_links(&rel) {
+        return Err(format!("{rel} can't show pictures: only Markdown notes can"));
+    }
+    let file = a.need_str("file")?.trim();
+    let folders = &cx.settings.mcp.picture_folders;
+    if !Path::new(file).is_absolute() {
+        return Err("file must be a full path, as find_pictures lists it".into());
+    }
+    let cannot = |why: String| format!("{file} can't be added: {why}");
+    let source = picture_in(Path::new(file), folders.iter().map(Path::new), "a folder the user picked for pictures (notes find_pictures lists what is)").map_err(cannot)?;
+    if std::fs::metadata(&source).is_ok_and(|m| m.len() > MAX_ADDED) {
+        return Err(cannot(format!("it is larger than {} MB", MAX_ADDED / (1024 * 1024))));
+    }
+    // Look before copying, so that a wrong `find` leaves no copy behind.
+    let find = a.str("find")?.filter(|f| !f.is_empty()).map(lf_owned);
+    let text = read_note(cx.notes, &rel)?;
+    if let Some(find) = &find {
+        unique_match(&lf_owned(&text), find)?;
+    }
+    let storage = match images::attach::storage_for(&rel, cx.settings.image_storage) {
+        // The note is to keep the picture, whatever becomes of the folder.
+        ImageStorage::LinkOriginal => images::attach::storage_for(&rel, ImageStorage::NoteFolder),
+        storage => storage,
+    };
+    let added = cx.notes.add_image(&rel, &source, storage, &cx.settings.image_folder).map_err(|e| cannot(e.to_string()))?;
+    let alt = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or(added.alt);
+    let markup = images::links::markup(&alt, &added.dest);
+    let copy = added.file.filter(|_| !added.reused).and_then(|f| cx.notes.identity_of(&f).map(|identity| (f, identity)));
+    let changed = change_note(cx, &rel, |old| {
+        let new = with_picture(&lf_owned(old), find.as_deref(), &markup)?;
+        Ok(if newline(old) == "\r\n" { new.replace('\n', "\r\n") } else { new })
+    });
+    if let (Err(_), Some((file, identity))) = (&changed, copy) {
+        let _ = cx.notes.discard_copy(&file, identity);
+    }
+    changed.map(|rel| format!("Added a picture to {rel}\n{markup}"))
+}
+
+/// `text` with the picture `markup` in a paragraph of its own: after the
+/// line `find` ends on, or at the end.
+fn with_picture(text: &str, find: Option<&str>, markup: &str) -> Result<String, String> {
+    let at = match find {
+        Some(find) => {
+            let end = unique_match(text, find)? + find.trim_end_matches('\n').len();
+            text[end..].find('\n').map_or(text.len(), |i| end + i)
+        }
+        None => text.trim_end().len(),
+    };
+    let (before, after) = (&text[..at], text[at..].trim_start_matches('\n'));
+    let mut new = before.to_owned();
+    if !before.trim().is_empty() {
+        new.push_str("\n\n");
+    }
+    let start = new.len();
+    new.push_str(markup);
+    new.push('\n');
+    if !after.is_empty() {
+        new.push('\n');
+        new.push_str(after);
+    }
+    if !crate::notes::markdown::images(&new).iter().any(|i| i.markup == (start..start + markup.len())) {
+        return Err("A picture doesn't show at that place, such as inside code. Give another find, or none for the end of the note".into());
+    }
+    Ok(new)
+}
+
+/// Text for a picture's description: one line, with nothing in it that
+/// would end it.
+fn alt_text(text: &str) -> String {
+    let text: String = text.chars().filter(|c| !matches!(c, '[' | ']' | '\\' | '|' | '`' | '<' | '>')).collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect()
+}
+
+fn lf_owned(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 /// Identifies a note's text as `read` shows it, so that `write` replaces only
 /// what the assistant has seen. Eight digits are enough to notice a change.
 fn version_of(text: &str) -> String {
@@ -1468,7 +1566,7 @@ fn search_terms(query: &str) -> Vec<String> {
     terms
 }
 
-fn size(len: u64) -> String {
+pub(super) fn size(len: u64) -> String {
     if len < 1024 { format!("{len} B") } else { format!("{:.1} KB", len as f64 / 1024.0) }
 }
 
@@ -2845,6 +2943,7 @@ mod tests {
     #[test]
     fn a_read_brings_the_pictures_on_the_lines_it_shows() {
         let mut w = World::new("pictures");
+        w.settings.mcp.picture_folders.clear();
         let far = std::env::temp_dir().join("elsewhere.png");
         let text = format!("![a](Lab.assets/a.png) ![b](../b%20c.png)\n`![no](no.png)`\n![far](<{}>)\n![a](Lab.assets/a.png)\n", far.display());
         w.ok("notes", json!({"action":"create","path":"Physics/Lab","text":text}));
@@ -2868,8 +2967,58 @@ mod tests {
         assert!(w.call("notes", json!({"action":"read","path":"b c.png"})).unwrap_err().starts_with("Not allowed"));
         w.settings.mcp.notes_pictures = true;
         assert_eq!(w.ok("notes", json!({"action":"read","path":"/b c.png"})), "b c.png");
-        assert_eq!(w.pictures, Pictures { side: FULL_SIDE, items: vec![Picture { rel: "b c.png".into(), line: None }] });
+        assert_eq!(w.pictures, Pictures { side: FULL_SIDE, items: vec![Picture { rel: "b c.png".into(), line: None }], folders: w.settings.mcp.picture_folders.clone(), find: None });
         assert!(w.call("notes", json!({"action":"read","path":"Lab","pictures":"no"})).is_err());
+    }
+
+    #[test]
+    fn a_picture_is_added_from_a_picked_folder_only() {
+        let mut w = World::new("add-picture");
+        let picked = w.root.join("Picked");
+        std::fs::create_dir_all(picked.join(".hidden")).unwrap();
+        let png = images::test_png(3);
+        for file in ["Picked/board.png", "Picked/.hidden/board.png", "private.png"] {
+            std::fs::write(w.root.join(file), &png).unwrap();
+        }
+        std::fs::write(picked.join("fake.png"), "no picture").unwrap();
+        w.settings.mcp.picture_folders = vec![picked.to_str().unwrap().to_owned()];
+        // Assistants always leave a copy with the note.
+        w.settings.image_storage = ImageStorage::LinkOriginal;
+        w.ok("notes", json!({"action":"create","path":"Lab.md","text":"# Lab\r\nSetup:\r\nResults\r\n```\r\ncode\r\n```\r\n"}));
+        let file = |name: &str| w_path(&picked, name);
+        let add = |file: String, more: Value| {
+            let mut args = json!({"action":"add_picture","path":"Lab","file":file});
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            args
+        };
+        let outside = w_path(&w.root, "private.png");
+        let sneaky = w_path(&picked, "../private.png");
+        for (file, more) in [
+            (outside, json!({})),
+            (sneaky, json!({})),
+            (file(".hidden/board.png"), json!({})),
+            (file("fake.png"), json!({})),
+            (file("none.png"), json!({})),
+            ("board.png".into(), json!({})),
+            (file("board.png"), json!({"find":"no such text"})),
+            (file("board.png"), json!({"find":"code"})),
+        ] {
+            let args = add(file, more);
+            assert!(w.call("notes", args.clone()).is_err(), "{args}");
+        }
+        assert!(!w.root.join("Notes database/Lab.assets").exists(), "a refused picture leaves nothing behind");
+        let out = w.ok("notes", add(file("board.png"), json!({"find":"Setup:","text":"The [board]\n| after class"})));
+        assert_eq!(out, "Added a picture to Lab.md\n![The board after class](Lab.assets/board.png)");
+        w.ok("notes", add(file("board.png"), json!({})));
+        let text = std::fs::read_to_string(w.root.join("Notes database/Lab.md")).unwrap();
+        assert_eq!(text, "# Lab\r\nSetup:\r\n\r\n![The board after class](Lab.assets/board.png)\r\n\r\nResults\r\n```\r\ncode\r\n```\r\n\r\n![board](Lab.assets/board.png)\r\n");
+        assert_eq!(std::fs::read(w.root.join("Notes database/Lab.assets/board.png")).unwrap(), png);
+        w.settings.mcp.picture_folders.clear();
+        assert!(w.call("notes", add(file("board.png"), json!({}))).unwrap_err().contains("pick a folder"));
+    }
+
+    fn w_path(folder: &Path, name: &str) -> String {
+        folder.join(name).to_str().unwrap().to_owned()
     }
 
     #[test]
@@ -2877,7 +3026,7 @@ mod tests {
         // Every client sends this with each conversation: keep it lean.
         let size = |s| serde_json::to_string(&list(s)).unwrap().len();
         let (all, usual) = (size(&access::everything()), size(&access::recommended()));
-        assert!(all < 3_700 && usual < 3_500, "tool list is {all} bytes, and {usual} as recommended");
+        assert!(all < 3_900 && usual < 3_500, "tool list is {all} bytes, and {usual} as recommended");
         let all = list(&access::everything());
         let names: Vec<_> = all.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["agenda", "tasks", "notes", "calendar"]);

@@ -961,6 +961,9 @@ pub struct McpSettings {
     pub notes_read: bool,
     pub notes_pictures: bool,
     pub picture_size: PictureSize,
+    /// Folders assistants may look for pictures in, to add to notes. The
+    /// user picks each in the system's chooser.
+    pub picture_folders: Vec<String>,
     pub notes_add: bool,
     pub notes_change: bool,
     pub notes_move: bool,
@@ -986,6 +989,8 @@ impl Default for McpSettings {
             notes_read: true,
             notes_pictures: true,
             picture_size: PictureSize::Medium,
+            // Nothing outside the Magnetite folder unless the user picks it.
+            picture_folders: Vec::new(),
             notes_add: true,
             // Replaced text stays in the note's history.
             notes_change: true,

@@ -40,6 +40,8 @@ mod notes;
 mod pages;
 mod shortcuts;
 mod updates;
+
+pub use mcp::Pick as PictureFolderPick;
 pub(crate) use controls::{order_list, ListEdit};
 pub use updates::ask as ask_about_backups;
 #[cfg(test)]
@@ -206,7 +208,11 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     SettingsTab::Focus => apps::focus(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
-                    SettingsTab::Mcp => mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root),
+                    SettingsTab::Mcp => {
+                        if let Some(why) = mcp::page(ui, &mut s.mcp, &defaults.mcp, &pal, &st.storage.root, &mut st.picture_folder_pick) {
+                            st.toast_err(why);
+                        }
+                    }
                     SettingsTab::Advanced => data_section(ui, st, &mut s, &defaults, &mut pending),
                     SettingsTab::Archive => archive_ui::page(ui, st),
                     SettingsTab::Updates => {

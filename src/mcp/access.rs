@@ -19,7 +19,7 @@ pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > A
 
 /// The actions of each tool, as their schemas list them.
 pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists"];
-pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "links", "create", "write", "append", "edit", "link", "move", "delete"];
+pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "move", "delete"];
 pub const EVENT_ACTIONS: &[&str] = &["list", "add", "update", "delete"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,8 +120,8 @@ impl Perm {
             CalendarChange => "Edit and move events. Earlier versions are kept in the event history.",
             CalendarDelete => "Move events to the trash, where you can restore them, or delete one day of a repeating event.",
             NotesRead => "List, search and read notes, and see what links to them.",
-            NotesPictures => "Send the pictures in a note along when an assistant reads it. Only pictures kept in the notes folder.",
-            NotesAdd => "Create notes, and add text at the end of a note.",
+            NotesPictures => "Send the pictures in a note along when an assistant reads it. Only pictures in the notes folder and in the picture folders.",
+            NotesAdd => "Create notes, add text at the end of a note, and add pictures from the picture folders.",
             NotesChange => "Replace a note's text, edit part of it, or add a link to another note. Replaced text stays in the note's history.",
             NotesMove => "Rename and move notes and folders. Links to them in other notes are updated, as when you move them.",
             NotesDelete => "Move notes and folders to the trash. You can restore them from the Trash.",
@@ -214,7 +214,8 @@ pub fn needs(tool: &str, action: &str) -> Option<Perm> {
         ("calendar", "update") => CalendarChange,
         ("calendar", "delete") => CalendarDelete,
         ("notes", "list" | "search" | "read" | "links") => NotesRead,
-        ("notes", "create" | "append") => NotesAdd,
+        ("notes", "find_pictures") => NotesPictures,
+        ("notes", "create" | "append" | "add_picture") => NotesAdd,
         ("notes", "write" | "edit" | "link") => NotesChange,
         ("notes", "move") => NotesMove,
         ("notes", "delete") => NotesDelete,
@@ -229,6 +230,8 @@ pub enum Refused {
     Off,
     /// The user turned this off; says what, as in [`Perm::doing`].
     Denied(&'static str),
+    /// Pictures can be added only from folders the user picked: none so far.
+    NoFolders,
     /// A tool or action Magnetite doesn't know, or a call without one.
     Invalid(String),
 }
@@ -239,6 +242,9 @@ impl Refused {
             Refused::Off => OFF.to_owned(),
             Refused::Denied(doing) => {
                 format!("Not allowed: the user has turned off {doing} for assistants in Magnetite (Settings > AI assistants). Nothing was changed.")
+            }
+            Refused::NoFolders => {
+                "Not allowed yet: the user has to pick a folder that pictures may come from (Settings > AI assistants > Picture folders). Nothing was changed.".to_owned()
             }
             Refused::Invalid(why) => why.clone(),
         }
@@ -268,8 +274,11 @@ pub fn check(s: &McpSettings, tool: &str, args: &Value) -> Result<(), Refused> {
         // Changing what it can't see would still show it: "Updated #4 Rent
         // due Fri", a "No task #5", whether a find matched.
         Some(p) if !p.read().allowed(s) => Err(Refused::Denied(p.read().doing())),
-        Some(p) if p.allowed(s) => Ok(()),
-        Some(p) => Err(Refused::Denied(p.doing())),
+        Some(p) if !p.allowed(s) => Err(Refused::Denied(p.doing())),
+        // So is a picture it would put into a note.
+        Some(_) if action == "add_picture" && !s.notes_pictures => Err(Refused::Denied(Perm::NotesPictures.doing())),
+        Some(_) if matches!(action, "find_pictures" | "add_picture") && s.picture_folders.is_empty() => Err(Refused::NoFolders),
+        Some(_) => Ok(()),
         None => Err(Refused::Invalid(format!("Unknown action \u{201c}{action}\u{201d}. Actions: {}", actions.join(", ")))),
     }
 }
@@ -282,6 +291,7 @@ pub fn everything() -> McpSettings {
     for p in Perm::ALL {
         *p.slot(&mut s) = true;
     }
+    s.picture_folders.push(std::env::temp_dir().join("magnetite-mcp-picked").to_string_lossy().into_owned());
     s
 }
 

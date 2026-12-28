@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::controls::{button, choice, group, group_title, notice, row, switch_row_if};
+use super::controls::{action_row, button, choice, group, group_title, notice, row, switch_row_if};
 use crate::mcp::access::{Area, Perm};
 use crate::model::{McpSettings, PictureSize};
 use crate::theme::Palette;
@@ -114,7 +114,12 @@ fn shell(s: &str, windows: bool) -> String {
     }
 }
 
-pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path) {
+/// A folder being chosen in the system's dialog.
+pub type Pick = Option<std::sync::mpsc::Receiver<crate::feeds::Picked>>;
+
+/// Returns what went wrong in the folder chooser.
+pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path, pick: &mut Pick) -> Option<String> {
+    let failed = take_pick(s, pick);
     let setup = ui.data(|data| data.get_temp::<Arc<Setup>>(egui::Id::new(SETUP_ID))).unwrap_or_else(|| {
         let setup = Arc::new(Setup::new(root));
         ui.data_mut(|data| data.insert_temp(egui::Id::new(SETUP_ID), setup.clone()));
@@ -147,6 +152,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
                         let help = "How large they are sent with a note. Larger ones show more detail and use more of the assistant's limits. \
                                     An assistant can also ask for one picture at full size.";
                         row(ui, "Picture size", Some(help), &mut s.picture_size, d.picture_size, |ui, v| choice(ui, v, &PictureSize::ALL, PictureSize::label));
+                        picture_folders(ui, s, pick);
                     }
                 }
             });
@@ -169,6 +175,56 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
     });
 
     connect(ui, pal, &setup);
+    failed
+}
+
+/// Put a folder that was just chosen on the list.
+fn take_pick(s: &mut McpSettings, pick: &mut Pick) -> Option<String> {
+    let picked = match pick.as_ref()?.try_recv() {
+        Ok(picked) => picked,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+        Err(_) => Err("The folder chooser closed unexpectedly".into()),
+    };
+    *pick = None;
+    match picked.map(|folder| folder.map(|f| f.into_os_string().into_string())) {
+        Ok(Some(Ok(folder))) => {
+            if !s.picture_folders.contains(&folder) {
+                s.picture_folders.push(folder);
+            }
+            None
+        }
+        Ok(Some(Err(_))) => Some("That folder's name can't be saved".into()),
+        Ok(None) => None,
+        Err(why) => Some(why),
+    }
+}
+
+fn picture_folders(ui: &mut Ui, s: &mut McpSettings, pick: &mut Pick) {
+    let help = "Folders outside your notes, such as Downloads or Screenshots, where assistants can find pictures, look at them and add copies to your notes. \
+                Folders inside them count too. Without any, assistants can't add pictures.";
+    action_row(ui, "Picture folders", Some(help), |ui| {
+        let choosing = pick.is_some();
+        let add = ui.add_enabled_ui(!choosing, |ui| button(ui, if choosing { "Choosing\u{2026}" } else { "Add folder\u{2026}" })).inner;
+        if add.clicked() {
+            *pick = Some(crate::feeds::start_pick(ui.ctx().clone(), crate::feeds::PickKind::Folder));
+        }
+        add
+    });
+    let mut gone = None;
+    for (i, folder) in s.picture_folders.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "Remove").on_hover_text("Assistants can no longer use this folder. The folder stays as it is.").clicked() {
+                    gone = Some(i);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(folder.as_str()).truncate()).on_hover_text(folder));
+            });
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(i) = gone {
+        s.picture_folders.remove(i);
+    }
 }
 
 fn connect(ui: &mut Ui, pal: &Palette, setup: &Setup) {
