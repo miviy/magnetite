@@ -56,8 +56,8 @@ const DEFAULT_ROWS: usize = 30;
 const MAX_ROWS: usize = 200;
 /// Lines of a note returned by one read unless asked for fewer, and the
 /// characters one read returns at most.
-const READ_LINES: usize = 400;
-const READ_CHARS: usize = 40_000;
+pub(super) const READ_LINES: usize = 400;
+pub(super) const READ_CHARS: usize = 40_000;
 /// The largest picture file an assistant adds. The window copies it.
 const MAX_ADDED: u64 = 40 * 1024 * 1024;
 
@@ -76,33 +76,33 @@ struct Described {
 }
 
 /// Points to `help` for the fields in [`UNLISTED`], which no schema has.
-const MANY: &str = "help: items for several at once, more fields.";
+const MANY: &str = "help: more fields, several at once.";
+const HISTORY: &str = "history: the trash too.";
 #[cfg(test)]
-const UNLISTED: &[&str] = &["group", "tag", "rename", "color", "remove", "visible", "kind", "pin", "star", "merge", "important", "estimate", "hide_until", "note", "until", "alert", "url", "plan", "minutes", "between"];
+const UNLISTED: &[&str] = &["group", "tag", "rename", "color", "remove", "visible", "kind", "pin", "star", "trash", "merge", "important", "estimate", "hide_until", "note", "until", "alert", "url", "plan", "minutes", "between"];
 
 const DESCRIBED: [Described; 3] = [
     Described {
         name: "tasks",
         title: "Tasks",
         about: "The user's to-dos and deadlines.",
-        notes: &[("organize", "organize: lists, folders, tags."), ("help", MANY)],
+        notes: &[("organize", "organize: lists, folders, tags."), ("history", HISTORY), ("help", MANY)],
         actions: access::TASK_ACTIONS,
     },
     Described {
         name: "notes",
         title: "Notes",
-        about: "The user's notes, by path; Folder/ is a folder.",
+        about: "The user's notes, by path; folders end in /.",
         notes: &[
             ("search", "search: all words, or \"a phrase\"."),
             ("read", "read: offset, limit in lines; pictures=false for none."),
             ("write", "write replaces all; needs version from read."),
             ("edit", "edit: unique find, replace."),
-            ("find_pictures", "find_pictures: files that may be added."),
             ("add_picture", "add_picture: file into path, after find; text describes it."),
-            ("draw", "draw a diagram into path; without text it says how."),
-            ("move", "move to `to`; links follow."),
+            ("draw", "draw: a diagram; without text it says how."),
+            ("move", "move to `to`: links follow."),
             ("organize", "organize: folders, pins, stars."),
-            ("delete", "delete to trash."),
+            ("history", HISTORY),
             ("help", MANY),
         ],
         actions: access::NOTE_ACTIONS,
@@ -116,7 +116,7 @@ const DESCRIBED: [Described; 3] = [
             ("free", "free: gaps between events."),
             ("update", "update changes a whole repeat unless date is given."),
             ("delete", "delete a repeat with date or series=true."),
-            ("organize", "organize: calendars."),
+            ("history", HISTORY),
             ("help", MANY),
         ],
         actions: access::EVENT_ACTIONS,
@@ -143,7 +143,7 @@ fn field_schemas(tool: &str) -> Value {
             "notes": {"type": "string", "description": "Replaces"},
             "subtasks": {"type": "array", "items": {"type": "string"}, "description": "Replaces; \"[x] \" = done"},
             "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
-            "remind": {"type": "string", "description": "30m (before due), at 4pm, a moment, auto (default), \"\" = none"},
+            "remind": {"type": "string", "description": "30m (before due), at 4pm, a moment, auto, \"\" = none"},
             "items": {"type": "array", "items": {}},
             "query": {"type": "string"},
             "show": {"enum": ["open", "done", "all"]},
@@ -196,7 +196,7 @@ pub fn list(s: &model::McpSettings) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "days": {"type": "integer", "description": "From today, 1 (default) to 14"},
+                    "days": {"type": "integer", "description": "1 (default) to 14"},
                     "offset": {"type": "integer"},
                     "view": {"type": "string"}
                 }
@@ -225,7 +225,7 @@ pub fn list(s: &model::McpSettings) -> Value {
             description.push_str(&format!(" Turned off by the user: {}.", off.join(", ")));
         }
         if !waiting.is_empty() {
-            description.push_str(&format!(" Once the user picks a picture folder in Settings: {}.", waiting.join(", ")));
+            description.push_str(&format!(" Once the user picks a picture folder: {}.", waiting.join(", ")));
         }
         let mut fields = field_schemas(tool.name);
         if let Some(fields) = fields.as_object_mut() {
@@ -241,7 +241,7 @@ pub fn list(s: &model::McpSettings) -> Value {
         let mut hints = json!({"openWorldHint": false});
         if on.iter().all(|action| write_fields(tool.name, action).is_none()) {
             hints["readOnlyHint"] = true.into();
-        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture" | "draw" | "organize")) {
+        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture" | "draw" | "organize" | "restore")) {
             hints["destructiveHint"] = false.into();
         }
         tools.push(json!({
@@ -266,6 +266,8 @@ fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ],
         ("tasks", "delete") => &["id"],
         ("tasks", "organize") => &["list", "folder", "group", "tag", "rename", "color", "remove"],
+        ("tasks" | "calendar", "restore") => &["trash", "id", "version"],
+        ("notes", "restore") => &["trash", "path", "version"],
         ("calendar", "add") => &["title", "start", "end", "calendar", "location", "notes", "repeat", "until", "alert", "url"],
         ("calendar", "update") => &["id", "date", "title", "start", "end", "calendar", "location", "notes", "repeat", "until", "alert", "url"],
         ("calendar", "delete") => &["id", "date", "series"],
@@ -291,6 +293,9 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("tasks", "get") => &["id"],
         ("tasks", "lists") | (_, "help") => &[],
         ("calendar", "list") => &["query", "from", "days", "calendar"],
+        ("tasks", "history") => &["id", "version", "query", "limit", "offset"],
+        ("calendar", "history") => &["id", "version", "query", "limit", "offset"],
+        ("notes", "history") => &["path", "version", "query", "limit", "offset"],
         ("calendar", "free") => &["from", "days", "minutes", "between"],
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
         ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
@@ -352,6 +357,7 @@ pub(super) fn items(tool: &str, args: &Value) -> Result<Option<Vec<Value>>, Stri
         return Err(format!("items must hold 1 to {MAX_ITEMS} things"));
     }
     let named = match (tool, action) {
+        (_, "restore") => "trash",
         ("notes", _) => "path",
         ("tasks", "organize") => "list",
         (_, "organize") => "calendar",
@@ -472,16 +478,16 @@ fn all_or_none(cx: &mut Cx, tool: &str, items: &[Value], writes: bool) -> Outcom
     Ok(format!("{verb} {} {what}:\n{}", said.len(), said.join("\n")))
 }
 
-const TASK_FIELDS: &[&str] = &[
+pub(super) const TASK_FIELDS: &[&str] = &[
     "action", "items", "plan", "merge", "important", "estimate", "hide_until", "note", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
-    "limit", "offset", "group", "tag", "rename", "color", "remove",
+    "limit", "offset", "group", "tag", "rename", "color", "remove", "trash", "version",
 ];
-pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", "kind", "pin", "star", DRAWN];
+pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", "kind", "pin", "star", "trash", DRAWN];
 /// The finished picture of a `draw`, in hex: the server puts it in place of
 /// what the assistant wrote (`bridge::drawn`).
 pub(super) const DRAWN: &str = "png";
-const EVENT_FIELDS: &[&str] =
-    &["action", "items", "minutes", "between", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query", "rename", "color", "visible", "remove"];
+pub(super) const EVENT_FIELDS: &[&str] =
+    &["action", "items", "minutes", "between", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query", "rename", "color", "visible", "remove", "trash", "version", "limit", "offset"];
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -528,7 +534,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn id(&self) -> Result<Id, String> {
+    pub(super) fn id(&self) -> Result<Id, String> {
         let id = self.int("id")?.ok_or("id is required")?;
         Id::try_from(id).map_err(|_| "id must be positive".to_string())
     }
@@ -1301,7 +1307,7 @@ pub(super) fn task_line(cx: &Cx, t: &Task, with_date: bool) -> String {
     s
 }
 
-fn task_detail(cx: &Cx, t: &Task) -> String {
+pub(super) fn task_detail(cx: &Cx, t: &Task) -> String {
     let mut s = task_line(cx, t, true);
     s.push('\n');
     if let Some(at) = t.reminder {
@@ -1547,6 +1553,8 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
     // Pick up files added or removed since the last look.
     cx.notes.scan();
     match action {
+        "history" => super::history::note_versions(cx, a),
+        "restore" => super::history::note_to_version(cx, a),
         "list" => {
             let folder = folder_arg(cx.notes, a)?;
             let query = a.str("query")?.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
@@ -2488,7 +2496,7 @@ fn event_line(events: &EventStore, e: &Event, start: NaiveDateTime, began_earlie
 }
 
 /// With `with_day`, the line starts with the day: `#12 Wed 2026-12-09 09:00-10:15 …`
-fn event_line_on(events: &EventStore, e: &Event, start: NaiveDateTime, began_earlier: bool, with_day: bool) -> String {
+pub(super) fn event_line_on(events: &EventStore, e: &Event, start: NaiveDateTime, began_earlier: bool, with_day: bool) -> String {
     let end = start + e.duration();
     let when = if e.all_day {
         let last = end.date().pred_opt().unwrap_or(end.date());
@@ -3755,19 +3763,22 @@ mod tests {
         // Every client sends this with each conversation: keep it lean.
         let size = |s| serde_json::to_string(&list(s)).unwrap().len();
         let (all, usual) = (size(&access::everything()), size(&access::recommended()));
-        assert!(all < 4_000 && usual < 3_750, "tool list is {all} bytes, and {usual} as recommended");
+        assert!(all < 4_000 && usual < 3_800, "tool list is {all} bytes, and {usual} as recommended");
         let all = list(&access::everything());
         let names: Vec<_> = all.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["agenda", "tasks", "notes", "calendar"]);
         // Every field a tool takes is in its schema, and the other way round.
         for (tool, fields) in [("tasks", TASK_FIELDS), ("notes", NOTE_FIELDS), ("calendar", EVENT_FIELDS)] {
             let schema = &all.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"];
+            // In the schema of one tool only.
+            let elsewhere = |f: &str| (f == "version" && tool != "notes") || (matches!(f, "limit" | "offset") && tool == "calendar");
+            let unlisted = |f: &str| UNLISTED.contains(&f) || elsewhere(f);
             let mut keys: Vec<String> = schema.as_object().unwrap().keys().cloned().collect();
-            let mut want: Vec<String> = fields.iter().filter(|s| **s != DRAWN && !UNLISTED.contains(s)).map(|s| s.to_string()).collect();
+            let mut want: Vec<String> = fields.iter().filter(|s| **s != DRAWN && !unlisted(s)).map(|s| s.to_string()).collect();
             keys.sort();
             want.sort();
             assert_eq!(keys, want, "{tool}");
-            for field in fields.iter().filter(|f| UNLISTED.contains(f)) {
+            for field in fields.iter().filter(|f| unlisted(f)) {
                 assert!(super::super::help::of(tool).contains(field), "{tool} help says nothing of {field}");
             }
         }
@@ -3778,7 +3789,7 @@ mod tests {
         let mut s = access::recommended();
         let tool = |s: &model::McpSettings, name: &str| list(s).as_array().unwrap().iter().find(|t| t["name"] == name).cloned();
         let calendar = tool(&s, "calendar").unwrap();
-        assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "free", "add", "organize", "help"]));
+        assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "free", "add", "organize", "history", "restore", "help"]));
         assert!(calendar["description"].as_str().unwrap().ends_with("Turned off by the user: update, delete."), "{calendar}");
         assert!(calendar["inputSchema"]["properties"].get("series").is_none() && calendar["inputSchema"]["properties"].get("start").is_some());
         assert_eq!(calendar["annotations"], json!({"openWorldHint": false, "destructiveHint": false}));
