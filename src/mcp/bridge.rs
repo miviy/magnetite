@@ -49,6 +49,12 @@ const MAX_MESSAGE: u64 = 32 * 1024 * 1024;
 const PICK_UP: Duration = Duration::from_secs(20);
 /// How long a caller keeps trying to reach the window or take the lock.
 const REACH: Duration = Duration::from_secs(5);
+const CLOSING: &str = "Magnetite is closing; try again in a moment.";
+const STOPPED: &str = "Magnetite stopped taking assistant calls. Nothing was changed.";
+const BUSY: &str = "Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.";
+const SLOW: &str = "Magnetite took too long to answer; check whether the change was made.";
+/// In an error about a change that was made all the same.
+const DONE: &str = "This is done, so don't repeat it";
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
 const BRIDGE_VERSION: u32 = 5;
@@ -186,7 +192,7 @@ fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc
             let (reply, answer) = mpsc::channel();
             if tx.send(Job { tool: r.tool, args: r.args, state: state.clone(), reply }).is_err() {
                 closed = true;
-                refused("Magnetite is closing; try again in a moment.".into())
+                refused(CLOSING.into())
             } else {
                 wake();
                 match answer.recv_timeout(PICK_UP) {
@@ -196,15 +202,15 @@ fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc
                             // The window let go of the call: it is closing,
                             // or assistant access was just turned off.
                             closed = true;
-                            refused("Magnetite stopped taking assistant calls. Nothing was changed.".into())
+                            refused(STOPPED.into())
                         } else {
-                            refused("Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.".into())
+                            refused(BUSY.into())
                         }
                     }
                     // Taken just now: it is running, so wait for it.
                     Err(_) => answer
                         .recv_timeout(Duration::from_secs(60))
-                        .unwrap_or_else(|_| refused("Magnetite took too long to answer; check whether the change was made.".into())),
+                        .unwrap_or_else(|_| refused(SLOW.into())),
                 }
             }
         }
@@ -333,6 +339,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     let mut args = std::borrow::Cow::Borrowed(args);
     // The note the call changes, and its content hash before the change.
     let mut target: Option<(String, u64)> = None;
+    let mut renames = Vec::new();
     if writes && tool == "notes" {
         // write, append and edit change a note that exists; create makes one.
         let existing = |args: &Value, st: &AppState| {
@@ -361,11 +368,12 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         if !saved || !st.in_each(AppState::flush_note) {
             return Err("A note open in Magnetite has changes that couldn't be saved, so this change wasn't made".into());
         }
-        if let Some((_, after)) = renamed.into_iter().find(|(before, _)| named.as_ref() == Some(before)) {
+        if let Some((_, after)) = renamed.iter().find(|(before, _)| named.as_ref() == Some(before)) {
             if let Some(obj) = args.to_mut().as_object_mut() {
-                obj.insert("path".into(), Value::String(after));
+                obj.insert("path".into(), Value::String(after.clone()));
             }
         }
+        renames = renamed;
         if !manage {
             target = existing(&args, st).and_then(|rel| st.notes.open(&rel).ok().map(|n| (rel, n.saved_hash)));
         }
@@ -390,6 +398,8 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         *pictures = std::mem::take(&mut cx.pictures);
         (outcome, cx.touched)
     };
+    // For the next of several calls that go by the old name.
+    pictures.renamed = renames;
     // A move can retitle the open note's heading, or change links in it
     // that couldn't change on disk: saved before the answer, so the next
     // read sees them. What saving said ends the answer.
@@ -439,7 +449,12 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
             }
             _ => first.to_owned(),
         };
-        let shown = crate::widgets::ellipsize(first.trim_end_matches(':'), 80);
+        let mut shown = crate::widgets::ellipsize(first.trim_end_matches(':'), 80);
+        // One day of a repeating event isn't in the trash.
+        let gone = if action(args) == "delete" { args.get("items").and_then(Value::as_array).map_or(0, Vec::len) } else { 0 };
+        if (1..gone).contains(&deleted.len()) {
+            shown.push_str(&format!(". Undo brings back {} of them, the History of their events the others", deleted.len()));
+        }
         st.assistant_toast(format!("Assistant: {shown}"), deleted);
     }
     // The change is made, saved and shown above like any other, but the
@@ -447,7 +462,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     // it says the change is made, so the assistant doesn't repeat it.
     match outcome {
         Ok(text) if unsaved => Err(format!(
-            "{text}\nThis is done, so don't repeat it, but the note open in Magnetite changed with it and isn't saved yet; Magnetite keeps trying."
+            "{text}\n{DONE}, but the note open in Magnetite changed with it and isn't saved yet; Magnetite keeps trying."
         )),
         other => other,
     }
@@ -483,75 +498,131 @@ pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
             Err(why) => return (Err(why), Vec::new()),
         }
     }
+    let one = run_one(root, tool, args, 0);
+    (one.outcome, one.content)
+}
+
+/// What one call came to.
+struct One {
+    outcome: Outcome,
+    content: Vec<Value>,
+    /// Nobody took the call, or answered: the next would wait as long.
+    unanswered: bool,
+    renamed: Vec<(String, String)>,
+}
+
+/// One call. `used` is how many bytes of the answer are taken already.
+fn run_one(root: &Path, tool: &str, args: &Value, used: usize) -> One {
+    let only = |outcome| One { outcome, content: Vec::new(), unanswered: false, renamed: Vec::new() };
     let drawn = match drawn(root, tool, args) {
         Ok(args) => args,
-        Err(answer) => return (answer, Vec::new()),
+        Err(answer) => return only(answer),
     };
     let args = drawn.as_ref().unwrap_or(args);
-    let (outcome, pictures) = reach(root, tool, args).unwrap_or_else(|why| (Err(why), Pictures::default()));
+    let (outcome, mut pictures) = match reach(root, tool, args) {
+        Ok(answer) => answer,
+        Err(why) => return One { unanswered: true, ..only(Err(why)) },
+    };
+    let unanswered = outcome.as_ref().is_err_and(|e| [CLOSING, STOPPED, BUSY, SLOW, INCOMPATIBLE].contains(&e.as_str()));
     if pictures.find.is_some() && outcome.is_ok() {
         // The list is the whole answer. It is made here, since looking
         // through folders can take a while.
-        let found = pictures.content(root, 0).map(|content| content[0]["text"].as_str().unwrap_or_default().to_owned());
-        return (found, Vec::new());
+        return only(pictures.content(root, 0).map(|content| content[0]["text"].as_str().unwrap_or_default().to_owned()));
     }
-    let text_len = outcome.as_ref().map_or(0, |text| Value::from(text.as_str()).to_string().len());
+    let renamed = std::mem::take(&mut pictures.renamed);
+    let text_len = used + outcome.as_ref().map_or(0, |text| json_len(text));
     match pictures.content(&Storage::new(root.to_path_buf()).notes_root(), text_len) {
-        Ok(content) => (outcome, content),
-        Err(why) => (Err(why), Vec::new()),
+        Ok(content) => One { outcome, content, unanswered, renamed },
+        Err(why) => only(Err(why)),
     }
+}
+
+/// How long `text` is in the answer.
+fn json_len(text: &str) -> usize {
+    Value::from(text).to_string().len()
 }
 
 /// Several note calls, one after the other. A change stops at the first that
 /// fails, and the answer says what is done; a look goes on.
 fn run_items(root: &Path, items: &[Value]) -> super::server::Answer {
-    // More than an assistant takes in at once.
-    const MOST_TEXT: usize = 100_000;
     // Mistakes that show before anything is done.
     let mut writes = false;
     for (i, item) in items.iter().enumerate() {
-        match tools::check_write("notes", item) {
+        let checked = match tools::check_write("notes", item) {
+            // By itself this asks how to draw.
+            Ok(_) if action(item) == "draw" && item.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty()) => {
+                Err("text is required; draw without text or items says how to write it".into())
+            }
+            checked => checked,
+        };
+        match checked {
             Ok(w) => writes = w,
             Err(e) => return (Err(format!("Item {}: {e}. Nothing was changed", i + 1)), Vec::new()),
         }
     }
     let (mut said, mut content) = (String::new(), Vec::<Value>::new());
-    let (mut shown, mut fine) = (0, 0);
+    let (mut used, mut fine) = (0, 0);
+    let mut renamed: Vec<(String, String)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        let (outcome, pictures) = run_all(root, "notes", item);
-        if !said.is_empty() {
-            said.push('\n');
+        let mut one = run_one(root, "notes", item, used);
+        // An item before it can have saved, and so renamed, the note.
+        if one.outcome.as_ref().is_err_and(|e| e.starts_with("No note")) {
+            if let Some(now) = item.get("path").and_then(Value::as_str).and_then(|path| new_name(&renamed, path)) {
+                let mut item = item.clone();
+                item["path"] = now.into();
+                one = run_one(root, "notes", &item, used);
+            }
         }
-        match outcome {
+        renamed.append(&mut one.renamed);
+        let text = match one.outcome {
             Ok(text) => {
                 fine += 1;
-                said.push_str(text.trim_end());
+                text.trim_end().to_owned()
             }
             Err(e) if writes => {
+                // The error itself says when it was, or may have been, made.
+                let unsure = e.contains(DONE) || e.contains("check whether the change was made");
                 let done = match i {
-                    0 => "Nothing was changed".to_owned(),
-                    1 => "Item 1 is done, so don't repeat it".to_owned(),
-                    _ => format!("Items 1 to {i} are done, so don't repeat them"),
+                    0 if unsure => "",
+                    0 => "Nothing was changed. ",
+                    1 => "Item 1 is done, so don't repeat it. ",
+                    _ => &format!("Items 1 to {i} are done, so don't repeat them. "),
                 };
-                let left = if i + 1 < items.len() { "; the ones after it weren't tried" } else { "" };
-                return (Err(format!("{said}Item {}: {e}\n{done}{left}.", i + 1)), content);
+                let left = if i + 1 < items.len() { "The items after it weren't tried." } else { "" };
+                return (Err(format!("{said}Item {}: {e}\n{done}{left}", i + 1).trim_end().to_owned()), content);
             }
-            Err(e) => said.push_str(&format!("Item {}: {e}", i + 1)),
+            Err(e) => format!("Item {}: {e}", i + 1),
+        };
+        // The first is let through, however long.
+        let full = !writes && i > 0 && said.len() + text.len() > tools::MOST_TEXT;
+        if !full {
+            used += json_len(&text) + one.content.iter().map(|part| part.to_string().len()).sum::<usize>();
+            said.push_str(&text);
+            said.push('\n');
+            content.append(&mut one.content);
         }
-        // As much as one answer brings (`pictures::MAX_ANSWER`).
-        let size: usize = pictures.iter().map(|p| p["data"].as_str().map_or(200, str::len)).sum();
-        if shown + size <= 850_000 {
-            shown += size;
-            content.extend(pictures);
-        } else {
-            said.push_str("\n(Its pictures didn't fit: read it by itself)");
-        }
-        if said.len() > MOST_TEXT && i + 1 < items.len() && !writes {
-            said.push_str(&format!("\n(Items {} to {} didn't fit: read them in another call)", i + 2, items.len()));
+        if full || (one.unanswered && i + 1 < items.len()) {
+            let first = if full { i + 1 } else { i + 2 };
+            let why = if full { "didn't fit" } else { "weren't tried" };
+            said.push_str(&format!("(Items {first} to {} {why}: read them in another call)\n", items.len()));
             break;
         }
     }
+    let said = said.trim_end().to_owned();
     (if fine > 0 { Ok(said) } else { Err(said) }, content)
+}
+
+/// What the note called `path` is called since saving renamed it.
+fn new_name(renamed: &[(String, String)], path: &str) -> Option<String> {
+    let plain = |p: &str| p.strip_suffix(".md").unwrap_or(p).to_lowercase();
+    let mut now = path.to_owned();
+    for (before, after) in renamed {
+        let (want, had) = (plain(&now), plain(before));
+        if want == had || had.strip_suffix(&want).is_some_and(|folder| folder.ends_with('/')) {
+            now.clone_from(after);
+        }
+    }
+    (now != path).then_some(now)
 }
 
 /// For a `draw`, its arguments with the finished picture, made here so that
@@ -888,11 +959,22 @@ mod tests {
         // One that fails stops the rest, and the answer says what is done.
         let edits = json!({"action": "edit", "path": "A", "items": [{"find": "one", "replace": "1"}, {"find": "nope", "replace": ""}, {"find": "two", "replace": "2"}]});
         let e = run(&root, "notes", &edits).unwrap_err();
-        assert!(e.contains("Item 2: ") && e.contains("Item 1 is done") && e.contains("weren't tried"), "{e}");
+        assert!(e.contains("\nItem 2: ") && e.contains("Item 1 is done") && e.contains("weren't tried"), "{e}");
         assert!(run(&root, "notes", &json!({"action": "read", "path": "A"})).unwrap().contains("1 two"));
         // A mistake that shows beforehand changes nothing.
         let e = run(&root, "notes", &json!({"action": "append", "items": [{"path": "A", "text": "x"}, {"path": "A", "texts": "y"}]})).unwrap_err();
         assert!(e.starts_with("Item 2: ") && e.contains("Nothing was changed"), "{e}");
+        let e = run(&root, "notes", &json!({"action": "draw", "items": [{"path": "A", "text": "a -> b"}, "B"]})).unwrap_err();
+        assert!(e.starts_with("Item 2: text is required") && e.contains("Nothing was changed"), "{e}");
+        // Text ends at a limit, and what is left out is said.
+        let long = "word ".repeat(7_000);
+        for name in ["L1", "L2", "L3", "L4"] {
+            run(&root, "notes", &json!({"action": "create", "path": name, "text": long})).unwrap();
+        }
+        let read = run(&root, "notes", &json!({"action": "read", "items": ["L1", "L2", "L3", "L4"]})).unwrap();
+        assert!(read.len() < tools::MOST_TEXT + 200 && read.ends_with("(Items 3 to 4 didn't fit: read them in another call)"), "{}", read.len());
+        // A task finds its note though nothing listed the notes before.
+        run(&root, "tasks", &json!({"action": "add", "items": [{"title": "Essay", "note": "A"}]})).unwrap();
         // Each is under the same permission as one alone.
         assert!(run(&root, "notes", &json!({"action": "delete", "items": ["A", "B"]})).is_err());
         assert!(!run(&root, "notes", &json!({"action": "read", "path": "A"})).unwrap().contains('x'));
@@ -1116,6 +1198,28 @@ mod tests {
         assert_eq!(open.rel, "Final.md");
         let record = st.store.auto_note_names.get("Final.md").expect("still named after its first line");
         assert_eq!(record.hash, Some(open.saved_hash));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_note_that_saving_renamed_is_found_by_the_next_item() {
+        let renamed = [("School/Old.md".to_owned(), "School/New.md".to_owned())];
+        for path in ["Old", "old.md", "School/Old"] {
+            assert_eq!(new_name(&renamed, path).as_deref(), Some("School/New.md"), "{path}");
+        }
+        assert!(new_name(&renamed, "ld").is_none() && new_name(&renamed, "Other/Old").is_none());
+    }
+
+    #[test]
+    fn undo_says_what_it_leaves_out() {
+        let root = tmpdir("undo-some");
+        let mut st = AppState::new(Storage::new(root.clone()));
+        st.settings.mcp = access::everything();
+        run_in_app(&mut st, "calendar", &json!({"action": "add", "items": [{"title": "Quiz", "start": "2030-01-02"}, {"title": "Gym", "start": "2030-01-02 07:00", "repeat": "every day"}]})).unwrap();
+        let id = |st: &AppState, title: &str| st.events.events.iter().find(|e| e.title == title).unwrap().id;
+        let both = json!([id(&st, "Quiz"), {"id": id(&st, "Gym"), "date": "2030-01-03"}]);
+        run_in_app(&mut st, "calendar", &json!({"action": "delete", "items": both})).unwrap();
+        assert!(st.toasts.last().unwrap().text.contains("Undo brings back 1 of them"), "{}", st.toasts.last().unwrap().text);
         fs::remove_dir_all(root).unwrap();
     }
 
