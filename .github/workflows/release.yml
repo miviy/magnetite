@@ -1,35 +1,65 @@
 name: Release
 
-# Pushing a version tag (v1.2.3, matching Cargo.toml) builds Magnetite for
-# each platform, signs every file with the release key and publishes a
-# GitHub release. The app's updater (src/updates.rs) downloads these files
-# and checks the signatures against packaging/update-key.pub.
+# Merging a pull request titled "Release X.Y.Z" (matching Cargo.toml) builds
+# Magnetite for each platform, signs every file with the release key, tags the
+# commit and publishes a GitHub release. Nobody is asked again, so the plan job
+# (scripts/release-plan.sh) decides: any other merge publishes nothing. The
+# app's updater (src/updates.rs) downloads these files and checks the
+# signatures against packaging/update-key.pub.
 #
-# The build jobs get no secrets and can't write to the repository. Only the
-# publish job, which runs no project code, sees the signing key.
+# The plan and build jobs get no secrets and can't write to the repository.
+# Only the publish job, which runs no project code, sees the signing key.
 
 on:
+  # A release always changes the version in Cargo.toml.
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    branches: [main]
+    paths: ['Cargo.toml']
   # Exercise packaging changes on native runners without uploading or signing.
-  # Cargo.toml covers release PRs, so a build that can't ship shows before the tag.
+  # Cargo.toml covers release PRs, so a build that can't ship shows before the merge.
   pull_request:
     paths:
       - 'Cargo.toml'
       - '.github/workflows/release.yml'
       - 'scripts/bundle-macos.sh'
       - 'scripts/install-release-scanners.sh'
+      - 'scripts/release-plan.sh'
       - 'scripts/release_privacy.py'
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # By commit on main: a waiting release must not be replaced by a later merge.
+  group: release-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # which pull request was merged
+      actions: read # whether its tests passed
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide whether this is a release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: scripts/release-plan.sh
+
   build:
+    needs: plan
+    if: github.event_name == 'pull_request' || needs.plan.outputs.release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -63,15 +93,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read version and check release tags
+      - name: Read version
         shell: bash
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          if [[ "$GITHUB_REF_TYPE" == tag && "v$version" != "$GITHUB_REF_NAME" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
-            exit 1
-          fi
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -145,7 +171,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: needs.plan.outputs.release == 'true'
         with:
           name: ${{ matrix.asset }}
           path: |
@@ -155,12 +181,14 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [plan, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -196,7 +224,6 @@ jobs:
             echo "::error::The MINISIGN_SECRET_KEY secret isn't set. See docs/releasing.md."
             exit 1
           fi
-          version="${GITHUB_REF_NAME#v}"
           key="$RUNNER_TEMP/release.key"
           trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
@@ -204,7 +231,7 @@ jobs:
           for file in magnetite-macos-arm64.tar.gz magnetite-macos-x86_64.tar.gz magnetite-windows-x86_64.exe magnetite-linux-x86_64; do
             size=$(stat -c %s "$file")
             # The updater reads this exact comment: version, file name, size.
-            minisign -S -s "$key" -m "$file" -x "$file.minisig" -t "magnetite $version $file $size"
+            minisign -S -s "$key" -m "$file" -x "$file.minisig" -t "magnetite $VERSION $file $size"
             # Check against the key built into the app, so a mismatched key
             # can never publish updates that no copy will accept.
             minisign -V -H -q -p ../packaging/update-key.pub -m "$file" -x "$file.minisig"
@@ -216,11 +243,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          tag="v$VERSION"
+          # Another release may have been published while this one was built.
+          tags=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" 'v*')
+          tagged=$(awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' <<<"$tags")
+          newest=$( (sed 's|.*refs/tags/||' <<<"$tags"; echo "$tag") | sort -V | tail -n 1)
+          if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]] || [ "$newest" != "$tag" ]; then
+            echo "::error::$tag is tagged on another commit, or $newest is newer."
+            exit 1
+          fi
           # GitHub's generated notes credit each change "by @user" and list
           # new contributors. Releases name no one, so drop those parts.
           notes="$RUNNER_TEMP/notes.md"
           gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-            -f tag_name="$GITHUB_REF_NAME" --jq .body \
+            -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" --jq .body \
             | tr -d '\r' \
             | sed -E -e 's/ by @[^ ]+ in (https:[^ ]+)$/ in \1/' -e '/^## New Contributors/,/^$/d' \
             > "$notes"
@@ -231,6 +267,7 @@ jobs:
             echo "::error::Release notes did not pass the privacy check (content withheld)."
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" publish/* \
-            --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Magnetite ${GITHUB_REF_NAME#v}" --notes-file "$notes"
+          # Publishing also makes the tag, on the commit that was built.
+          gh release create "$tag" publish/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Magnetite $VERSION" --notes-file "$notes"

@@ -84,3 +84,5 @@ clippy, cargo-deny, CodeQL, Codecov, Dependabot alerts, secret scanning.
 3. Once the requested reviews are clean and required checks pass for the same commit,
    merge without asking again using `scripts/merge-pr.sh <number> <reviewed-sha>`.
    Use the full commit SHA from the review. If the branch changes, repeat review and checks.
+4. Merging a pull request titled `Release X.Y.Z` publishes that version at once. Open one only
+   when the user asks for a release. See [Releasing](docs/releasing.md).
