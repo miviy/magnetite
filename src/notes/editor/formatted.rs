@@ -75,6 +75,7 @@ use crate::notes::{
 };
 use crate::shortcuts::{Action as Shortcut, Active, Chord, Keymap, Scope};
 use crate::spell;
+use crate::textbox::TextBox;
 
 /// Narrowest a field is ever laid out.
 const MIN_WRAP: f32 = 24.0;
@@ -4246,14 +4247,14 @@ impl Formatted {
         let id = cx.base.with("link_editor");
         let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(origin + edit.anchor).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(320.0);
+                ui.set_width(290.0);
                 egui::Grid::new(id.with("grid")).num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                     ui.label("Text");
-                    let text = ui.add(TextEdit::singleline(&mut edit.text).hint_text("Shown in the note").desired_width(240.0));
+                    let text = ui.add(TextBox::new(TextEdit::singleline(&mut edit.text).hint_text("Shown in the note").desired_width(240.0)));
                     ui.end_row();
                     ui.label("Link");
                     let hint = if edit.image.is_some() { "Picture file or web address" } else { "Web address or note name" };
-                    let target = ui.add(TextEdit::singleline(&mut edit.target).hint_text(hint).desired_width(240.0));
+                    let target = ui.add(TextBox::new(TextEdit::singleline(&mut edit.target).hint_text(hint).desired_width(240.0)));
                     ui.end_row();
                     if std::mem::take(&mut edit.focus) {
                         if edit.text.is_empty() { &text } else { &target }.request_focus();

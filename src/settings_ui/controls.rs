@@ -23,6 +23,7 @@ use eframe::egui::{self, Color32, Response, RichText, Ui};
 use super::SettingsTab;
 use crate::icons::{self, Icon};
 use crate::notes::bullets::{self, Bullets};
+use crate::textbox::TextBox;
 use crate::theme;
 
 /// Width of menus, text fields, numbers and sliders, so controls line up.
@@ -447,7 +448,7 @@ pub(super) fn bullet_menu(ui: &mut Ui, value: &mut Bullets) -> Response {
 pub(super) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str, speed: f64) -> Response {
     let drag = egui::DragValue::new(value).range(range).clamp_existing_to_range(false).speed(speed).suffix(suffix);
     // "4.5 s", not "4.50 s"; whole numbers stay whole.
-    ui.add(if T::INTEGRAL { drag } else { drag.max_decimals(1) })
+    ui.add(crate::textbox::Number(if T::INTEGRAL { drag } else { drag.max_decimals(1) }))
 }
 
 /// A slider with its value beside it, as wide as the other controls.
@@ -520,7 +521,7 @@ pub(super) fn margins<M: Copy + PartialEq>(
                             .custom_parser(parse_points)
                             // "1" of "1 in" is not a margin yet.
                             .update_while_editing(false);
-                        ui.add(field).labelled_by(label.id).on_hover_text("Drag, or type a size such as 40, 1 in, 2 cm or 15 mm");
+                        ui.add(crate::textbox::Number(field)).labelled_by(label.id).on_hover_text("Drag, or type a size such as 40, 1 in, 2 cm or 15 mm");
                     });
                 });
             }
@@ -545,7 +546,7 @@ fn parse_points(text: &str) -> Option<f64> {
 
 /// A one-line text field, as wide as the other controls.
 pub(super) fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
-    ui.add(egui::TextEdit::singleline(value).desired_width(control_w(ui)).margin(egui::Margin::symmetric(8, 5)).hint_text(hint))
+    ui.add(TextBox::new(egui::TextEdit::singleline(value).desired_width(control_w(ui)).hint_text(hint)))
 }
 
 /// A button for an action.

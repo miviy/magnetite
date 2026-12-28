@@ -22,6 +22,7 @@ use crate::model::{FontSettings, Settings, ThemeChoice};
 use crate::shortcuts::{Action as Shortcut, Keymap};
 use crate::state::AppState;
 use crate::storage;
+use crate::textbox::TextBox;
 use crate::theme;
 
 /// What the welcome sets: the look, and the sections shown.
@@ -294,13 +295,13 @@ impl FolderStep {
                 if button.clicked() {
                     self.picking = Some(feeds::start_pick(ui.ctx().clone(), PickKind::Folder));
                 }
-                if ui.add(egui::TextEdit::singleline(&mut self.location).hint_text("Documents").desired_width(f32::INFINITY)).changed() {
+                if ui.add(TextBox::new(egui::TextEdit::singleline(&mut self.location).hint_text("Documents").desired_width(f32::INFINITY))).changed() {
                     self.location_edited();
                 }
             });
             ui.end_row();
             ui.label("Folder name");
-            if ui.add(egui::TextEdit::singleline(&mut self.name).hint_text(folder::DEFAULT_NAME).desired_width(220.0)).changed() {
+            if ui.add(TextBox::new(egui::TextEdit::singleline(&mut self.name).hint_text(folder::DEFAULT_NAME).desired_width(220.0))).changed() {
                 self.name_edited();
             }
             ui.end_row();
@@ -1144,7 +1145,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     if let Some(mut dialog) = st.folder_dialog.take() {
         let current = st.storage.root.clone();
         let mut close = false;
-        let modal = egui::Modal::new(egui::Id::new("folder_dialog")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("folder_dialog")).frame(crate::widgets::dialog_frame(ctx)).show(ctx, |ui| {
             ui.set_width(540.0_f32.min(ctx.content_rect().width() - 60.0));
             ui.heading("Move or change the Magnetite folder");
             ui.add_space(4.0);

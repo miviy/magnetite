@@ -33,6 +33,7 @@ use crate::icons::{self, Icon};
 use crate::model::{Id, SortBy, Task, TaskDetails, TaskPlace, TaskStore};
 use crate::shortcuts::Action as Shortcut;
 use crate::state::{AppState, Selection, Smart};
+use crate::textbox::TextBox;
 use crate::theme::{self, Palette};
 use crate::views::{tags, DragTask};
 use crate::widgets;
@@ -1378,11 +1379,10 @@ fn draw_rename_field(ui: &mut egui::Ui, st: &mut AppState, ls: &mut ListState, r
         pos2(rect.left() + TEXT_X - 5.0, title_cy - 11.5),
         pos2(rect.right() - STAR_W, title_cy + 11.5),
     );
-    let te = egui::TextEdit::singleline(&mut r.text)
+    let te = TextBox::new(egui::TextEdit::singleline(&mut r.text)
         .id(crate::split::id(RENAME_ID))
         .font(FontId::proportional(TITLE_SIZE))
-        .margin(egui::Margin::symmetric(4, 2))
-        .desired_width(field.width());
+        .desired_width(field.width())).margin(egui::Margin::symmetric(4, 2));
     let resp = ui.put(field, te);
     if r.focus_pending {
         resp.request_focus();

@@ -105,12 +105,12 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
         let help = "A task without its own urgency counts as urgent when it is due within this many days.";
         row(ui, "Urgent when due within", Some(help), &mut s.auto_urgent_days, d.auto_urgent_days, |ui, v| {
             ui.add(
-                egui::DragValue::new(v)
+                crate::textbox::Number(egui::DragValue::new(v)
                     .range(0..=60)
                     .speed(0.2)
                     .clamp_existing_to_range(false)
                     .custom_formatter(|v, _| plural_days(v))
-                    .custom_parser(parse_days),
+                    .custom_parser(parse_days)),
             )
         });
     });
@@ -122,12 +122,12 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
                     Restore them on the Archive page. Restored tasks stay active.";
         row(ui, "Archive completed after", Some(help), &mut s.auto_archive_days, d.auto_archive_days, |ui, v| {
             ui.add(
-                egui::DragValue::new(v)
+                crate::textbox::Number(egui::DragValue::new(v)
                     .range(0..=365)
                     .clamp_existing_to_range(false)
                     .speed(0.25)
                     .custom_formatter(|n, _| if n < 0.5 { "Never".into() } else { plural_days(n) })
-                    .custom_parser(parse_days),
+                    .custom_parser(parse_days)),
             )
         });
         if s.auto_archive_days == 0 {
@@ -191,10 +191,10 @@ fn details(ui: &mut Ui, v: &mut (TaskDetails, bool)) -> egui::Response {
 }
 
 /// A whole hour of the day, shown as a time.
-fn hour_field(hour: &mut u8) -> egui::DragValue<'_> {
-    egui::DragValue::new(hour).range(0..=23).speed(0.1).clamp_existing_to_range(false).custom_formatter(|h, _| {
+fn hour_field(hour: &mut u8) -> crate::textbox::Number<'_> {
+    crate::textbox::Number(egui::DragValue::new(hour).range(0..=23).speed(0.1).clamp_existing_to_range(false).custom_formatter(|h, _| {
         crate::widgets::friendly_time(chrono::NaiveTime::from_hms_opt(h as u32 % 24, 0, 0).unwrap_or_default())
-    })
+    }))
 }
 
 pub(super) fn calendar(ui: &mut Ui, s: &mut Settings, d: &Settings, jump: &mut Jump) {

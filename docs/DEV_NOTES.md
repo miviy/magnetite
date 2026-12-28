@@ -171,6 +171,16 @@ Keep new UI consistent with these shared pieces instead of styling each view by 
 * **Choices and filters.** `widgets::segmented` for mutually exclusive modes in the window (the
   section switcher, task views, calendar Day/Week/Month); Settings uses menus instead.
   `widgets::search_field` for filter fields.
+* **Text fields** (`textbox.rs`). Every field is a `textbox::TextBox` around its `TextEdit` (never
+  a bare `TextEdit`, whose own box is tight and has no visible cursor place), and a number is a
+  `textbox::Number` around its `DragValue`. Three looks: the soft box is the default;
+  `TextBox::title` shows its box only on hover or focus, for a name edited where it is shown;
+  `textbox::card` holds fields and buttons that are one thing (the add-task box, an event's place,
+  link and notes), with `TextBox::in_card` inside and `card_line` between. Don't put a single
+  field in a card. Nothing may move or change size on focus. `textbox::shape` draws the same box
+  for something that isn't a `TextEdit`. The fill comes from the theme's `field` colour, except that
+  a colour lighter than the page is toned a little towards the text. Dialogs need
+  `widgets::dialog_frame`, or their fields touch the edge.
 * **Themes** (`theme.rs`, catalog in `theme/palettes.rs`). A theme is seventeen
   colours (`theme::Colors`: background, sidebar, cards, fields, lines, text, secondary text, accent,
   success, warning, danger, and six for code: keywords, strings, numbers, functions, types,

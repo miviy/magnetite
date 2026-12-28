@@ -32,6 +32,7 @@ use egui::text::{LayoutJob, TextFormat};
 
 use crate::model::{Id as TaskId, Priority, Task, TaskStore};
 use crate::state::{priority_rank, AppState};
+use crate::textbox::TextBox;
 use crate::theme::{self, Palette};
 use crate::views::kanban::{self, ROLLED_MSG};
 use crate::views::{self, DragTask};
@@ -395,7 +396,7 @@ fn toolbar(ui: &mut egui::Ui, st: &mut AppState) {
 
         let mut d = days.min(MAX_URGENT_DAYS);
         let suffix = if d == 1 { " day" } else { " days" };
-        ui.add(egui::DragValue::new(&mut d).range(0..=MAX_URGENT_DAYS).speed(0.1).suffix(suffix)).on_hover_text(
+        ui.add(crate::textbox::Number(egui::DragValue::new(&mut d).range(0..=MAX_URGENT_DAYS).speed(0.1).suffix(suffix))).on_hover_text(
             "Tasks without a manual urgency count as urgent when due within this many days \
              (0 = due today or overdue). Drag or click to edit.",
         );
@@ -504,7 +505,7 @@ fn quadrant_ui(
     let header = Rect::from_min_size(inner.min, vec2(inner.width(), HEADER_H));
     quadrant_header(&mut qui, v, q, header, tasks);
 
-    let add_h = qui.spacing().interact_size.y;
+    let add_h = qui.text_style_height(&TextStyle::Body) + crate::textbox::margin(&qui).sum().y;
     let add_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom() - add_h), inner.max);
     let rows_rect = Rect::from_min_max(pos2(inner.left(), header.bottom() + 2.0), pos2(inner.right(), add_rect.top() - 6.0));
 
@@ -587,10 +588,10 @@ fn add_field(ui: &mut egui::Ui, v: &View, q: Quadrant, rect: Rect, ms: &mut Matr
         ui.new_child(UiBuilder::new().id_salt(("matrix_add_ui", q)).max_rect(rect).layout(Layout::left_to_right(Align::Center)));
     let r = aui
         .add(
-            egui::TextEdit::singleline(&mut ms.add_text[i])
+            TextBox::new(egui::TextEdit::singleline(&mut ms.add_text[i])
                 .id(id)
                 .hint_text(RichText::new("+ Add task").color(v.pal.muted))
-                .desired_width(rect.width()),
+                .desired_width(rect.width())),
         )
         .on_hover_text(format!("Add a task to \u{201c}{}\u{201d}. Enter adds, Esc cancels", q.title()));
     if ms.focus == Some(q) {

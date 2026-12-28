@@ -13,6 +13,7 @@ use crate::caret::{self, Shape, Tint};
 use crate::customize::{CalendarHome, HomeSection, NoteHome, TaskHome, LayoutItem, NoteNav, SidebarLayout, TaskNav};
 use crate::icons::{self, Icon};
 use crate::model::{Settings, SplitOpens, StartSection, ThemeChoice, SCROLL_SPEED, TOAST_SECS, TOOLTIP_DELAY_MS};
+use crate::textbox::TextBox;
 use crate::theme::{self, Density, Theme, Token, THEMES};
 
 pub(super) fn general(ui: &mut Ui, s: &mut Settings, d: &Settings) {
@@ -405,12 +406,11 @@ fn colour_edit(ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug, value: 
     let id = egui::Id::new(("settings.theme.hex", key));
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| theme::to_hex(*value));
     let field = ui.add(
-        egui::TextEdit::singleline(&mut text)
+        TextBox::new(egui::TextEdit::singleline(&mut text)
             .id(id)
             .desired_width(78.0)
             .char_limit(7)
-            .margin(egui::Margin::symmetric(8, 5))
-            .font(egui::TextStyle::Monospace),
+            .font(egui::TextStyle::Monospace)),
     );
     let mut response = field.clone();
     if field.has_focus() {
@@ -469,13 +469,12 @@ fn share_colours(ui: &mut Ui, s: &mut Settings, t: &Theme, now: theme::Colors) {
         response
     });
     let Some((_, mut text)) = draft else { return };
-    let field = ui.add(egui::TextEdit::singleline(&mut text)
+    let field = ui.add(TextBox::new(egui::TextEdit::singleline(&mut text)
         .id(id.with("text"))
         .desired_width(f32::INFINITY)
         .char_limit(4096)
-        .margin(egui::Margin::symmetric(10, 6))
         .font(egui::TextStyle::Monospace)
-        .hint_text(r##"Paste colours, e.g. {"accent": "#82b1ff"}"##));
+        .hint_text(r##"Paste colours, e.g. {"accent": "#82b1ff"}"##)));
     if opened {
         field.request_focus();
     }

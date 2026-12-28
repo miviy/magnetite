@@ -79,9 +79,13 @@ impl Form {
                 follow = was != (self.caret.at(), self.tex.len());
             }
         }
-        egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(4.0).inner_margin(8.0).show(ui, |ui| {
+        let under = ui.painter().add(egui::Shape::Noop);
+        let shown = egui::Frame::new().inner_margin(8.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("equation_drawn").max_height(180.0).show(ui, |ui| self.draw(ui, id, field, follow));
         });
+        let focused = ui.memory(|m| m.has_focus(id));
+        let hovered = shown.response.contains_pointer();
+        ui.painter().set(under, crate::textbox::shape(ui, shown.response.rect, focused, hovered, crate::theme::radius()));
         done
     }
 

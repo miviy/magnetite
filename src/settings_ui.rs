@@ -675,12 +675,12 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, s: &mut Settings, d: &Settings
         let help = "Permanently deletes tasks, lists, notes, folders, events and calendars after this many days in the trash, including those already there. Enter 0 for Never.";
         controls::row(ui, "Auto-delete after", Some(help), &mut s.trash_retention_days, d.trash_retention_days, |ui, v| {
             ui.add(
-                egui::DragValue::new(v)
+                crate::textbox::Number(egui::DragValue::new(v)
                     .range(0..=3650)
                     .clamp_existing_to_range(false)
                     .speed(0.25)
                     .custom_formatter(|n, _| if n < 0.5 { "Never".into() } else { plural_days(n) })
-                    .custom_parser(parse_days),
+                    .custom_parser(parse_days)),
             )
         });
         controls::action_row(ui, "Deleted items", Some("Restore them, or delete them for good"), |ui| {

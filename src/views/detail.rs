@@ -19,6 +19,7 @@ use crate::icons::{self, Icon};
 use crate::model::{clean_tag, contains_ci, tag_eq, Id, Priority, RecurUnit, Recurrence, ReminderChoice, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::quickadd::draft::DRAFT_ID;
 use crate::state::AppState;
+use crate::textbox::{self, TextBox};
 use crate::theme::{self, Palette};
 use crate::views::calendar::editor::time_select;
 use crate::views::list::{clean_title, format_minutes, round_checkbox, toast_next_occurrence, toggle_done_with_toast};
@@ -29,6 +30,8 @@ const LABEL_W: f32 = 86.0;
 /// Height of one property row's first line (matches `interact_size.y`).
 const PROP_H: f32 = 24.0;
 const SUB_ROW_H: f32 = 26.0;
+/// From the edge of the "Add subtask" field to its text.
+const SUB_ADD_TEXT: i8 = 26;
 /// Width reserved for a subtask row's ↑ ↓ ✕ buttons.
 const SUB_BUTTONS_W: f32 = 70.0;
 const MAX_ESTIMATE_MIN: u32 = 100 * 60;
@@ -166,7 +169,12 @@ pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
     }
     let action = {
         let st_ref: &AppState = st;
-        scroll.show(ui, |ui| draw(ui, st_ref, &mut t, &mut ds, &env)).inner
+        scroll
+            .show(ui, |ui| {
+                super::beside_scroll_bar(ui);
+                draw(ui, st_ref, &mut t, &mut ds, &env)
+            })
+            .inner
     };
     ds.max_subtasks = ds.max_subtasks.max(t.subtasks.len());
 
@@ -218,6 +226,7 @@ pub fn show_new(ui: &mut egui::Ui, st: &mut AppState) {
     crate::reminders::preview_automatic(&mut t, &st.settings, st.now);
     let mut action = None;
     scroll.show(ui, |ui| {
+        super::beside_scroll_bar(ui);
         ui.add_space(4.0);
         new_header(ui, &t, &env, &mut action);
         // As tall as the buttons that take its place once the task is added.
@@ -449,26 +458,20 @@ fn header(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env, acti
 
         let title_id = crate::split::id(TITLE_ID);
         let focused = ui.memory(|m| m.has_focus(title_id));
-        let frame = if focused {
-            egui::Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(theme::radius()).inner_margin(Margin::symmetric(4, 2))
-        } else {
-            egui::Frame::new().inner_margin(Margin::symmetric(4, 2))
-        };
         let color = if done { env.pal.muted } else { ui.visuals().text_color() };
         // Leave exactly the close button's width, or the panel grows each frame.
         let close_w = icons::ICON_W + ui.spacing().item_spacing.x;
         let width = (ui.available_width() - close_w).max(40.0);
         let mut title = ds.title_draft.take().unwrap_or_else(|| t.title.clone());
-        let out = egui::TextEdit::multiline(&mut title)
+        let out = TextBox::title(egui::TextEdit::multiline(&mut title)
             .id(title_id)
             .font(FontId::proportional(18.0))
             .text_color(color)
-            .frame(frame)
             .desired_rows(1)
             .desired_width(width)
             // Titles are single paragraphs: Enter finishes editing.
             .return_key(None)
-            .hint_text("Task title")
+            .hint_text("Task title"))
             .show(ui);
         let respelled = crate::spell::field(ui, &out, &mut title);
         let resp = out.response.response;
@@ -843,7 +846,7 @@ fn custom_repeat_editor(ui: &mut egui::Ui, rule: &mut Recurrence, env: &Env) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Every");
         let mut n = rule.every.clamp(1, MAX_REPEAT_EVERY);
-        if ui.add(egui::DragValue::new(&mut n).range(1..=MAX_REPEAT_EVERY).speed(0.1)).changed() {
+        if ui.add(crate::textbox::Number(egui::DragValue::new(&mut n).range(1..=MAX_REPEAT_EVERY).speed(0.1))).changed() {
             rule.every = n.max(1);
         }
         egui::ComboBox::from_id_salt("tempo.detail.repeat_unit")
@@ -883,14 +886,14 @@ fn estimate_editor(ui: &mut egui::Ui, t: &mut Task) {
     ui.horizontal(|ui| {
         let mut m = t.estimate_min.unwrap_or(0).min(MAX_ESTIMATE_MIN);
         let r = ui.add(
-            egui::DragValue::new(&mut m)
+            crate::textbox::Number(egui::DragValue::new(&mut m)
                 .range(0..=MAX_ESTIMATE_MIN)
                 .speed(1.0)
                 .custom_formatter(|v, _| {
                     let mins = v.max(0.0).round() as u32;
                     if mins == 0 { "None".to_string() } else { format_minutes(mins) }
                 })
-                .custom_parser(parse_minutes),
+                .custom_parser(parse_minutes)),
         );
         if r.on_hover_text("Drag, or click and type: 45, 90m, 1h 30m, 1.5h").changed() {
             t.estimate_min = (m > 0).then_some(m);
@@ -918,7 +921,7 @@ fn tags_editor(ui: &mut egui::Ui, store: &TaskStore, t: &mut Task, ds: &mut Deta
             t.tags.remove(i);
         }
         let r = ui.add(
-            egui::TextEdit::singleline(&mut ds.tag_input).id(input_id).hint_text("+ Add tag").desired_width(90.0),
+            TextBox::new(egui::TextEdit::singleline(&mut ds.tag_input).id(input_id).hint_text("Add tag").desired_width(90.0)).margin(Margin::symmetric(8, 2)),
         );
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !ds.tag_input.trim().is_empty() {
             add_tags(&mut t.tags, &ds.tag_input);
@@ -1023,12 +1026,8 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
     let (resp, inner) = MenuButton::from_button(button).config(config).ui(ui, |ui| {
         ui.set_min_width(240.0);
         ui.set_max_width(320.0);
-        let filter = ui.add(
-            egui::TextEdit::singleline(&mut ds.note_filter)
-                .id(crate::split::id(NOTE_FILTER_ID))
-                .hint_text("Filter notes\u{2026}")
-                .desired_width(f32::INFINITY),
-        );
+        let filter_id = Some(crate::split::id(NOTE_FILTER_ID));
+        let filter = widgets::search_field_as(ui, filter_id, &mut ds.note_filter, "Filter notes", ui.available_width());
         if just_opened {
             filter.request_focus();
         }
@@ -1141,12 +1140,11 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
             let mut edit = egui::TextEdit::singleline(&mut s.title)
                 .id(id)
                 .font(FontId::proportional(14.0))
-                .frame(egui::Frame::new().inner_margin(Margin::symmetric(2, 2)))
                 .desired_width(width);
             if is_done {
                 edit = edit.layouter(&mut strike);
             }
-            let out = edit.show(ui);
+            let out = TextBox::title(edit).margin(Margin::symmetric(2, 2)).show(ui);
             if !is_done {
                 crate::spell::field(ui, &out, &mut s.title);
             }
@@ -1197,12 +1195,12 @@ fn subtasks(ui: &mut egui::Ui, t: &mut Task, ds: &mut DetailState, env: &Env) {
     }
 
     let add_id = crate::split::id(SUB_ADD_ID);
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut ds.subtask_input)
-            .id(add_id)
-            .hint_text("+ Add subtask")
-            .desired_width(f32::INFINITY),
-    );
+    // The next row of the list: its plus and its text are in line with the
+    // circles and the names above.
+    let room = Margin { left: SUB_ADD_TEXT, ..textbox::margin(ui) };
+    let edit = egui::TextEdit::singleline(&mut ds.subtask_input).id(add_id).hint_text("Add subtask").desired_width(f32::INFINITY);
+    let r = ui.add(TextBox::new(edit).margin(room));
+    icons::paint_sized(ui.painter(), egui::pos2(r.rect.left() + 9.0, r.rect.center().y), Icon::Plus, env.pal.muted, 13.0);
     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
         let title = clean_title(&ds.subtask_input);
         if !title.is_empty() {
@@ -1258,11 +1256,11 @@ fn apply_sub_op(subs: &mut Vec<Subtask>, op: SubOp) -> Option<usize> {
 
 fn notes_section(ui: &mut egui::Ui, t: &mut Task) {
     section_title(ui, "Notes");
-    let out = egui::TextEdit::multiline(&mut t.notes)
+    let out = TextBox::new(egui::TextEdit::multiline(&mut t.notes)
         .id(crate::split::id(NOTES_ID))
         .desired_rows(5)
         .desired_width(f32::INFINITY)
-        .hint_text("Notes… (Markdown)")
+        .hint_text("Write anything about this task"))
         .show(ui);
     crate::spell::markdown_field(ui, &out, &mut t.notes);
 }

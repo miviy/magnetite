@@ -15,7 +15,7 @@ pub const BUTTON_H: f32 = 26.0;
 /// Width of an icon button.
 pub const ICON_W: f32 = 28.0;
 /// Side of the square every icon is drawn in.
-const BOX: f32 = 14.0;
+pub const BOX: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -76,6 +76,8 @@ pub enum Icon {
     Stop,
     /// A place (event location).
     Pin,
+    /// Priority: a flag on its pole.
+    Flag,
     /// A note kept at the top of its folder: a drawing pin.
     Pushpin,
     /// Version history: a clock face turning back.
@@ -420,6 +422,12 @@ fn shapes(center: Pos2, icon: Icon, color: Color32) -> Vec<Shape> {
             pts.push(pos2(c.x, r.bottom() - 0.5));
             out.push(Shape::closed_line(pts, fine));
             out.push(Shape::circle_stroke(head, 1.4, fine));
+        }
+        Icon::Flag => {
+            let (left, top) = (c.x - 4.2, r.top() + 1.2);
+            out.push(Shape::line_segment([pos2(left, top), pos2(left, r.bottom() - 0.5)], stroke));
+            let cloth = vec![pos2(left, top), pos2(c.x + 5.0, top), pos2(c.x + 2.6, top + 3.4), pos2(c.x + 5.0, top + 6.8), pos2(left, top + 6.8)];
+            out.push(Shape::line(cloth, fine));
         }
         Icon::Pushpin => {
             let (top, flange) = (r.top() + 1.0, c.y + 1.8);

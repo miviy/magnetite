@@ -28,6 +28,7 @@ use crate::icons::{self, Icon};
 use crate::ics;
 use crate::model::{CalendarView, Id};
 use crate::state::AppState;
+use crate::textbox::TextBox;
 use crate::theme::{self, Palette};
 use crate::widgets;
 
@@ -899,7 +900,7 @@ fn scope_dialog(ctx: &egui::Context, st: &mut AppState) {
         return;
     };
     let mut choice: Option<Option<Which>> = None;
-    let modal = egui::Modal::new(EId::new("magnetite.scope")).show(ctx, |ui| {
+    let modal = egui::Modal::new(EId::new("magnetite.scope")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(360.0);
         let deleting = p.change == Change::Delete;
         ui.heading(if deleting { "Delete a repeating event" } else { "Change a repeating event" });
@@ -960,7 +961,7 @@ fn delete_calendar_dialog(ctx: &egui::Context, st: &mut AppState) {
     };
     let n = st.events.events.iter().filter(|e| e.calendar == id).count();
     let mut done = None;
-    let modal = egui::Modal::new(EId::new("magnetite.delete_calendar")).show(ctx, |ui| {
+    let modal = egui::Modal::new(EId::new("magnetite.delete_calendar")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(340.0);
         if cal.read_only() {
             ui.heading("Unsubscribe?");
@@ -997,11 +998,11 @@ fn delete_calendar_dialog(ctx: &egui::Context, st: &mut AppState) {
 fn calendar_dialog(ctx: &egui::Context, st: &mut AppState) {
     let Some(mut form) = st.cal.calendar_form.take() else { return };
     let mut done = None;
-    let modal = egui::Modal::new(EId::new("magnetite.calendar_form")).show(ctx, |ui| {
+    let modal = egui::Modal::new(EId::new("magnetite.calendar_form")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(320.0);
         ui.heading(if form.id.is_some() { "Edit calendar" } else { "New calendar" });
         ui.add_space(6.0);
-        let r = ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Name, e.g. Fall semester").desired_width(f32::INFINITY));
+        let r = ui.add(TextBox::new(egui::TextEdit::singleline(&mut form.name).hint_text("Name, e.g. Fall semester").desired_width(f32::INFINITY)));
         if !r.has_focus() && !r.lost_focus() && form.name.is_empty() {
             r.request_focus();
         }
@@ -1097,7 +1098,7 @@ fn import_dialog(ctx: &egui::Context, st: &mut AppState) {
     let Some(mut imp) = st.cal.import.take() else { return };
     let mut done = None;
     let local: Vec<(Id, String)> = st.events.calendars_sorted().iter().filter(|c| !c.read_only()).map(|c| (c.id, c.name.clone())).collect();
-    let modal = egui::Modal::new(EId::new("magnetite.import")).show(ctx, |ui| {
+    let modal = egui::Modal::new(EId::new("magnetite.import")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(380.0);
         ui.heading("Import events");
         ui.add_space(4.0);
@@ -1128,7 +1129,7 @@ fn import_dialog(ctx: &egui::Context, st: &mut AppState) {
         if imp.into.is_none() {
             ui.horizontal(|ui| {
                 ui.add_space(22.0);
-                ui.add(egui::TextEdit::singleline(&mut imp.new_name).hint_text("Calendar name").desired_width(220.0));
+                ui.add(TextBox::new(egui::TextEdit::singleline(&mut imp.new_name).hint_text("Calendar name").desired_width(220.0)));
             });
         }
         for (id, name) in &local {
@@ -1190,7 +1191,7 @@ fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
     let Some(mut form) = st.cal.subscribe.take() else { return };
     let mut done = None;
     let mut submit = false;
-    let modal = egui::Modal::new(EId::new("magnetite.subscribe")).show(ctx, |ui| {
+    let modal = egui::Modal::new(EId::new("magnetite.subscribe")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(440.0);
         ui.heading("Subscribe to a calendar");
         ui.add_space(4.0);
@@ -1199,7 +1200,7 @@ fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
         let id = EId::new("magnetite.subscribe.url");
         let r = ui.add_enabled(
             !form.busy,
-            egui::TextEdit::singleline(&mut form.url).password(!form.reveal_url).id(id).hint_text("https://\u{2026} or webcal://\u{2026}").desired_width(f32::INFINITY),
+            TextBox::new(egui::TextEdit::singleline(&mut form.url).password(!form.reveal_url).id(id).hint_text("https://\u{2026} or webcal://\u{2026}").desired_width(f32::INFINITY)),
         );
         ui.add_enabled(!form.busy, egui::Checkbox::new(&mut form.reveal_url, "Show private address"));
         if form.url.is_empty() && !r.has_focus() && !r.lost_focus() && !form.busy {
@@ -1212,7 +1213,7 @@ fn subscribe_dialog(ctx: &egui::Context, st: &mut AppState) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.add_enabled(!form.busy, egui::TextEdit::singleline(&mut form.name).hint_text("From the calendar").desired_width(160.0));
+            ui.add_enabled(!form.busy, TextBox::new(egui::TextEdit::singleline(&mut form.name).hint_text("From the calendar").desired_width(160.0)));
             ui.label("Refresh");
             // Locked while the link is checked: that check already carries the choice.
             ui.add_enabled_ui(!form.busy, |ui| {
@@ -1368,7 +1369,7 @@ fn export_dialog(ctx: &egui::Context, st: &mut AppState) {
     let Some(mut x) = st.cal.export.take() else { return };
     let mut done = None;
     let names: HashMap<Id, (String, bool)> = st.events.calendars.iter().map(|c| (c.id, (c.name.clone(), c.read_only()))).collect();
-    let modal = egui::Modal::new(EId::new("magnetite.export")).show(ctx, |ui| {
+    let modal = egui::Modal::new(EId::new("magnetite.export")).frame(widgets::dialog_frame(ctx)).show(ctx, |ui| {
         ui.set_width(380.0);
         ui.heading("Export calendars");
         ui.add_space(4.0);
