@@ -817,6 +817,16 @@ call runs.
   to (`redraw::relink`): a drawing has no history, so the old file is what an earlier version of the
   note shows. `redraw::version` keeps a change from landing on a drawing saved since, and the window
   refuses one while its canvas is open. Each picture is encoded anew, which drops its metadata.
+* The archive (`mcp/archive.rs`): `archive`, `history archived=true` and `restore archived=…` run
+  `archive::run`, which saves each kind itself. So one call is one run with every item checked before
+  it, never a loop with a rollback, and with the window closed `history_on_files` first loads the plan
+  (a restore would otherwise replace `plan.json`) and refuses when it can't be read. A name in the
+  answers is the record's fingerprint, which stays right when others leave the file.
+* The focus timer (`mcp/focus.rs`) is only in the window's memory. `focus::without_window` answers for
+  it when the server works on the files; nothing starts the window. Without `timer` the call is a look.
+* `organize` with `order` (`organize::in_order`) places what it names and keeps the rest, by the
+  sidebar's own `place_*`. `snooze` is applied after `due` and `remind`, and works the automatic
+  reminder out first, or the next `reminders::tick` would end it.
 * Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished
   tasks are asked for. Archived rows have no id, since no other action can reach them.
 * Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`
@@ -834,7 +844,8 @@ call runs.
   map is refused: **a new action needs a `Perm`** (and a row in the page, which lists
   `Perm::ALL`). Every permission also needs its area's "see" one (`Perm::read`): answers and
   errors about a change show what is there. Settings recovered from an unreadable file have
-  assistants off. A new `McpSettings` field takes its `Default` when missing from a saved file, so
+  assistants off. What came after people chose their permissions must not widen them: `model::read_mcp`
+  gives archiving and the focus timer the file's answer about changes. A new `McpSettings` field takes its `Default` when missing from a saved file, so
   give destructive ones `false` (notes `move` is off too: it rewrites links in other notes). Off: the window drops its listener (endpoint file and port go at
   once), `magnetite mcp` refuses to start, and every call is refused. An unreadable
   `settings.json` blocks assistants rather than falling back to the defaults. Tools only get

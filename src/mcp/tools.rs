@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::plan::Plan;
 use crate::events::{Calendar, Event, EventStore, Scope};
-use crate::model::{self, Id, ImageStorage, PictureSource, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
+use crate::model::{self, Id, ImageStorage, PictureSource, Priority, ReminderChoice, Settings, SortBy, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::notes::format::{self, Format};
 use crate::notes::images;
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
@@ -80,7 +80,7 @@ struct Described {
 const MANY: &str = "help: more fields, several at once.";
 const HISTORY: &str = "history: the trash too.";
 #[cfg(test)]
-const UNLISTED: &[&str] = &["group", "tag", "rename", "color", "remove", "visible", "kind", "pin", "star", "trash", "merge", "important", "estimate", "hide_until", "note", "until", "alert", "url", "plan", "minutes", "between"];
+const UNLISTED: &[&str] = &["group", "tag", "rename", "color", "remove", "visible", "kind", "pin", "star", "trash", "merge", "important", "estimate", "hide_until", "note", "until", "alert", "url", "plan", "minutes", "between", "urgent", "snooze", "order", "after", "sort", "archived", "timer", "sessions", "column"];
 
 const DESCRIBED: [Described; 3] = [
     Described {
@@ -158,7 +158,6 @@ fn field_schemas(tool: &str) -> Value {
             "find": {"type": "string"},
             "replace": {"type": "string"},
             "version": {"type": "string"},
-            "column": {"type": "integer"},
             "pictures": {"type": "boolean"},
             "file": {"type": "string"},
             "items": {"type": "array", "items": {}},
@@ -243,7 +242,7 @@ pub fn list(s: &model::McpSettings) -> Value {
         let mut hints = json!({"openWorldHint": web});
         if on.iter().all(|action| write_fields(tool.name, action).is_none()) {
             hints["readOnlyHint"] = true.into();
-        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture" | "draw" | "organize" | "restore")) {
+        } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture" | "draw" | "organize" | "archive" | "focus" | "restore")) {
             hints["destructiveHint"] = false.into();
         }
         tools.push(json!({
@@ -261,19 +260,22 @@ pub fn list(s: &model::McpSettings) -> Value {
 /// must never silently broaden it (e.g. calendar "from" instead of "date").
 fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
     Some(match (tool, action) {
-        ("tasks", "add") => &["title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "important", "estimate", "hide_until", "note", "plan"],
+        ("tasks", "add") => &["title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "important", "urgent", "estimate", "hide_until", "note", "plan"],
         ("tasks", "update") => &[
-            "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "merge", "repeat", "remind", "important", "estimate",
+            "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "merge", "repeat", "remind", "snooze", "important", "urgent", "estimate",
             "hide_until", "note", "plan",
         ],
         ("tasks", "delete") => &["id"],
-        ("tasks", "organize") => &["list", "folder", "group", "tag", "rename", "color", "remove"],
-        ("tasks" | "calendar", "restore") => &["trash", "id", "version"],
+        ("tasks", "organize") => &["list", "folder", "group", "tag", "rename", "color", "remove", "order", "after", "sort"],
+        ("tasks", "archive") => &["id", "list", "folder", "show"],
+        ("tasks", "focus") => &["timer", "id", "minutes", "sessions"],
+        ("tasks" | "calendar", "restore") => &["trash", "id", "version", "archived"],
         ("notes", "restore") => &["trash", "path", "version"],
         ("calendar", "add") => &["title", "start", "end", "calendar", "location", "notes", "repeat", "until", "alert", "url"],
         ("calendar", "update") => &["id", "date", "title", "start", "end", "calendar", "location", "notes", "repeat", "until", "alert", "url"],
         ("calendar", "delete") => &["id", "date", "series"],
-        ("calendar", "organize") => &["calendar", "rename", "color", "visible", "remove"],
+        ("calendar", "organize") => &["calendar", "rename", "color", "visible", "remove", "order", "after"],
+        ("calendar", "archive") => &["id", "calendar"],
         ("notes", "create" | "append") => &["path", "text"],
         ("notes", "add_picture") => &["path", "file", "find", "text", MADE],
         ("notes", "draw") => &["path", "file", "version", "find", "text", MADE],
@@ -291,12 +293,11 @@ fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
 /// everything as what was asked for.
 fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
     Some(match (tool, action) {
-        ("tasks", "list") => &["query", "show", "status", "priority", "due", "list", "folder", "tags", "plan", "limit", "offset"],
+        ("tasks", "list") => &["query", "show", "status", "priority", "due", "list", "folder", "tags", "important", "urgent", "sort", "plan", "limit", "offset"],
         ("tasks", "get") => &["id"],
         ("tasks", "lists") | (_, "help") => &[],
         ("calendar", "list") => &["query", "from", "days", "calendar"],
-        ("tasks", "history") => &["id", "version", "query", "limit", "offset"],
-        ("calendar", "history") => &["id", "version", "query", "limit", "offset"],
+        ("tasks" | "calendar", "history") => &["id", "version", "archived", "query", "limit", "offset"],
         ("notes", "history") => &["path", "version", "query", "limit", "offset", "column"],
         ("calendar", "free") => &["from", "days", "minutes", "between"],
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
@@ -342,7 +343,8 @@ pub(super) fn check_write(tool: &str, args: &Value) -> Result<bool, String> {
     if action == "edit" {
         a.need_str("replace")?;
     }
-    Ok(true)
+    // Without `timer`, only how it stands.
+    Ok(action != "focus" || a.str("timer")?.is_some())
 }
 
 /// The calls that `items` asks for: the call's action for each, with the
@@ -362,7 +364,8 @@ pub(super) fn items(tool: &str, args: &Value) -> Result<Option<Vec<Value>>, Stri
         (_, "restore") => "trash",
         ("notes", _) => "path",
         ("tasks", "organize") => "list",
-        (_, "organize") => "calendar",
+        ("tasks", "archive") => "list",
+        (_, "organize" | "archive") => "calendar",
         (_, "add") => "title",
         _ => "id",
     };
@@ -378,6 +381,7 @@ pub(super) fn items(tool: &str, args: &Value) -> Result<Option<Vec<Value>>, Stri
                 call.extend(own.clone());
             }
             Value::String(_) | Value::Number(_) => {
+                let named = if action == "archive" && item.is_number() { "id" } else { named };
                 call.insert(named.into(), item.clone());
             }
             _ => return Err(format!("Item {} must be an object, an id or a text", i + 1)),
@@ -482,7 +486,7 @@ fn all_or_none(cx: &mut Cx, tool: &str, items: &[Value], writes: bool) -> Outcom
 
 pub(super) const TASK_FIELDS: &[&str] = &[
     "action", "items", "plan", "merge", "important", "estimate", "hide_until", "note", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
-    "limit", "offset", "group", "tag", "rename", "color", "remove", "trash", "version",
+    "limit", "offset", "group", "tag", "rename", "color", "remove", "trash", "version", "urgent", "snooze", "order", "after", "sort", "archived", "timer", "minutes", "sessions",
 ];
 pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", "kind", "pin", "star", "trash", MADE];
 /// What the server made ready for the window (`bridge::ready`), which an
@@ -490,7 +494,7 @@ pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text
 /// file that a downloaded picture is in.
 pub(super) const MADE: &str = "made";
 pub(super) const EVENT_FIELDS: &[&str] =
-    &["action", "items", "minutes", "between", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query", "rename", "color", "visible", "remove", "trash", "version", "limit", "offset"];
+    &["action", "items", "minutes", "between", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query", "rename", "color", "visible", "remove", "trash", "version", "limit", "offset", "order", "after", "archived"];
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -562,6 +566,20 @@ impl<'a> Args<'a> {
             // A single string for a one-item list.
             Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
             Some(_) => Err(format!("{key} must be a list of strings")),
+        }
+    }
+
+    /// Names and ids, as texts.
+    pub(super) fn names(&self, key: &str) -> Result<Option<Vec<String>>, String> {
+        let name = |v: &Value| match v {
+            Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
+            Value::Number(n) => Ok(n.to_string()),
+            _ => Err(format!("{key} takes names or ids")),
+        };
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(all)) => all.iter().map(name).collect::<Result<_, _>>().map(Some),
+            Some(one) => name(one).map(|n| Some(vec![n])),
         }
     }
 
@@ -891,7 +909,7 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
             if !empty.is_empty() {
                 out.push_str(&format!("Empty groups: {}\n", empty.join(", ")));
             }
-            let tags = cx.store.all_tags();
+            let tags = cx.store.tags_sorted();
             if !tags.is_empty() {
                 out.push_str("Tags: ");
                 out.push_str(&tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
@@ -902,7 +920,7 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
     }
 }
 
-fn no_task(id: Id) -> String {
+pub(super) fn no_task(id: Id) -> String {
     format!("No task #{id}")
 }
 
@@ -916,7 +934,7 @@ fn find_list(store: &TaskStore, name: &str) -> Result<Id, String> {
 /// Where `list` and `folder` put a task, if either is given: a list (or
 /// "List/Folder"), and a folder of that list or of the one the task is in
 /// (`now`). Naming only the list a task is in already leaves its folder.
-fn find_place(store: &TaskStore, a: &Args, now: Option<TaskPlace>) -> Result<Option<TaskPlace>, String> {
+pub(super) fn find_place(store: &TaskStore, a: &Args, now: Option<TaskPlace>) -> Result<Option<TaskPlace>, String> {
     let mut to = match a.str("list")? {
         Some(name) => match crate::quickadd::match_place(store, name) {
             Some(to) => Some(now.filter(|n| to.folder.is_none() && n.list == to.list).unwrap_or(to)),
@@ -1015,6 +1033,12 @@ fn apply_task_fields(cx: &Cx, t: &mut Task, a: &Args) -> Result<(), String> {
     if let Some(important) = a.bool("important")? {
         t.important = important;
     }
+    match a.0.get("urgent") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(urgent)) => t.urgent = Some(*urgent),
+        Some(Value::String(s)) if clears(s) || s.trim().eq_ignore_ascii_case("auto") => t.urgent = None,
+        _ => return Err("urgent must be true, false or \"auto\" (by its due date)".into()),
+    }
     if let Some(minutes) = a.int("estimate")? {
         let most = i64::from(crate::views::detail::MAX_ESTIMATE_MIN);
         if !(0..=most).contains(&minutes) {
@@ -1047,7 +1071,64 @@ fn apply_task_fields(cx: &Cx, t: &mut Task, a: &Args) -> Result<(), String> {
             ReminderChoice::At(reminder(remind, t, cx)?)
         });
     }
+    // Last: a new due date or reminder ends a snooze.
+    if let Some(until) = a.str("snooze")? {
+        if clears(until) {
+            t.snoozed_until = None;
+            // The reminder it put off has been.
+            t.reminder_fired |= t.reminder.is_some_and(|at| at <= cx.now);
+        } else {
+            if t.is_done() {
+                return Err("A finished task has nothing to snooze".into());
+            }
+            let at = snooze(until, cx)?;
+            // Else working it out later would end the snooze.
+            crate::reminders::preview_automatic(t, cx.settings, cx.now);
+            t.snoozed_until = Some(at);
+            t.reminder_fired = false;
+        }
+    }
     Ok(())
+}
+
+/// "30m", "2 hours" or "1d" from now, or a moment to come ("tomorrow 9am").
+fn snooze(text: &str, cx: &Cx) -> Result<NaiveDateTime, String> {
+    let s = text.trim();
+    let unread = || format!("Couldn't read \u{201c}{s}\u{201d}; snooze takes 30m, 2h, 1d or a time to come like tomorrow 9am");
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let unit = match s[split..].trim().to_lowercase().as_str() {
+        "m" | "min" | "mins" | "minute" | "minutes" => 1,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60,
+        "d" | "day" | "days" => 24 * 60,
+        "w" | "week" | "weeks" => 7 * 24 * 60,
+        _ => 0,
+    };
+    let at = match s[..split].parse::<i64>() {
+        Ok(n) if unit > 0 => cx.now.checked_add_signed(Duration::minutes(n.min(1_000_000).saturating_mul(unit))).ok_or_else(unread)?,
+        _ => match when(s, cx) {
+            Ok((d, time)) => d.and_time(time.unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap_or(NaiveTime::MIN))),
+            Err(_) => phrase(&format!("remind {s}"), cx).and_then(|p| p.reminder).ok_or_else(unread)?,
+        },
+    };
+    if at <= cx.now {
+        return Err(format!("snooze needs a time to come; {} {} is past", day(at.date()), hm(at.time())));
+    }
+    if at.year() > 9999 {
+        return Err(unread());
+    }
+    Ok(at)
+}
+
+/// A way to sort tasks; `None` = as the user has it.
+pub(super) fn sort_by(text: &str) -> Result<Option<SortBy>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match SortBy::ALL.into_iter().find(|s| s.label().eq_ignore_ascii_case(text) || (*s == SortBy::Due && text.eq_ignore_ascii_case("due"))) {
+        Some(sort) => Ok(Some(sort)),
+        None => Err("sort is manual, due, priority, title or created".into()),
+    }
 }
 
 /// "30m" or "1h" before the due moment, or a moment ("at 4pm", a date).
@@ -1111,6 +1192,8 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
         .map(|t| (t.trim().trim_start_matches('#').to_owned(), model::clean_tag(t.as_ref())))
         .collect();
     let query = a.str("query")?.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    let (important, urgent) = (a.bool("important")?, a.bool("urgent")?);
+    let sort = a.str("sort")?.map(sort_by).transpose()?.flatten();
     let (limit, offset) = (a.limit(DEFAULT_ROWS, MAX_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?);
     let here = |t: &Task| no_list.is_none() && place.is_none_or(|p| t.list == p.list && (whole || t.folder == p.folder));
     let wanted = |t: &Task| {
@@ -1122,6 +1205,8 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
         shown
             && status.is_none_or(|s| t.status == s)
             && priority.is_none_or(|p| t.priority == p)
+            && important.is_none_or(|i| t.is_important() == i)
+            && urgent.is_none_or(|u| t.is_urgent(cx.now.date(), cx.settings.auto_urgent_days) == u)
             && due.is_none_or(|d| d.holds(t, cx.now))
             && tags.iter().all(|(raw, saved)| t.has_tag(raw) || saved.as_deref().is_some_and(|s| t.has_tag(s)))
             && query.as_deref().is_none_or(|q| t.matches(q))
@@ -1150,7 +1235,9 @@ fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
     }
     let old: std::collections::HashMap<*const Task, Option<&str>> = archived.iter().map(|(t, l)| (std::ptr::from_ref(t), l.as_deref())).collect();
     let mut found: Vec<&Task> = cx.store.tasks.iter().filter(|t| here(t) && wanted(t)).chain(archived.iter().map(|(t, _)| t)).collect();
-    if show == "done" {
+    if let Some(sort) = sort {
+        crate::state::sort_tasks(&mut found, sort, &crate::state::Selection::List(0));
+    } else if show == "done" {
         found.sort_by_key(|t| std::cmp::Reverse(t.completed));
     } else {
         sort_open(&mut found);
@@ -1294,6 +1381,9 @@ pub(super) fn task_line(cx: &Cx, t: &Task, with_date: bool) -> String {
     if t.important {
         part("important".into());
     }
+    if let Some(urgent) = t.urgent {
+        part(if urgent { "urgent" } else { "not urgent" }.into());
+    }
     if !t.tags.is_empty() {
         part(t.tags.iter().map(|x| format!("#{x}")).collect::<Vec<_>>().join(" "));
     }
@@ -1316,6 +1406,15 @@ pub(super) fn task_detail(cx: &Cx, t: &Task) -> String {
     if let Some(at) = t.reminder {
         let auto = if t.auto_reminder.is_some() { " (automatic)" } else { "" };
         s.push_str(&format!("remind: {} {}{auto}\n", day(at.date()), hm(at.time())));
+    }
+    if let Some(at) = t.snoozed_until.filter(|at| *at > cx.now) {
+        s.push_str(&format!("snoozed until: {} {}\n", day(at.date()), hm(at.time())));
+    }
+    if t.urgent.is_none() && !t.is_done() && t.is_urgent(cx.now.date(), cx.settings.auto_urgent_days) {
+        s.push_str("urgent: yes (automatic, by its due date)\n");
+    }
+    if t.pomodoros > 0 {
+        s.push_str(&format!("focus sessions: {}\n", t.pomodoros));
     }
     if let Some(minutes) = t.estimate_min {
         s.push_str(&format!("estimate: {minutes} min\n"));
@@ -1360,6 +1459,12 @@ pub(super) fn page(total: usize, offset: usize, noun: &str, rows: impl Iterator<
 // ---------------------------------------------------------------------------
 // Notes
 // ---------------------------------------------------------------------------
+
+/// Versions, or things in the trash or the archive: how many a page has, and
+/// where it starts.
+pub(super) fn rows(a: &Args) -> Result<(usize, usize), String> {
+    Ok((a.limit(50, MAX_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?))
+}
 
 /// The first line ending sets the style for inserted text in mixed files.
 /// Existing bytes outside the edit are never normalized.
@@ -2614,6 +2719,56 @@ pub(super) fn event_detail(events: &EventStore, e: &Event) -> String {
     s
 }
 
+/// A data folder for the tests of the actions that need the whole app.
+#[cfg(test)]
+pub(super) mod tests_support {
+    use super::*;
+    use super::super::bridge::run;
+    use crate::state::AppState;
+
+    pub struct World(pub std::path::PathBuf);
+
+    impl World {
+        /// With everything allowed.
+        pub fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("magnetite-mcp-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let w = Self(root);
+            w.allow(access::everything());
+            w
+        }
+
+        pub fn allow(&self, mcp: model::McpSettings) {
+            Storage::new(self.0.clone()).save_settings(&Settings { mcp, ..Default::default() }).unwrap();
+        }
+
+        /// With the window closed.
+        pub fn ok(&self, tool: &str, args: Value) -> String {
+            run(&self.0, tool, &args).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
+        }
+
+        pub fn err(&self, tool: &str, args: Value) -> String {
+            run(&self.0, tool, &args).expect_err(&args.to_string())
+        }
+
+        /// The folder in a window.
+        pub fn window(&self) -> AppState {
+            AppState::new(Storage::new(self.0.clone()))
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn id(said: &str) -> i64 {
+        said.split_once('#').unwrap().1.split(' ').next().unwrap().parse().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2664,6 +2819,10 @@ mod tests {
 
         fn ok(&mut self, tool: &str, args: Value) -> String {
             self.call(tool, args.clone()).unwrap_or_else(|e| panic!("{tool} {args}: {e}"))
+        }
+
+        fn err(&mut self, tool: &str, args: Value) -> String {
+            self.call(tool, args.clone()).expect_err(&args.to_string())
         }
 
         /// The version a read of the note gives.
@@ -3877,7 +4036,7 @@ mod tests {
         let tool = |s: &model::McpSettings, name: &str| list(s).as_array().unwrap().iter().find(|t| t["name"] == name).cloned();
         let calendar = tool(&s, "calendar").unwrap();
         assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "free", "add", "organize", "history", "restore", "help"]));
-        assert!(calendar["description"].as_str().unwrap().ends_with("Turned off by the user: update, delete."), "{calendar}");
+        assert!(calendar["description"].as_str().unwrap().ends_with("Turned off by the user: update, delete, archive."), "{calendar}");
         assert!(calendar["inputSchema"]["properties"].get("series").is_none() && calendar["inputSchema"]["properties"].get("start").is_some());
         assert_eq!(calendar["annotations"], json!({"openWorldHint": false, "destructiveHint": false}));
         s.calendar_add = false;
@@ -3888,5 +4047,79 @@ mod tests {
         assert!(tool(&s, "tasks").is_none() && tool(&s, "agenda").is_none(), "adding needs seeing");
         s.enabled = false;
         assert_eq!(list(&s), json!([]));
+    }
+
+    #[test]
+    fn urgent_and_snooze_are_set_and_go_back() {
+        let mut w = World::new("urgent");
+        w.ok("tasks", json!({"action": "add", "title": "Essay", "due": "2026-12-10 17:00", "urgent": false, "remind": "2h"}));
+        let id = w.task("Essay").id;
+        assert_eq!(w.task("Essay").urgent, Some(false));
+        assert!(w.ok("tasks", json!({"action": "get", "id": id})).contains("not urgent"));
+        assert!(w.ok("tasks", json!({"action": "list", "urgent": true})).starts_with("No tasks"));
+        w.ok("tasks", json!({"action": "update", "id": id, "urgent": "auto"}));
+        assert_eq!(w.task("Essay").urgent, None);
+        assert!(w.ok("tasks", json!({"action": "get", "id": id})).contains("urgent: yes (automatic"));
+        assert!(w.ok("tasks", json!({"action": "list", "urgent": true, "important": false})).contains("Essay"));
+        assert!(w.err("tasks", json!({"action": "update", "id": id, "urgent": "very"})).contains("true, false or"));
+
+        let mut to = |text: &str| {
+            w.ok("tasks", json!({"action": "update", "id": id, "snooze": text}));
+            w.task("Essay").snoozed_until.map(|at| at.format("%d %H:%M").to_string())
+        };
+        assert_eq!(to("30m").as_deref(), Some("09 08:30"));
+        assert_eq!(to("2 hours").as_deref(), Some("09 10:00"));
+        assert_eq!(to("1d").as_deref(), Some("10 08:00"));
+        assert_eq!(to("tomorrow").as_deref(), Some("10 09:00"));
+        assert_eq!(to("2026-12-11 07:15").as_deref(), Some("11 07:15"));
+        assert_eq!(to("at 4pm").as_deref(), Some("09 16:00"));
+        assert_eq!(to(""), None);
+        for bad in ["2026-12-01", "later", "9999999999999999999d", "0m"] {
+            assert!(w.err("tasks", json!({"action": "update", "id": id, "snooze": bad})).contains("snooze"), "{bad}");
+        }
+        w.ok("tasks", json!({"action": "update", "id": id, "snooze": "1h"}));
+        assert!(w.ok("tasks", json!({"action": "get", "id": id})).contains("snoozed until: Wed 2026-12-09 09:00"));
+        // A reminder that has been stays quiet once its snooze is taken back.
+        if let Some(t) = w.store.task_mut(id) {
+            t.reminder = Some(d(2026, 12, 9).and_hms_opt(7, 0, 0).unwrap());
+        }
+        w.ok("tasks", json!({"action": "update", "id": id, "snooze": ""}));
+        assert!(w.task("Essay").reminder_fired);
+        // Another due date or finishing ends one, unless the call sets its own.
+        w.ok("tasks", json!({"action": "update", "id": id, "due": "2026-12-20", "snooze": "1h"}));
+        assert!(w.task("Essay").snoozed_until.is_some());
+        w.ok("tasks", json!({"action": "update", "id": id, "due": "2026-12-21"}));
+        assert!(w.task("Essay").snoozed_until.is_none());
+        assert!(w.err("tasks", json!({"action": "update", "id": id, "status": "done", "snooze": "1h"})).contains("nothing to snooze"));
+        assert!(w.err("tasks", json!({"action": "add", "title": "New", "snooze": "1h"})).contains("doesn't apply"));
+    }
+
+    #[test]
+    fn a_snooze_outlasts_the_automatic_reminder_worked_out_later() {
+        let w = tests_support::World::new("snooze");
+        let mut st = w.window();
+        let run = super::super::bridge::run_in_app;
+        run(&mut st, "tasks", &json!({"action": "add", "title": "Essay", "due": "2099-01-02 10:00"})).unwrap();
+        let id = st.store.tasks[0].id;
+        st.reminder_alerts.push(id);
+        run(&mut st, "tasks", &json!({"action": "update", "id": id, "snooze": "2h"})).unwrap();
+        let until = st.store.tasks[0].snoozed_until;
+        assert!(until.is_some() && st.reminder_alerts.is_empty());
+        crate::reminders::tick(&mut st);
+        assert_eq!(st.store.tasks[0].snoozed_until, until);
+    }
+
+    #[test]
+    fn tasks_are_listed_in_the_order_asked_for() {
+        let mut w = World::new("sorted");
+        for (title, due) in [("B", "2026-12-12"), ("A", "2026-12-11"), ("C", "2026-12-10")] {
+            w.ok("tasks", json!({"action": "add", "title": title, "due": due, "list": "Inbox"}));
+        }
+        let mut titles = |sort: &str| -> String {
+            let listed = w.ok("tasks", json!({"action": "list", "list": "Inbox", "sort": sort}));
+            listed.lines().skip(1).map(|l| l.split(' ').nth(1).unwrap().to_owned()).collect()
+        };
+        assert_eq!([titles(""), titles("due"), titles("manual"), titles("title")], ["CAB", "CAB", "BAC", "ABC"]);
+        assert!(w.err("tasks", json!({"action": "list", "sort": "color"})).contains("manual, due"));
     }
 }

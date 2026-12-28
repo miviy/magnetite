@@ -8,10 +8,12 @@
 
 pub mod access;
 pub mod activity;
+mod archive;
 mod manage;
 pub mod bridge;
 mod draw;
 mod redraw;
+mod focus;
 mod help;
 mod history;
 mod organize;

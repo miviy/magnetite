@@ -617,10 +617,13 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     assert!(window.labels.iter().any(|(l, _)| l.starts_with("Off: no assistant can connect")));
     window.click_switch("Delete tasks");
     assert!(!window.st.settings.mcp.tasks_delete);
+    window.scroll_back_to("AI assistants (MCP)");
+    window.finish_transition();
     window.click_switch("Allow assistants");
     assert!(window.st.settings.mcp.enabled);
     window.click_switch("Delete tasks");
     assert!(window.st.settings.mcp.tasks_delete);
+    window.scroll_back_to("Custom");
     window.click_label("Custom");
     window.click_label("Look only");
     assert!(!window.st.settings.mcp.notes_add && window.st.settings.mcp.notes_read);
@@ -656,7 +659,7 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     // The page keeps its scroll position: back to the top.
     window.frame(vec![
         Event::PointerMoved(Pos2::ZERO + window.size * 0.55),
-        Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 4000.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE },
+        Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 9000.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE },
     ]);
     window.settle();
     window.click_switch("Allow assistants");

@@ -23,6 +23,7 @@ pub fn handles(tool: &str, args: &Value) -> bool {
     let given = |field: &str| args.get(field).is_some_and(|v| !v.is_null());
     match args.get("action").and_then(Value::as_str) {
         Some("links" | "move" | "delete" | "organize") => tool == "notes",
+        Some("archive" | "focus") => tool != "notes",
         Some("history") => tool != "notes" || !given("path"),
         Some("restore") => tool != "notes" || given("trash"),
         _ => false,
@@ -35,7 +36,11 @@ pub fn call(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // Whichever way the call came, as in tools::call.
     access::check(&st.settings.mcp, tool, args).map_err(|r| r.message())?;
     st.toast_log = Some(Vec::new());
-    let outcome = if tool == "notes" { notes(st, args) } else { super::history::call(st, tool, args) };
+    let outcome = if tool == "notes" { notes(st, args) } else if super::archive::handles(args) {
+        super::archive::call(st, tool, args)
+    } else if args.get("action").and_then(Value::as_str) == Some("focus") {
+        super::focus::call(st, args)
+    } else { super::history::call(st, tool, args) };
     with_said(st, outcome)
 }
 

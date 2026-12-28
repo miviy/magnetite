@@ -8,9 +8,9 @@
 use serde_json::Value;
 
 use super::access::{self, Perm};
-use super::tools::{clears, Args, Cx, Outcome};
+use super::tools::{self, clears, Args, Cx, Outcome};
 use crate::quickadd::name_eq;
-use crate::model::{self, At, Id, LIST_COLORS};
+use crate::model::{self, At, Id, SortBy, LIST_COLORS};
 use crate::views::tags::COLOR_NAMES;
 
 pub(super) fn allow(cx: &Cx, perm: Perm) -> Result<(), String> {
@@ -30,7 +30,7 @@ fn color(text: &str) -> Result<[u8; 3], String> {
 
 /// The one of `all` with that name (compared as the other actions and quick
 /// add do), or none; several are an error.
-fn named<'a>(all: impl Iterator<Item = (Id, &'a str)>, name: &str, what: &str) -> Result<Option<Id>, String> {
+pub(super) fn named<'a>(all: impl Iterator<Item = (Id, &'a str)>, name: &str, what: &str) -> Result<Option<Id>, String> {
     let found: Vec<Id> = all.filter(|(_, n)| name_eq(n, name)).map(|(id, _)| id).collect();
     match found[..] {
         [] => Ok(None),
@@ -52,7 +52,7 @@ fn missing(what: &str, name: &str) -> String {
 /// Whether the call removes what it names, and nothing else.
 fn removes(a: &Args) -> Result<bool, String> {
     let on = a.bool("remove")? == Some(true);
-    let others = on && (a.str("rename")?.is_some() || a.str("color")?.is_some() || a.bool("visible")?.is_some() || (a.str("list")?.is_some() && a.str("group")?.is_some()));
+    let others = on && (a.str("rename")?.is_some() || a.str("color")?.is_some() || a.bool("visible")?.is_some() || a.str("sort")?.is_some() || a.names("order")?.is_some() || (a.str("list")?.is_some() && a.str("group")?.is_some()));
     if others { Err("remove goes alone with what is to be removed".into()) } else { Ok(on) }
 }
 
@@ -68,6 +68,9 @@ pub(super) fn tags_changed(args: &Value) -> Vec<(String, Option<String>)> {
 }
 
 pub fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
+    if a.str("sort")?.is_some() && a.str("list")?.is_none() {
+        return Err("sort goes with list".into());
+    }
     let mut given = Vec::new();
     for field in ["list", "group", "tag"] {
         if a.str(field)?.is_some() {
@@ -75,12 +78,150 @@ pub fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
         }
     }
     removes(a)?;
+    if a.names("order")?.is_some() {
+        return in_order(cx, a);
+    }
+    if a.names("after")?.is_some() {
+        return Err("after goes with order".into());
+    }
     match given[..] {
         ["tag"] => tag(cx, a),
         ["group"] => group(cx, a),
         ["list"] | ["list", "group"] => list(cx, a),
         _ => Err("Name a list (with group for where it goes), a group of lists or a tag".into()),
     }
+}
+
+/// `now` with `first` moved to the start of it, or behind `after`, in the
+/// order given.
+fn arranged<T: PartialEq + Clone>(now: Vec<T>, first: Vec<T>, after: Option<T>) -> Result<Vec<T>, String> {
+    if first.is_empty() {
+        return Err("order can't be empty".into());
+    }
+    if first.iter().enumerate().any(|(i, x)| first[..i].contains(x)) || after.as_ref().is_some_and(|a| first.contains(a)) {
+        return Err("order names something twice".into());
+    }
+    let mut seq: Vec<T> = now.into_iter().filter(|x| !first.contains(x)).collect();
+    let at = after.map_or(0, |a| seq.iter().position(|x| *x == a).map_or(seq.len(), |i| i + 1));
+    seq.splice(at..at, first);
+    Ok(seq)
+}
+
+/// What `order` and `after` name, each looked up by `find`.
+fn to_arrange<T>(a: &Args, mut find: impl FnMut(&str) -> Result<T, String>) -> Result<(Vec<T>, Option<T>), String> {
+    let first = a.names("order")?.unwrap_or_default().iter().map(|n| find(n)).collect::<Result<_, _>>()?;
+    let after = match a.names("after")?.as_deref() {
+        None => None,
+        Some([one]) => Some(find(one)?),
+        Some(_) => return Err("after takes one name or id".into()),
+    };
+    Ok((first, after))
+}
+
+/// Put tasks of a list, its folders, lists, groups or tags in order: those
+/// named come first (or behind `after`), the others follow as they were.
+fn in_order(cx: &mut Cx, a: &Args) -> Outcome {
+    for other in ["tag", "folder", "rename", "color"] {
+        if a.str(other)?.is_some() {
+            return Err(format!("order doesn't go with {other}"));
+        }
+    }
+    allow(cx, Perm::TasksChange)?;
+    let names = a.names("order")?.unwrap_or_default();
+    if let Some(list) = a.str("list")? {
+        if a.str("group")?.is_some() {
+            return Err("order goes with a list (its tasks or folders) or a group (its lists), not both".into());
+        }
+        let place = tools::find_place(cx.store, a, None)?.ok_or("list can't be empty")?;
+        let l = cx.store.list(place.list).ok_or_else(|| missing("list", list))?;
+        let (id, name) = (l.id, l.name.clone());
+        let task = |n: &str| n.trim_start_matches('#').parse::<Id>().ok();
+        if names.iter().all(|n| task(n).is_some()) {
+            let (first, after) = to_arrange(a, |n| {
+                let t = task(n).ok_or_else(|| format!("No task {n}"))?;
+                match cx.store.task(t) {
+                    Some(found) if found.list == id => Ok(t),
+                    Some(_) => Err(format!("#{t} isn't in the list {name}")),
+                    None => Err(tools::no_task(t)),
+                }
+            })?;
+            let seq = arranged(cx.store.in_order(id), first, after)?;
+            cx.store.set_order(&seq);
+            let mut done = format!("Put {} of {name} in order", if names.len() == 1 { "a task".to_owned() } else { format!("{} tasks", names.len()) });
+            done.push_str(&sorted(cx, a, id)?);
+            return Ok(done);
+        }
+        if a.str("sort")?.is_some() {
+            return Err("sort is for the tasks of a list; order had folders".into());
+        }
+        let l = cx.store.list(id).ok_or_else(|| missing("list", list))?;
+        let find = |n: &str| {
+            let (what, n) = (format!("folder in {name}, or task id,"), n.strip_prefix(&format!("{name}/")).unwrap_or(n));
+            named(l.folders.iter().map(|f| (f.id, f.name.as_str())), n, "folders")?.ok_or_else(|| missing(&what, n))
+        };
+        let (first, after) = to_arrange(a, find)?;
+        for f in arranged(l.folders.iter().map(|f| f.id).collect(), first, after)? {
+            cx.store.place_task_folder(id, f, At::End);
+        }
+        return Ok(format!("Put the folders of {name} in order"));
+    }
+    if a.str("sort")?.is_some() {
+        return Err("sort goes with list".into());
+    }
+    if names.iter().any(|n| n.starts_with('#')) {
+        let tags = cx.store.tags_sorted();
+        let (first, after) = to_arrange(a, |n| {
+            let n = n.trim_start_matches('#');
+            tags.iter().find(|t| model::tag_eq(t, n)).cloned().ok_or_else(|| missing("tag", n))
+        })?;
+        for t in arranged(tags.clone(), first, after)? {
+            cx.store.place_tag(&t, At::End);
+        }
+        return Ok("Put the tags in order".into());
+    }
+    let groups = |cx: &Cx, n: &str| named(cx.store.folders.iter().map(|f| (f.id, f.name.as_str())), n, "groups");
+    let into = match a.str("group")? {
+        Some(g) if clears(g) => None,
+        Some(g) => Some(groups(cx, g)?.ok_or_else(|| missing("group", g))?),
+        None => {
+            let (first, after) = to_arrange(a, |n| {
+                groups(cx, n)?.ok_or_else(|| format!("{}. To order lists, give group too, \"\" for those in none; for tasks or folders, their list", missing("group", n)))
+            })?;
+            for f in arranged(cx.store.folders_sorted().iter().map(|f| f.id).collect(), first, after)? {
+                cx.store.place_folder(f, At::End);
+            }
+            return Ok("Put the groups in order".into());
+        }
+    };
+    let place = into.and_then(|g| cx.store.folder(g)).map_or_else(|| "outside groups".to_owned(), |f| format!("in {}", f.name));
+    let here: Vec<(Id, String)> = cx.store.lists_in(into).iter().map(|l| (l.id, l.name.clone())).collect();
+    let find = |n: &str| named(here.iter().map(|(id, n)| (*id, n.as_str())), n, "lists")?.ok_or_else(|| missing(&format!("list {place} called"), n));
+    let (first, after) = to_arrange(a, find)?;
+    for l in arranged(here.iter().map(|(id, _)| *id).collect(), first, after)? {
+        cx.store.place_list(l, into, At::End);
+    }
+    Ok(format!("Put the lists {place} in order"))
+}
+
+/// Set how the list sorts its tasks, if `sort` says so, and what to know
+/// about an order it doesn't show.
+fn sorted(cx: &mut Cx, a: &Args, list: Id) -> Result<String, String> {
+    let sort = a.str("sort")?.map(tools::sort_by).transpose()?;
+    let everywhere = cx.settings.sort;
+    let Some(l) = cx.store.list(list) else { return Ok(String::new()) };
+    if let Some(sort) = sort {
+        if l.own.sort != sort {
+            if let Some(l) = cx.store.list_mut(list) {
+                l.own.sort = sort;
+            }
+        }
+        let name = |s: SortBy| s.label().to_lowercase();
+        return Ok(sort.map_or_else(|| format!("; it is sorted by {} again, as everywhere", name(everywhere)), |s| format!("; it is sorted by {}", name(s))));
+    }
+    Ok(match l.own.sort.unwrap_or(everywhere) {
+        SortBy::Manual => String::new(),
+        s => format!(". The user sees it sorted by {}; sort=manual shows this order", s.label().to_lowercase()),
+    })
 }
 
 fn tag(cx: &mut Cx, a: &Args) -> Outcome {
@@ -231,7 +372,8 @@ fn list(cx: &mut Cx, a: &Args) -> Outcome {
             let n = cx.store.delete_list(id);
             return Ok(format!("Deleted the list {name} with {n} tasks; it is in the trash"));
         }
-        if !made && (rename.is_some() || paint.is_some() || group.is_some()) {
+        let sort = a.str("sort")?.is_some();
+        if !made && (rename.is_some() || paint.is_some() || group.is_some() || sort) {
             allow(cx, Perm::TasksChange)?;
         }
         if let Some(to) = rename {
@@ -254,8 +396,15 @@ fn list(cx: &mut Cx, a: &Args) -> Outcome {
         if let Some(group) = group {
             done.push(put_in(cx, id, &name, &group)?);
         }
+        if sort {
+            let how = sorted(cx, a, id)?;
+            done.push(format!("Changed how {name} is sorted{}", how.replacen("; it is", ": it is", 1)));
+        }
         return Ok(if done.is_empty() { format!("The list {name} is there already") } else { done.join("; ") });
     };
+    if a.str("sort")?.is_some() {
+        return Err("sort is for a whole list".into());
+    }
     if paint.is_some() || given_group {
         return Err("A folder of a list has no color or group; name the list alone for those".into());
     }
@@ -290,6 +439,23 @@ fn list(cx: &mut Cx, a: &Args) -> Outcome {
 }
 
 pub fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
+    if a.names("order")?.is_some() {
+        if a.str("calendar")?.is_some() || a.str("rename")?.is_some() || a.str("color")?.is_some() || a.bool("visible")?.is_some() || removes(a)? {
+            return Err("order goes alone, with after".into());
+        }
+        allow(cx, Perm::CalendarChange)?;
+        let find = |n: &str| named(cx.events.calendars.iter().map(|c| (c.id, c.name.as_str())), n, "calendars")?.ok_or_else(|| missing("calendar", n));
+        let (first, after) = to_arrange(a, find)?;
+        // Subscribed ones come after the user's own, whatever is asked.
+        let seq = arranged(cx.events.calendars_sorted().iter().map(|c| c.id).collect(), first, after)?;
+        for c in seq {
+            cx.events.place_calendar(c, At::End);
+        }
+        return Ok("Put the calendars in order (subscribed ones stay after the user's own)".into());
+    }
+    if a.names("after")?.is_some() {
+        return Err("after goes with order".into());
+    }
     let mut name = new_name(a, "calendar")?.ok_or("calendar is required")?;
     let by_name = |cx: &Cx, name: &str| named(cx.events.calendars.iter().map(|c| (c.id, c.name.as_str())), name, "calendars");
     let found = by_name(cx, &name)?;
@@ -570,5 +736,81 @@ mod tests {
         w.0.settings.mcp.tasks_add = false;
         assert!(w.call("tasks", json!({"list": "Another"})).is_err());
         assert!(help::of("tasks").contains("organize"));
+    }
+
+    #[test]
+    fn everything_the_sidebar_shows_can_be_put_in_order() {
+        let mut w = World::new("order");
+        for list in ["Uni/Maths", "Uni/Physics", "Uni/History"] {
+            let (group, name) = list.split_once('/').unwrap();
+            w.ok("tasks", json!({"list": name, "group": group}));
+        }
+        w.ok("tasks", json!({"group": "Home"}));
+        for folder in ["Tests", "Labs", "Reading"] {
+            w.ok("tasks", json!({"list": "Maths", "folder": folder}));
+        }
+        let maths = w.list("Maths").id;
+        let mut ids = Vec::new();
+        for (i, title) in ["One", "Two", "Three", "Four"].into_iter().enumerate() {
+            let mut t = model::Task::new(0, maths, title.to_owned());
+            t.tags = vec![["exam", "lab", "quiz", "essay"][i].to_owned()];
+            ids.push(w.0.store.insert_task(t));
+        }
+        let order = |w: &World| w.0.store.in_order(maths);
+
+        // Tasks: those named first, the rest as they were; or behind one.
+        assert_eq!(w.ok("tasks", json!({"list": "Maths", "order": [ids[2], format!("#{}", ids[1])]})), "Put 2 tasks of Maths in order");
+        assert_eq!(order(&w), [ids[2], ids[1], ids[0], ids[3]]);
+        w.ok("tasks", json!({"list": "Maths", "order": [ids[2]], "after": ids[3]}));
+        assert_eq!(order(&w), [ids[1], ids[0], ids[3], ids[2]]);
+        // The list may show another order, which the call can change too.
+        w.0.settings.sort = SortBy::Due;
+        assert!(w.ok("tasks", json!({"list": "Maths", "order": [ids[0]]})).contains("sorted by due date"));
+        assert!(w.ok("tasks", json!({"list": "Maths", "order": [ids[0]], "sort": "manual"})).ends_with("it is sorted by manual"));
+        assert_eq!(w.list("Maths").own.sort, Some(SortBy::Manual));
+        w.ok("tasks", json!({"list": "Maths", "sort": ""}));
+        assert_eq!(w.list("Maths").own.sort, None);
+
+        w.ok("tasks", json!({"list": "Maths", "order": ["Labs"], "after": "Reading"}));
+        assert_eq!(w.list("Maths").folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Tests", "Reading", "Labs"]);
+        w.ok("tasks", json!({"group": "Uni", "order": ["History", "Maths"]}));
+        let uni = w.list("Maths").folder;
+        assert_eq!(w.0.store.lists_in(uni).iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["History", "Maths", "Physics"]);
+        w.ok("tasks", json!({"order": "Home"}));
+        assert_eq!(w.0.store.folders_sorted()[0].name, "Home");
+        w.ok("tasks", json!({"order": ["#quiz", "#Exam"]}));
+        assert_eq!(w.0.store.tags_sorted(), ["quiz", "exam", "essay", "lab"]);
+        assert!(w.0.toasts.iter().any(|t| t.text.starts_with("Assistant: Put the tags in order")));
+
+        for (args, why) in [
+            (json!({"list": "Maths", "order": [ids[0], ids[0]]}), "twice"),
+            (json!({"list": "Maths", "order": [ids[0]], "after": ids[0]}), "twice"),
+            (json!({"list": "Physics", "order": [ids[0]]}), "isn't in the list Physics"),
+            (json!({"list": "Maths", "order": [999_999]}), "No task #999999"),
+            (json!({"list": "Maths", "order": ["Nope"]}), "No folder in Maths"),
+            (json!({"list": "Maths", "order": []}), "can't be empty"),
+            (json!({"group": "Uni", "order": ["Inbox"]}), "in Uni"),
+            (json!({"order": ["Physics"]}), "To order lists, give group too"),
+            (json!({"order": ["#nope"]}), "No tag"),
+            (json!({"list": "Maths", "order": [ids[0]], "rename": "X"}), "doesn't go with rename"),
+            (json!({"list": "Maths", "order": [ids[0]], "remove": true}), "remove goes alone"),
+            (json!({"list": "Maths", "after": ids[0]}), "after goes with order"),
+            (json!({"group": "Uni", "sort": "due"}), "sort goes with list"),
+        ] {
+            let e = w.call("tasks", args.clone()).unwrap_err();
+            assert!(e.contains(why), "{args}: {e}");
+        }
+        w.0.settings.mcp.tasks_change = false;
+        assert!(w.call("tasks", json!({"order": ["Home"]})).unwrap_err().contains("changing tasks"));
+
+        for name in ["School", "Family"] {
+            w.ok("calendar", json!({"calendar": name}));
+        }
+        w.ok("calendar", json!({"order": ["Family", "School"]}));
+        let names: Vec<&str> = w.0.events.calendars_sorted().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(&names[..2], ["Family", "School"]);
+        assert!(w.call("calendar", json!({"calendar": "School", "order": ["Family"]})).unwrap_err().contains("order goes alone"));
+        w.0.settings.mcp.calendar_change = false;
+        assert!(w.call("calendar", json!({"order": ["School"]})).unwrap_err().contains("changing events"));
     }
 }
