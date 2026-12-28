@@ -254,13 +254,16 @@ fn theme_choice(ui: &mut Ui, s: &mut Settings, dark: bool) {
         let menu = super::controls::combo_box(ui, (label, width.round() as u32))
             .width(width).selected_text(title).truncate().show_ui(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                // Draw every option, also after the one clicked: the menu
+                // opens next time at the height it had when it closed.
+                let mut picked = None;
                 for t in THEMES.iter().filter(|t| t.dark == dark) {
                     if theme_option(ui, t, &theme::resolve(s, t), t.id == chosen.id).clicked() {
                         ui.close();
-                        return Some(t.id);
+                        picked = Some(t.id);
                     }
                 }
-                None
+                picked
             });
         let at = menu.response.rect.left_center() + egui::vec2(46.0, 0.0);
         let preview = egui::Rect::from_center_size(at, egui::vec2(72.0, 42.0));
