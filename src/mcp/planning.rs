@@ -16,7 +16,7 @@ pub fn set(cx: &mut Cx, a: &Args, id: Id) -> Result<(), String> {
     if let Some(problem) = &cx.plan_problem {
         return Err(problem.clone());
     }
-    let to = if clears(text) { None } else { Some(when(text, cx)?.0) };
+    let to = if clears(text) { None } else { Some(only_day(text, cx)?) };
     let t = cx.store.task(id).ok_or("The task vanished")?;
     let Some(to) = to else {
         cx.plan.unplan_task(t);
@@ -39,9 +39,14 @@ pub fn list(cx: &Cx, text: &str, limit: usize, offset: usize) -> Outcome {
         return Err(problem.clone());
     }
     let (from, to) = match text.split_once("..") {
-        Some((from, to)) => (when(from, cx)?.0, when(to, cx)?.0),
+        Some((from, to)) => {
+            let (first, last) = (only_day(from, cx)?, only_day(to, cx)?);
+            // On a Wednesday, "mon..fri" is this week's, not next Monday's.
+            let named = !from.contains(|c: char| c.is_ascii_digit());
+            (if last < first && named && last + Duration::days(7) > first { first - Duration::days(7) } else { first }, last)
+        }
         None => {
-            let one = when(text, cx)?.0;
+            let one = only_day(text, cx)?;
             (one, one)
         }
     };
@@ -67,6 +72,14 @@ pub fn list(cx: &Cx, text: &str, limit: usize, offset: usize) -> Outcome {
         return Ok(format!("Nothing planned {}{}\n", day(from), if to > from { format!(" to {}", day(to)) } else { String::new() }));
     }
     Ok(page(rows.len(), offset, "planned tasks", rows.into_iter().skip(offset).take(limit)))
+}
+
+/// A day, and an error for a time, which the plan can't keep.
+fn only_day(text: &str, cx: &Cx) -> Result<NaiveDate, String> {
+    match when(text, cx)? {
+        (d, None) => Ok(d),
+        _ => Err("plan takes a day, without a time; for a fixed time add an event to the calendar".into()),
+    }
 }
 
 /// The gaps of `minutes` or more between events, day by day.
@@ -116,6 +129,9 @@ pub fn free(cx: &Cx, a: &Args) -> Outcome {
                 all_day.push(e.title.as_str());
                 continue;
             }
+            if e.duration().is_zero() {
+                continue; // A mark, which takes no time.
+            }
             // In order of their starts, so nothing before `at` is free.
             gap(at, (*start).min(end));
             at = at.max(stop);
@@ -131,7 +147,15 @@ pub fn free(cx: &Cx, a: &Args) -> Outcome {
         }
         out.push('\n');
     }
+    if cx.settings.mcp.tasks_read {
+        out.push_str(&unread(cx));
+    }
     Ok(out)
+}
+
+/// A line for an answer that would have shown what is planned.
+pub fn unread(cx: &Cx) -> String {
+    cx.plan_problem.as_ref().map_or(String::new(), |why| format!("(What is planned isn't shown: {why})\n"))
 }
 
 /// What is planned on `d` and still open, which takes some of that time.

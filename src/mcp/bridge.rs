@@ -750,7 +750,9 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Answer, R
 /// can't be read is reported and left exactly as it is (the window moves
 /// such a file aside when it opens; a call shouldn't).
 fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> Outcome {
-    if storage::recovery::pending(root, tool) {
+    // Free time also counts what is planned.
+    let reads = if tool == "calendar" && action(args) == "free" { "agenda" } else { tool };
+    if storage::recovery::pending(root, reads) {
         return Err("Open Magnetite to finish an interrupted save before using assistants.".into());
     }
     let storage = Storage::new(root.to_path_buf());
@@ -799,7 +801,9 @@ fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> O
         storage.save_tasks(&mut store).map_err(|e| format!("Couldn't save tasks: {e}"))?;
     }
     // After the tasks it points to.
-    storage.save_plan(&mut plan).map_err(|e| format!("The tasks are saved, but the plan couldn't be: {e}"))?;
+    if let (Err(e), Ok(text)) = (storage.save_plan(&mut plan), outcome.as_mut()) {
+        text.push_str(&format!("\nThe tasks are saved, but the plan couldn't be ({e}). Don't repeat the change; set plan again later."));
+    }
     if let Some(log) = event_log.as_mut().filter(|_| events.dirty) {
         warning = keep_versions(log, &events);
         storage.save_events(&mut events).map_err(|e| format!("Couldn't save the calendar: {e}"))?;
