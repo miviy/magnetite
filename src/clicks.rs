@@ -68,10 +68,12 @@ impl Clicks {
         self.0.extend(events.into_iter().map(|e| (input.time, e)));
         let end = self.0.iter().position(|(_, e)| matches!(e, Event::PointerButton { .. })).unwrap_or(self.0.len());
         input.events = paste.into_iter().chain(self.0.drain(..end).map(|(_, e)| e)).collect();
-        if let Some(&(time, _)) = self.0.first() {
+        if let Some(&(time, Event::PointerButton { modifiers, .. })) = self.0.first() {
             // Time stands still until the press takes place, when it came:
             // it never goes back, and clicks stay as far apart as they were.
-            input.time = time;
+            // Keys let go of since are held until then too, which tells how
+            // a paste was made.
+            (input.time, input.modifiers) = (time, modifiers);
         }
         ctx.request_repaint();
     }
@@ -226,6 +228,13 @@ mod tests {
         assert_eq!(frame(3.0, vec![text("c")], None), (vec![press(20.0)], 1.0, Some((20.0, false))));
         assert_eq!(frame(4.0, vec![], None), (vec![text("b"), release(20.0)], 1.0, None));
         assert_eq!(frame(5.0, vec![], None), (vec![paste(), text("c")], 5.0, None));
+        // What came before a press has the keys held then.
+        let pos = pos2(20.0, 50.0);
+        let shifted = Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT };
+        let up = Event::Key { key: Key::ShiftLeft, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
+        let mut input = RawInput { events: vec![paste(), shifted, up], ..Default::default() };
+        Clicks::default().prepare(&ctx, &mut input, |_, _| Some(false));
+        assert_eq!((input.events, input.modifiers), (vec![paste()], Modifiers::SHIFT));
         // Two clicks held back together are as far apart as they were made.
         assert_eq!(frame(6.0, vec![press(20.0)], Some(false)), (vec![], 6.0, Some((20.0, false))));
         assert_eq!(frame(6.1, vec![release(20.0)], Some(false)), (vec![], 6.0, Some((20.0, false))));
