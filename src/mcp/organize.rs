@@ -133,6 +133,9 @@ fn in_order(cx: &mut Cx, a: &Args) -> Outcome {
             return Err("order goes with a list (its tasks or folders) or a group (its lists), not both".into());
         }
         let place = tools::find_place(cx.store, a, None)?.ok_or("list can't be empty")?;
+        if place.folder.is_some() {
+            return Err("The tasks of a folder have the order of their list: give the list alone".into());
+        }
         let l = cx.store.list(place.list).ok_or_else(|| missing("list", list))?;
         let (id, name) = (l.id, l.name.clone());
         let task = |n: &str| n.trim_start_matches('#').parse::<Id>().ok();
@@ -789,6 +792,7 @@ mod tests {
             (json!({"list": "Maths", "order": [999_999]}), "No task #999999"),
             (json!({"list": "Maths", "order": ["Nope"]}), "No folder in Maths"),
             (json!({"list": "Maths", "order": []}), "can't be empty"),
+            (json!({"list": "Maths/Labs", "order": [ids[0]], "sort": "manual"}), "give the list alone"),
             (json!({"group": "Uni", "order": ["Inbox"]}), "in Uni"),
             (json!({"order": ["Physics"]}), "To order lists, give group too"),
             (json!({"order": ["#nope"]}), "No tag"),

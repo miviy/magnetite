@@ -218,8 +218,10 @@ impl Pomodoro {
     /// Count sessions of `len` that the timer didn't time today, or with a
     /// negative number take some back.
     pub fn log(&mut self, sessions: i32, len: Duration) {
-        self.sessions_today = self.sessions_today.saturating_add_signed(sessions);
-        let secs = len.as_secs().saturating_mul(sessions.unsigned_abs().into());
+        let before = self.sessions_today;
+        self.sessions_today = before.saturating_add_signed(sessions);
+        // No more time than of the sessions that were there to take back.
+        let secs = len.as_secs().saturating_mul(self.sessions_today.abs_diff(before).into());
         self.focus_secs_today = if sessions < 0 { self.focus_secs_today.saturating_sub(secs) } else { self.focus_secs_today.saturating_add(secs) };
     }
 
@@ -401,6 +403,17 @@ pub fn tick(st: &mut AppState) -> Option<Duration> {
         return Some(Duration::ZERO);
     }
     st.pomodoro.next_repaint(now, st.settings.pomodoro_show_seconds)
+}
+
+/// End a phase that ran out since the last tick, before something else is
+/// done with the timer. Says whether one did.
+pub fn settle(st: &mut AppState, now: SystemTime) -> bool {
+    let ended = st.pomodoro.advance(now, &st.settings);
+    let any = ended.is_some();
+    if let Some(ev) = ended {
+        handle_event(st, ev);
+    }
+    any
 }
 
 fn handle_event(st: &mut AppState, ev: Event) {
@@ -791,6 +804,13 @@ mod tests {
         assert_eq!(p.remaining(t0 + mins(100)), mins(20));
         assert_eq!(p.advance(t0 + mins(119), &s), None);
         assert!(matches!(p.advance(t0 + mins(120), &s), Some(Event::WorkDone { .. })));
+    }
+
+    #[test]
+    fn taking_back_more_sessions_than_there_were_keeps_the_other_time() {
+        let mut p = Pomodoro { sessions_today: 1, focus_secs_today: 35 * 60, ..Default::default() };
+        p.log(-2, Duration::from_secs(25 * 60));
+        assert_eq!((p.sessions_today, p.focus_secs_today), (0, 10 * 60));
     }
 
     #[test]

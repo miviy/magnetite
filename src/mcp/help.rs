@@ -42,7 +42,7 @@ order alone takes groups, or tags written "#exam". With list, sort is how the us
 title, created, "" = as everywhere. Only manual shows the order.
 
 archive puts things away without deleting them: id, a list with all in it, or show=done for finished tasks (of a list,
-if given). history with archived=true lists the archive (query narrows it); restore takes archived="..." from there.
+if given). Lists and tasks are saved one after the other: should that fail between them, the answer says how many moved. history with archived=true lists the archive (query narrows it); restore takes archived="..." from there.
 
 focus is the focus timer in Magnetite's window. Without timer it says how it stands. timer is start (id for a task,
 minutes for another length than usual), pause, resume, skip (to the break, or past it) or stop. timer=log adds sessions done
