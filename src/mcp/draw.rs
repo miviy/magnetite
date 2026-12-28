@@ -38,11 +38,15 @@ const MAX_FREE: usize = 2_000;
 const MAX_POINTS: usize = 50_000;
 /// Most places arrows are led around shapes through.
 const MAX_BENDS: usize = 3_000;
+/// Most pixels looked at to paint a drawing.
+const MAX_WORK: f32 = 1.5e9;
 /// Around everything.
 const MARGIN: f32 = 24.0;
 /// Between shapes of one layer, and between layers.
 const APART: f32 = 36.0;
 const STEP: f32 = 64.0;
+/// How far an arrow to the same shape goes out.
+const LOOP: f32 = 26.0;
 const FONT: f32 = 16.0;
 const SMALL_FONT: f32 = 14.0;
 /// A label is broken into lines about this wide.
@@ -112,7 +116,13 @@ pub fn draw(text: &str, settings: &Settings) -> Result<Drawn, String> {
     let paper = Paper { color: plan.paper.or_else(|| Rgba::parse(&settings.drawing.paper)).unwrap_or(Rgba::WHITE), pattern: plan.pattern };
     let mut drawing = lay_out(&plan, paper, &mut letters)?;
     letters.measure_all(&mut drawing);
-    let mut layer = Layer::new(drawing.size, scale_for(drawing.size, session::sharpness(&settings.drawing), usize::MAX));
+    let scale = scale_for(drawing.size, session::sharpness(&settings.drawing), usize::MAX);
+    // Painting an item takes as long as the rectangle around it is large.
+    let work: f32 = drawing.items.iter().map(|i| i.bounds().intersect(drawing.canvas()).area().max(0.0) * scale * scale).sum();
+    if work > MAX_WORK {
+        return Err("There are too many long lines in it. Draw fewer, or split it up".into());
+    }
+    let mut layer = Layer::new(drawing.size, scale);
     layer.draw_all(&drawing, &mut letters, None);
     let png = session::encode(&drawing, &layer, false).map_err(|e| format!("The picture couldn't be made: {e}"))?;
     Ok(Drawn { png, title: plan.title })
@@ -265,7 +275,12 @@ impl Plan {
             if self.arrows.len() == MAX_ARROWS {
                 return Err(format!("at most {MAX_ARROWS} arrows fit"));
             }
-            self.arrows.push(Arrow { from, to, heads: *heads, label: String::new(), look: Look::default() });
+            if from == to && self.arrows.iter().any(|a| a.from == from && a.to == from) {
+                return Err("a shape has one arrow to itself: put both labels on it".into());
+            }
+            // `a <- b` is laid out as what it means, b -> a.
+            let (start, end, heads) = if *heads == [true, false] { (to, from, [false, true]) } else { (from, to, *heads) };
+            self.arrows.push(Arrow { from: start, to: end, heads, label: String::new(), look: Look::default() });
             // Each part of a chain may have a label of its own.
             rest = more;
             if let [Token::Quoted(label), more @ ..] = more {
@@ -449,9 +464,7 @@ fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, 
         labels.push(label);
     }
     let marks: Vec<Label> = plan.arrows.iter().map(|a| Label::new(&a.label, a.look.font.unwrap_or(SMALL_FONT), WRAP, letters)).collect();
-    let both: HashSet<(usize, usize)> = plan.arrows.iter().map(|a| (a.from, a.to)).collect();
-    let ways = place(plan, &mut boxes, &marks, &both);
-    let mut same: HashMap<(usize, usize), usize> = HashMap::new();
+    let ways = place(plan, &mut boxes, &marks);
 
     let (mut back, mut front) = (Vec::new(), Vec::new());
     let line = |from: Pos2, to: Pos2, heads: [bool; 2], look: &Look| Item {
@@ -461,14 +474,14 @@ fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, 
         dash: look.dash,
         fill: None,
     };
-    for ((arrow, way), mark) in plan.arrows.iter().zip(&ways).zip(&marks) {
+    for ((arrow, (way, spot)), mark) in plan.arrows.iter().zip(&ways).zip(&marks) {
         let outline = |i: usize| plan.nodes[i].form.unwrap_or(Form::Rect).outline(boxes[i].expand(3.0));
         let mut way = way.clone();
         if arrow.from == arrow.to {
             // A loop at a side that no layer is on.
             let r = boxes[arrow.from].expand(3.0);
             let (c, half) = (r.center(), (r.size().min_elem() / 4.0).min(14.0));
-            let (out, along) = if plan.right { (vec2(0.0, -r.height() / 2.0 - 26.0), vec2(half, 0.0)) } else { (vec2(r.width() / 2.0 + 26.0, 0.0), vec2(0.0, half)) };
+            let (out, along) = if plan.right { (vec2(0.0, -r.height() / 2.0 - LOOP), vec2(half, 0.0)) } else { (vec2(r.width() / 2.0 + LOOP, 0.0), vec2(0.0, half)) };
             let edge = |by: Vec2| meet(&outline(arrow.from), c + out + by, c + by);
             way = vec![edge(-along), c + out - along, c + out + along, edge(along)];
         } else {
@@ -481,20 +494,13 @@ fn lay_out(plan: &Plan, paper: Paper, letters: &mut Letters) -> Result<Drawing, 
             back.push(line(pair[0], pair[1], [arrow.heads[0] && i == 0, arrow.heads[1] && i == last], &arrow.look));
         }
         if !arrow.label.is_empty() {
-            let i = last / 2;
-            let middle = if way.len() % 2 == 1 { way[way.len() / 2] } else { way[i] + (way[i + 1] - way[i]) / 2.0 };
-            let nth = same.entry((arrow.from, arrow.to)).or_default();
-            let beside = both.contains(&(arrow.to, arrow.from)) || *nth > 0;
-            let middle = if arrow.from == arrow.to {
-                if plan.right { way[1] + (way[2] - way[1]) / 2.0 - vec2(0.0, mark.room().y / 2.0 + 4.0) } else { pos2(way[1].x + mark.room().x / 2.0 + 6.0, middle.y) }
-            } else if beside && way.len() == 2 {
-                // One nearer to where it comes from, so that the label of the
-                // arrow beside it has room.
-                way[0] + (way[1] - way[0]) * (0.3 + 0.2 * (*nth % 3) as f32)
+            let middle = if arrow.from != arrow.to {
+                *spot
+            } else if plan.right {
+                way[1] + (way[2] - way[1]) / 2.0 - vec2(0.0, mark.room().y / 2.0 + 4.0)
             } else {
-                middle
+                way[1] + (way[2] - way[1]) / 2.0 + vec2(mark.room().x / 2.0 + 6.0, 0.0)
             };
-            *nth += 1;
             if !clear && arrow.from != arrow.to {
                 // The line doesn't run through its label.
                 let shape = Shape::Form(Form::Rect, Rect::from_center_size(middle, mark.room() + vec2(8.0, 2.0)));
@@ -564,8 +570,10 @@ fn meet(outline: &[Pos2], outside: Pos2, inside: Pos2) -> Pos2 {
 }
 
 /// Put the shapes without a place in layers along the arrows, and lead each
-/// arrow from middle to middle, around the layers it passes.
-fn place(plan: &Plan, boxes: &mut [Rect], marks: &[Label], both: &HashSet<(usize, usize)>) -> Vec<Vec<Pos2>> {
+/// arrow from middle to middle, around what it passes. Between two layers is
+/// a row for the labels of arrows, which are kept apart like shapes. Returns
+/// each arrow's way and where the middle of its label goes.
+fn place(plan: &Plan, boxes: &mut [Rect], marks: &[Label]) -> Vec<(Vec<Pos2>, Pos2)> {
     let free: Vec<bool> = plan.nodes.iter().map(|n| n.at.is_none()).collect();
     let n = boxes.len();
     let links: Vec<(usize, usize)> = plan.arrows.iter().map(|a| (a.from, a.to)).collect();
@@ -577,8 +585,8 @@ fn place(plan: &Plan, boxes: &mut [Rect], marks: &[Label], both: &HashSet<(usize
         out[*a].push((*b, i));
     }
     let (mut state, mut backward, mut order) = (vec![0u8; n], vec![false; links.len()], Vec::new());
-    // In a circle, what the text names first comes first.
-    for start in (0..n).filter(|i| free[*i]) {
+    // In a circle, what the first arrow leaves comes first.
+    for start in links.iter().map(|l| l.0).chain(0..n).filter(|i| free[*i]) {
         if state[start] != 0 {
             continue;
         }
@@ -606,31 +614,52 @@ fn place(plan: &Plan, boxes: &mut [Rect], marks: &[Label], both: &HashSet<(usize
     for at in order.iter().rev() {
         for (to, link) in &out[*at] {
             if !backward[*link] {
-                layer[*to] = layer[*to].max(layer[*at] + 1);
+                layer[*to] = layer[*to].max(layer[*at] + 2);
             }
         }
     }
 
-    // One place per shape, and one for each layer an arrow passes through.
+    // One place per shape, and one where an arrow passes a row: every layer
+    // between its ends, and the rows in which any arrow has a label.
     let main = |v: Vec2| if plan.right { v.x } else { v.y };
     let side = |v: Vec2| if plan.right { v.y } else { v.x };
     let layers = (0..n).filter(|i| free[*i]).map(|i| layer[i] + 1).max().unwrap_or(0);
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); layers];
     let mut wide: Vec<f32> = boxes.iter().map(|b| side(b.size())).collect();
+    let mut deep: Vec<f32> = boxes.iter().map(|b| main(b.size())).collect();
+    for ((a, b), mark) in links.iter().zip(marks).filter(|((a, b), _)| a == b) {
+        let label = if mark.lines.is_empty() { Vec2::ZERO } else { mark.room() + Vec2::splat(6.0) };
+        wide[*a] += 2.0 * (LOOP + 4.0 + side(label));
+        deep[*b] = deep[*b].max(main(label));
+    }
     (0..n).filter(|i| free[*i]).for_each(|i| rows[layer[i]].push(i));
+    // The row an arrow's label is in, near its middle.
+    let label_row = |i: usize| {
+        let (a, b) = links[i];
+        let (top, bottom) = (layer[a].min(layer[b]), layer[a].max(layer[b]));
+        (!marks[i].lines.is_empty() && laid(&(a, b))).then_some((top + (bottom - top) / 2) | 1)
+    };
+    let labelled: HashSet<usize> = (0..links.len()).filter_map(label_row).collect();
     let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut through: Vec<Vec<usize>> = vec![Vec::new(); links.len()];
+    let mut spot: Vec<Option<usize>> = vec![None; links.len()];
     for (i, (a, b)) in links.iter().enumerate().filter(|(_, l)| laid(l)) {
         let (top, bottom) = if layer[*a] <= layer[*b] { (*a, *b) } else { (*b, *a) };
         let mut last = top;
-        let bends = layer[bottom].saturating_sub(layer[top] + 1);
-        if wide.len() - n + bends <= MAX_BENDS {
-            for row in &mut rows[layer[top] + 1..layer[top] + 1 + bends] {
+        let passed: Vec<usize> = (layer[top] + 1..layer[bottom]).filter(|r| r % 2 == 0 || labelled.contains(r)).collect();
+        if wide.len() - n + passed.len() <= MAX_BENDS {
+            for r in passed {
                 let bend = wide.len();
-                wide.push(8.0);
+                let own = label_row(i) == Some(r);
+                let room = if own { marks[i].room() + vec2(8.0, 2.0) } else { Vec2::splat(8.0) };
+                if own {
+                    spot[i] = Some(bend);
+                }
+                wide.push(side(room));
+                deep.push(if own { main(room) } else { 0.0 });
                 near.push(vec![last]);
                 near[last].push(bend);
-                row.push(bend);
+                rows[r].push(bend);
                 through[i].push(bend);
                 last = bend;
             }
@@ -690,44 +719,48 @@ fn place(plan: &Plan, boxes: &mut [Rect], marks: &[Label], both: &HashSet<(usize
     let mut at = main(from.to_vec2());
     let mut place = vec![Pos2::ZERO; wide.len()];
     for (r, row) in rows.iter().enumerate() {
-        let deep = row.iter().filter(|i| **i < n).map(|i| main(boxes[*i].size())).fold(0.0, f32::max);
+        let high = row.iter().map(|i| deep[*i]).fold(0.0, f32::max);
         for i in row {
-            let (along, across) = (at + deep / 2.0, side(from.to_vec2()) + across[*i]);
+            let (along, across) = (at + high / 2.0, side(from.to_vec2()) + across[*i]);
             place[*i] = if plan.right { pos2(along, across) } else { pos2(across, along) };
         }
-        // Room for the labels on the way to the next layer.
-        let label = links.iter().zip(marks).filter(|((a, b), _)| free[*a] && free[*b] && a != b && layer[*a].min(layer[*b]) == r);
-        let label = label.map(|((a, b), m)| {
-            let room = if both.contains(&(*b, *a)) { 2.5 } else { 1.0 };
-            if m.lines.is_empty() { 0.0 } else { main(m.room()) * room + 32.0 }
-        });
-        let label = label.fold(0.0, f32::max);
-        at += deep + STEP.max(label);
+        // A label has some of its arrow on both sides.
+        at += high + if labelled.contains(&r) || labelled.contains(&(r + 1)) { STEP / 2.0 } else if r % 2 == 0 { STEP } else { 0.0 };
     }
     for i in (0..n).filter(|i| free[*i]) {
         boxes[i] = Rect::from_center_size(place[i], boxes[i].size());
     }
 
-    let mut same: HashMap<(usize, usize), usize> = HashMap::new();
+    // Arrows between the same two shapes run beside each other.
+    let pair = |(a, b): (usize, usize)| (a.min(b), a.max(b));
+    let mut many: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    links.iter().for_each(|l| many.entry(pair(*l)).or_default().1 += 1);
     links
         .iter()
-        .zip(&through)
-        .map(|(&(a, b), through)| {
+        .enumerate()
+        .map(|(i, &(a, b))| {
             let mut way = vec![boxes[a].center()];
-            way.extend(through.iter().map(|i| place[*i]));
+            way.extend(through[i].iter().map(|i| place[*i]));
             way.push(boxes[b].center());
-            // Arrows between the same two run beside each other.
-            let nth = same.entry((a, b)).or_default();
-            let beside = if both.contains(&(b, a)) { 9.0 } else { 0.0 } + 18.0 * *nth as f32;
-            *nth += 1;
-            if beside > 0.0 && through.is_empty() && a != b {
-                let by = (way[1] - way[0]).normalized().rot90() * beside.min(boxes[a].size().min_elem().min(boxes[b].size().min_elem()) / 3.0);
+            let (nth, all) = many.get_mut(&pair((a, b))).map_or((0, 1), |(nth, all)| {
+                *nth += 1;
+                (*nth - 1, *all)
+            });
+            if all > 1 && through[i].is_empty() && a != b {
+                let room = boxes[a].size().min_elem().min(boxes[b].size().min_elem()) * 0.7;
+                let by = (nth as f32 - (all - 1) as f32 / 2.0) * (room / (all - 1) as f32).min(18.0);
+                // The same side for both directions.
+                let across = (boxes[a.max(b)].center() - boxes[a.min(b)].center()).normalized().rot90() * by;
                 // Less at a shape that is narrow where they meet it.
                 let flat = |i: usize| if matches!(plan.nodes[i].form, None | Some(Form::Rect | Form::Round)) { 1.0 } else { 0.5 };
-                way[0] += by * flat(a);
-                way[1] += by * flat(b);
+                way[0] += across * flat(a);
+                way[1] += across * flat(b);
             }
-            way
+            // Without a row for it, a label is on the arrow, each at another part.
+            let part = (nth + 1) as f32 / (all + 1) as f32;
+            let part = if a <= b { part } else { 1.0 - part };
+            let spot = spot[i].map_or_else(|| way[0] + (way[way.len() - 1] - way[0]) * part, |bend| place[bend]);
+            (way, spot)
         })
         .collect()
 }
@@ -760,6 +793,55 @@ mod tests {
             let along = |r: Rect| if way == "right" { r.center().x } else { r.center().y };
             assert!(along(r[0]) < along(r[1]) && along(r[1]) < along(r[2]) && along(r[2]) < along(r[3]));
         }
+    }
+
+    #[test]
+    fn labels_cover_nothing() {
+        for text in [
+            "a -> b \"request\"\na -> b \"retry\"\nb -> a \"an answer\"",
+            "ok: diamond \"Fits?\"\nok -> b \"if approved\"\nok -> c \"if rejected\"\nok -> d \"if nobody has answered yet\"",
+            "a -> b -> c -> d\na -> d \"a rather long label on the way\"\na -> c \"another\"",
+            "a -> b\na -> c\nb -> b \"retry\"\nc -> c \"again and again\"\nc -> a \"back\"",
+        ] {
+            for way in ["down", "right"] {
+                let d = laid(&format!("{way}\n{text}"));
+                let mut all: Vec<Rect> = shapes(&d);
+                let labels = d.items.iter().filter_map(|i| if let Shape::Text { at, extent, .. } = i.shape { Some(Rect::from_min_size(at, extent)) } else { None });
+                // Not those in the shapes.
+                let labels: Vec<Rect> = labels.filter(|l| !all.iter().any(|s| s.expand(1.0).contains_rect(*l))).collect();
+                assert_eq!(labels.len(), text.matches("\" ").count() + text.matches("\"\n").count() + usize::from(text.ends_with('"')) - usize::from(text.contains("Fits")));
+                all.extend(labels);
+                for (i, a) in all.iter().enumerate() {
+                    assert!(all[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(*b)), "{way}: {text}\n{all:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arrows_between_the_same_two_are_all_seen() {
+        for text in ["a -> b\na -> b\nb -> a\na -- b", "a: at 0,0\nb: at 300,40\na -> b\na -> b\nb -> a\na -- b"] {
+            let d = laid(text);
+            let mut from: Vec<f32> = d.items.iter().filter_map(|i| if let Shape::Line { from, to, .. } = i.shape { Some(from.to_vec2() + to.to_vec2()) } else { None }).map(|v| if text.contains("at") { v.y } else { v.x }).collect();
+            from.sort_by(f32::total_cmp);
+            assert!(from.len() == 4 && from.windows(2).all(|p| p[1] - p[0] > 8.0), "{from:?}");
+        }
+    }
+
+    #[test]
+    fn a_back_arrow_is_laid_out_as_what_it_means() {
+        // Nor does it matter what is described first.
+        let r = shapes(&laid("b: \"B\"\na -> b -> a"));
+        assert!(r[0].center().y > r[1].center().y);
+        let d = laid("a -> b\nc <- b");
+        let r = shapes(&d);
+        assert!(r[0].center().y < r[1].center().y && r[1].center().y < r[2].center().y);
+    }
+
+    #[test]
+    fn what_takes_too_long_to_paint_is_refused() {
+        let zigzag: String = (0..2000).map(|i| format!("line {},0 {},2300\n", i % 100, 2300 - i % 100)).collect();
+        assert!(draw(&zigzag, &Settings::default()).err().unwrap().contains("too many long lines"));
     }
 
     #[test]
@@ -803,7 +885,7 @@ mod tests {
     fn a_full_plan_is_laid_out_quickly() {
         let mut text = String::new();
         for i in 0..MAX_ARROWS {
-            text.push_str(&format!("n{} -> n{}\n", i * 7 % 300, i * 13 % 300));
+            text.push_str(&format!("n{} -> n{} \"{i}\"\n", i % 300, (i * 13 + 1) % 299));
         }
         let began = std::time::Instant::now();
         let _ = lay_out(&read(&text).unwrap(), Paper { color: Rgba::WHITE, pattern: Pattern::Blank }, &mut Letters::new(crate::theme::builtin_fonts()));

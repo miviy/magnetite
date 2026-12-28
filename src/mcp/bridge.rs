@@ -887,11 +887,11 @@ mod tests {
         let folder = Storage::new(root.clone()).notes_root();
         assert!(!folder.join("Plan.assets").exists());
 
-        let (said, shown) = notes(json!({"action": "draw", "path": "Plan", "find": "# Plan", "text": "title \"The [way]\"\na -> b"}));
+        let (said, shown) = notes(json!({"action": "draw", "path": "Plan", "find": "# Plan", "text": "title \"The [way] v1.2\"\na -> b"}));
         assert!(said.unwrap().contains("Drew a diagram in Plan.md"));
         assert!(shown[0]["text"].as_str().unwrap().starts_with("Line 3: Plan.assets/The") && shown[1]["type"] == "image", "{shown:?}");
         let text = fs::read_to_string(folder.join("Plan.md")).unwrap();
-        assert!(text.starts_with("# Plan\n\n![The way|") && text.ends_with(".png>)\n\nEnd"), "{text}");
+        assert!(text.starts_with("# Plan\n\n![The way v1.2|") && text.ends_with(".png>)\n\nEnd"), "{text}");
         let file = fs::read_dir(folder.join("Plan.assets")).unwrap().next().unwrap().unwrap().path();
         assert!(crate::notes::drawing::file::read(&fs::read(file).unwrap()).unwrap().is_some(), "it can be edited");
     }

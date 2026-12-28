@@ -1513,7 +1513,9 @@ fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
     let title = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or_else(|| "Diagram".into());
     let storage = images::attach::storage_for(&rel, cx.settings.image_storage);
     let name: String = title.chars().take(60).collect();
-    let added = cx.notes.add_made_image(&rel, &png, name.trim(), opened.shown.round() as u16, storage, &cx.notes.image_folder);
+    // With its ending, since a title may hold a dot.
+    let name = format!("{}.png", name.trim());
+    let added = cx.notes.add_made_image(&rel, &png, &name, opened.shown.round() as u16, storage, &cx.notes.image_folder);
     let added = added.map_err(|e| format!("The drawing can't be kept: {e}"))?;
     let (markup, file) = (added.markup.clone(), added.file.clone());
     let (rel, line) = show_added(cx, &rel, find, &markup, added)?;
