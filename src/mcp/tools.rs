@@ -295,7 +295,7 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("calendar", "list") => &["query", "from", "days", "calendar"],
         ("tasks", "history") => &["id", "version", "query", "limit", "offset"],
         ("calendar", "history") => &["id", "version", "query", "limit", "offset"],
-        ("notes", "history") => &["path", "version", "query", "limit", "offset"],
+        ("notes", "history") => &["path", "version", "query", "limit", "offset", "column"],
         ("calendar", "free") => &["from", "days", "minutes", "between"],
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
         ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
@@ -1440,7 +1440,7 @@ fn match_in(old: &str, find: &str) -> Result<Range<usize>, String> {
 /// Read complete lines when possible. Split a very long first line at a
 /// character boundary, with a 1-based continuation on that same line.
 /// Also returns the bytes of the text it holds.
-fn read_page(rel: &str, text: &str, a: &Args) -> Result<(String, Range<usize>), String> {
+pub(super) fn read_page(rel: &str, text: &str, a: &Args) -> Result<(String, Range<usize>), String> {
     let first = a.count("offset", 1, usize::MAX >> 1)?.max(1);
     let column = a.count("column", 1, usize::MAX >> 1)?.max(1);
     let limit = a.limit(READ_LINES, 5_000)?;
@@ -1920,7 +1920,7 @@ fn alt_text(text: &str) -> String {
 
 /// Identifies a note's text as `read` shows it, so that `write` replaces only
 /// what the assistant has seen. Eight digits are enough to notice a change.
-fn version_of(text: &str) -> String {
+pub(super) fn version_of(text: &str) -> String {
     let lf = text.contains("\r\n").then(|| text.replace("\r\n", "\n"));
     let hash = crate::notes::store::hash_str(lf.as_deref().unwrap_or(text));
     format!("{:08x}", (hash ^ (hash >> 32)) as u32)
@@ -2533,6 +2533,20 @@ pub(super) fn event_line_on(events: &EventStore, e: &Event, start: NaiveDateTime
     if !e.notes.trim().is_empty() {
         s.push_str(" \u{b7} notes: ");
         s.push_str(&e.notes.trim().chars().take(200).collect::<String>().replace('\n', " / "));
+    }
+    s
+}
+
+/// All of an event, as `task_detail` shows a task.
+pub(super) fn event_detail(events: &EventStore, e: &Event) -> String {
+    let brief = Event { notes: String::new(), ..e.clone() };
+    let mut s = event_line_on(events, &brief, e.start, false, true);
+    s.push('\n');
+    if !e.skip.is_empty() {
+        s.push_str(&format!("not on: {}\n", e.skip.iter().map(|d| day(*d)).collect::<Vec<_>>().join(", ")));
+    }
+    if !e.notes.trim().is_empty() {
+        s.push_str(&format!("notes:\n{}\n", e.notes.trim_end()));
     }
     s
 }
