@@ -907,6 +907,35 @@ impl Default for FontSettings {
 }
 pub const MAX_REMINDER_SNOOZE_MIN: u32 = 24 * 60;
 
+/// How large the pictures in a note are when an assistant reads it: larger
+/// ones show more and take more of its attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PictureSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl PictureSize {
+    pub const ALL: [PictureSize; 3] = [PictureSize::Small, PictureSize::Medium, PictureSize::Large];
+    pub fn label(self) -> &'static str {
+        match self {
+            PictureSize::Small => "Small",
+            PictureSize::Medium => "Medium",
+            PictureSize::Large => "Large",
+        }
+    }
+    /// The longest side, in pixels.
+    pub fn side(self) -> u32 {
+        match self {
+            PictureSize::Small => 512,
+            PictureSize::Medium => 1024,
+            PictureSize::Large => 1568,
+        }
+    }
+}
+
 /// What AI assistants may do through `magnetite mcp` (see `mcp::access`).
 /// Assistants are off until the user turns them on. Each field missing from
 /// a saved file takes its recommended value, so a permission added later
@@ -930,6 +959,8 @@ pub struct McpSettings {
     pub calendar_change: bool,
     pub calendar_delete: bool,
     pub notes_read: bool,
+    pub notes_pictures: bool,
+    pub picture_size: PictureSize,
     pub notes_add: bool,
     pub notes_change: bool,
     pub notes_move: bool,
@@ -953,6 +984,8 @@ impl Default for McpSettings {
             calendar_change: false,
             calendar_delete: false,
             notes_read: true,
+            notes_pictures: true,
+            picture_size: PictureSize::Medium,
             notes_add: true,
             // Replaced text stays in the note's history.
             notes_change: true,

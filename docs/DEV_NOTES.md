@@ -758,6 +758,11 @@ call runs.
   that gets to the note's end, so a first page alone never passes for the whole note.
   The check runs inside `NoteStore::rewrite`, after the open note was saved, so text typed since the
   read is never written over. `edit` and `append` don't need it.
+* Pictures (`mcp/pictures.rs`): a note read only names them, as paths in the notes folder; the server
+  process opens, shrinks and encodes them once the call is done, so the window never waits for one.
+  Every path is checked to lie in the notes folder (links followed) and out of hidden folders. An
+  assistant can write a link to any file on the computer, so don't widen this without the user
+  choosing the folder. Each picture is encoded anew, which drops its metadata.
 * Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished
   tasks are asked for. Archived rows have no id, since no other action can reach them.
 * Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`

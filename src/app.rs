@@ -343,12 +343,12 @@ impl MagnetiteApp {
             if !job.claim() {
                 continue;
             }
-            let outcome = if *discard_on_exit {
-                Err("Magnetite is closing without saving; nothing was changed".into())
+            let answer = if *discard_on_exit {
+                (Err("Magnetite is closing without saving; nothing was changed".into()), Default::default())
             } else {
-                crate::mcp::bridge::run_in_app(st, &job.tool, &job.args)
+                crate::mcp::bridge::answer_in_app(st, &job.tool, &job.args)
             };
-            job.answer(outcome);
+            job.answer(answer);
         }
     }
 

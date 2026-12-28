@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use super::access::{self, Refused};
 use super::manage;
+use super::pictures::Pictures;
 use super::tools::{self, Cx, Outcome};
 use crate::events::EventStore;
 use crate::history::events::EventHistory;
@@ -74,7 +75,13 @@ struct Request {
 struct Reply {
     ok: bool,
     text: String,
+    #[serde(default)]
+    pictures: Pictures,
 }
+
+/// What a call answers, and the pictures to send along. The server reads
+/// those once the call is done.
+pub type Answer = (Outcome, Pictures);
 
 // ---------------------------------------------------------------------------
 // In the window
@@ -89,7 +96,7 @@ pub struct Job {
     pub tool: String,
     pub args: Value,
     state: Arc<AtomicU8>,
-    reply: mpsc::Sender<Outcome>,
+    reply: mpsc::Sender<Answer>,
 }
 
 impl Job {
@@ -99,8 +106,8 @@ impl Job {
         self.state.compare_exchange(PENDING, TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    pub fn answer(self, outcome: Outcome) {
-        let _ = self.reply.send(outcome);
+    pub fn answer(self, answer: Answer) {
+        let _ = self.reply.send(answer);
     }
 }
 
@@ -171,43 +178,44 @@ struct Closed;
 /// `request` is what the caller sent, read already.
 fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc::Sender<Job>, wake: &dyn Fn()) -> Result<(), Closed> {
     let mut closed = false;
-    let outcome = match request {
-        Some(r) if r.version != BRIDGE_VERSION => Err(INCOMPATIBLE.into()),
+    let refused = |why: String| (Err(why), Pictures::default());
+    let (outcome, pictures) = match request {
+        Some(r) if r.version != BRIDGE_VERSION => refused(INCOMPATIBLE.into()),
         Some(r) if same(&r.token, token) => {
             let state = Arc::new(AtomicU8::new(PENDING));
             let (reply, answer) = mpsc::channel();
             if tx.send(Job { tool: r.tool, args: r.args, state: state.clone(), reply }).is_err() {
                 closed = true;
-                Err("Magnetite is closing; try again in a moment.".to_string())
+                refused("Magnetite is closing; try again in a moment.".into())
             } else {
                 wake();
                 match answer.recv_timeout(PICK_UP) {
-                    Ok(outcome) => outcome,
+                    Ok(answer) => answer,
                     Err(e) if state.compare_exchange(PENDING, WITHDRAWN, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
                         if e == mpsc::RecvTimeoutError::Disconnected {
                             // The window let go of the call: it is closing,
                             // or assistant access was just turned off.
                             closed = true;
-                            Err("Magnetite stopped taking assistant calls. Nothing was changed.".to_string())
+                            refused("Magnetite stopped taking assistant calls. Nothing was changed.".into())
                         } else {
-                            Err("Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.".into())
+                            refused("Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.".into())
                         }
                     }
                     // Taken just now: it is running, so wait for it.
                     Err(_) => answer
                         .recv_timeout(Duration::from_secs(60))
-                        .unwrap_or_else(|_| Err("Magnetite took too long to answer; check whether the change was made.".into())),
+                        .unwrap_or_else(|_| refused("Magnetite took too long to answer; check whether the change was made.".into())),
                 }
             }
         }
-        Some(_) => Err("Wrong token: restart the MCP server".into()),
-        None => Err("Unreadable request".into()),
+        Some(_) => refused("Wrong token: restart the MCP server".into()),
+        None => refused("Unreadable request".into()),
     };
     let (ok, text) = match outcome {
         Ok(text) => (true, text),
         Err(text) => (false, text),
     };
-    if let Ok(mut bytes) = serde_json::to_vec(&Reply { ok, text }) {
+    if let Ok(mut bytes) = serde_json::to_vec(&Reply { ok, text, pictures }) {
         bytes.push(b'\n');
         let _ = (&stream).write_all(&bytes).and_then(|()| (&stream).flush());
     }
@@ -283,15 +291,21 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Run a call in the window, on the data it shows.
-pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
+pub fn answer_in_app(st: &mut AppState, tool: &str, args: &Value) -> Answer {
     // Only warnings from this call belong in its response. The window
     // must still present those and all earlier warnings.
     let earlier = storage::take_warnings();
-    let mut outcome = dispatch(st, tool, args);
+    let mut pictures = Pictures::default();
+    let mut outcome = dispatch(st, tool, args, &mut pictures);
     let warnings = storage::take_warnings();
     add_warnings(&mut outcome, &warnings);
     for warning in earlier.into_iter().chain(warnings) { storage::warn(warning); }
-    outcome
+    (outcome, pictures)
+}
+
+#[cfg(test)]
+pub fn run_in_app(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
+    answer_in_app(st, tool, args).0
 }
 
 fn add_warnings(outcome: &mut Outcome, warnings: &[String]) {
@@ -302,7 +316,7 @@ fn add_warnings(outcome: &mut Outcome, warnings: &[String]) {
     }
 }
 
-fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
+fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures) -> Outcome {
     // Before anything else, saving the open note included. tools::call
     // checks again; this one also tells the user.
     if let Err(refused) = access::check(&st.settings.mcp, tool, args) {
@@ -370,8 +384,10 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
             storage: &st.storage,
             now: crate::model::now(),
             touched: Vec::new(),
+            pictures: Pictures::default(),
         };
         let outcome = tools::call(&mut cx, tool, args);
+        *pictures = std::mem::take(&mut cx.pictures);
         (outcome, cx.touched)
     };
     // A move can retitle the open note's heading, or change links in it
@@ -459,20 +475,34 @@ fn action(args: &Value) -> &str {
 
 /// Run a call for the data folder at `root`: through the window when it is
 /// open, else directly on the files.
-pub fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
+pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
+    let (outcome, pictures) = reach(root, tool, args).unwrap_or_else(|why| (Err(why), Pictures::default()));
+    let content = pictures.content(&Storage::new(root.to_path_buf()).notes_root());
+    (outcome, content)
+}
+
+#[cfg(test)]
+fn run(root: &Path, tool: &str, args: &Value) -> Outcome {
+    run_all(root, tool, args).0
+}
+
+/// The answer, from whichever of the two has the data. An error means that
+/// neither could be asked.
+fn reach(root: &Path, tool: &str, args: &Value) -> Result<Answer, String> {
     let deadline = Instant::now() + REACH;
     loop {
         match storage::lock_data_dir(root) {
             Ok(lock) => {
-                let mut outcome = run_on_files(root, tool, args);
+                let mut pictures = Pictures::default();
+                let mut outcome = on_files(root, tool, args, &mut pictures);
                 add_warnings(&mut outcome, &storage::take_warnings());
                 drop(lock);
-                return outcome;
+                return Ok((outcome, pictures));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if let Some(endpoint) = read_endpoint(root) {
                     match ask_window(&endpoint, tool, args) {
-                        Ok(outcome) => return outcome,
+                        Ok(answer) => return Ok(answer),
                         Err(Reach::NotThere) => {}
                         Err(Reach::Lost(e)) => {
                             return Err(format!("Lost the connection to Magnetite ({e}); check whether the change was made"));
@@ -504,9 +534,9 @@ enum Reach {
     Lost(io::Error),
 }
 
-fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, Reach> {
+fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Answer, Reach> {
     if endpoint.version != BRIDGE_VERSION {
-        return Ok(Err(INCOMPATIBLE.into()));
+        return Ok((Err(INCOMPATIBLE.into()), Pictures::default()));
     }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|_| Reach::NotThere)?;
@@ -521,13 +551,13 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Outcome, 
     let mut reader = BufReader::new(&stream);
     let line = read_line(&mut reader).map_err(lost)?.ok_or_else(|| lost(io::ErrorKind::UnexpectedEof.into()))?;
     let reply: Reply = serde_json::from_slice(&line).map_err(|e| lost(io::Error::other(e)))?;
-    Ok(if reply.ok { Ok(reply.text) } else { Err(reply.text) })
+    Ok((if reply.ok { Ok(reply.text) } else { Err(reply.text) }, reply.pictures))
 }
 
 /// Run a call on the files, holding the data folder's lock. A file that
 /// can't be read is reported and left exactly as it is (the window moves
 /// such a file aside when it opens; a call shouldn't).
-fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
+fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> Outcome {
     if storage::recovery::pending(root, tool) {
         return Err("Open Magnetite to finish an interrupted save before using assistants.".into());
     }
@@ -550,8 +580,9 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
     notes.markdown_in_text = settings.markdown_in_text;
     let mut task_log = (writes && tool == "tasks").then(|| TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path()));
     let mut event_log = (writes && tool == "calendar").then(|| EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path()));
-    let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, storage: &storage, now: crate::model::now(), touched: Vec::new() };
+    let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, storage: &storage, now: crate::model::now(), touched: Vec::new(), pictures: Pictures::default() };
     let mut outcome = tools::call(&mut cx, tool, args);
+    *pictures = std::mem::take(&mut cx.pictures);
     if outcome.is_err() || !writes {
         return outcome;
     }
@@ -571,6 +602,11 @@ fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
         }
     }
     outcome
+}
+
+#[cfg(test)]
+fn run_on_files(root: &Path, tool: &str, args: &Value) -> Outcome {
+    on_files(root, tool, args, &mut Pictures::default())
 }
 
 /// Keep the versions a call replaces, before its store is saved. A problem is
@@ -758,7 +794,7 @@ mod tests {
                 let job = listener.jobs.recv_timeout(Duration::from_secs(10)).unwrap();
                 assert!(job.claim());
                 let outcome = run_in_app(&mut st, &job.tool, &job.args);
-                job.answer(outcome);
+                job.answer((outcome, Pictures::default()));
             }
             let titles: Vec<String> = st.store.tasks.iter().map(|t| t.title.clone()).collect();
             let toasts: Vec<String> = st.toasts.iter().map(|t| t.text.clone()).collect();
@@ -796,7 +832,7 @@ mod tests {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         writeln!(socket, "{}", json!({"token":endpoint.token,"tool":"calendar","args":delete})).unwrap();
-        let mut expected = serde_json::to_vec(&Reply { ok: false, text: INCOMPATIBLE.into() }).unwrap();
+        let mut expected = serde_json::to_vec(&Reply { ok: false, text: INCOMPATIBLE.into(), pictures: Pictures::default() }).unwrap();
         expected.push(b'\n');
         assert_eq!(read_line(&mut BufReader::new(socket)).unwrap().unwrap(), expected);
         assert!(listener.jobs.try_recv().is_err());
@@ -1410,6 +1446,32 @@ mod tests {
         assert!(may_serve(&root).is_err());
         storage.save_settings(&safe).unwrap();
         assert_eq!(may_serve(&root), Err(access::OFF.to_owned()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_note_is_read_with_its_pictures_open_or_closed() {
+        let root = tmpdir("pictures");
+        let mut settings = Settings { mcp: access::recommended(), ..Settings::default() };
+        settings.mcp.picture_size = crate::model::PictureSize::Small;
+        Storage::new(root.clone()).save_settings(&settings).unwrap();
+        run(&root, "notes", &json!({"action": "create", "path": "Lab", "text": "one\n![setup](Lab.assets/a.png)\n"})).unwrap();
+        let assets = root.join("Notes database/Lab.assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("a.png"), crate::notes::images::test_png(1)).unwrap();
+        let read = json!({"action": "read", "path": "Lab"});
+        let (text, closed) = run_all(&root, "notes", &read);
+        assert!(text.unwrap().contains("Lab.assets/a.png"));
+        assert_eq!((closed.len(), closed[1]["type"].as_str()), (2, Some("image")));
+
+        // The window only names them.
+        let mut st = AppState::new(Storage::new(root.clone()));
+        let (text, pictures) = answer_in_app(&mut st, "notes", &read);
+        assert!(text.is_ok() && pictures.side == 512);
+        let bytes = serde_json::to_vec(&Reply { ok: true, text: String::new(), pictures }).unwrap();
+        let reply: Reply = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply.pictures.content(&st.notes.root), closed);
+        drop(st);
         fs::remove_dir_all(root).unwrap();
     }
 

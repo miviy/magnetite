@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::controls::{button, group, group_title, notice, switch_row_if};
+use super::controls::{button, choice, group, group_title, notice, row, switch_row_if};
 use crate::mcp::access::{Area, Perm};
-use crate::model::McpSettings;
+use crate::model::{McpSettings, PictureSize};
 use crate::theme::Palette;
 
 pub(super) const SETUP_ID: &str = "tempo.settings.mcp_setup";
@@ -143,6 +143,11 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
                     let read = p.read();
                     let blocked = (p != read && !read.allowed(s)).then(|| format!("Needs \u{201c}{}\u{201d}", read.label()));
                     switch_row_if(ui, p.label(), Some(p.help()), p.slot(s), default, blocked.as_deref());
+                    if p == Perm::NotesPictures && s.notes_read && s.notes_pictures {
+                        let help = "How large they are sent with a note. Larger ones show more detail and use more of the assistant's limits. \
+                                    An assistant can also ask for one picture at full size.";
+                        row(ui, "Picture size", Some(help), &mut s.picture_size, d.picture_size, |ui, v| choice(ui, v, &PictureSize::ALL, PictureSize::label));
+                    }
                 }
             });
         }
