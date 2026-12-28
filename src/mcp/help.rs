@@ -31,6 +31,9 @@ organize makes and arranges what tasks are kept in. What isn't there yet is made
 - rename gives any of them another name (a tag renamed to one in use joins it)
 - remove=true: a list goes to the trash with its tasks; a folder, group or tag goes and its tasks stay
   {"action":"organize","group":"Uni","items":["Physics",{"list":"History","color":"red"}]}
+
+history with id lists the earlier versions of a task; with version too, that one in full. Without id it lists the trash
+(query narrows it). restore takes trash="..." from there, or id and version; what a version replaces is kept as one too.
 "##;
 
 const EVENTS: &str = r##"
@@ -48,6 +51,8 @@ Repeats: "every day", "every 2 weeks", "every mon and wed", "weekdays", "every m
 update with date changes only the occurrence on that day, which becomes an event of its own; without, the whole series.
 organize makes a calendar that isn't there yet, or changes one: calendar, rename, color (#rrggbb or blue, green, red,
 yellow, purple, teal, orange, lime, pink, grey), visible. remove=true moves it to the trash with its events.
+history with id lists the earlier versions of an event; with version too, that one in full. Without id it lists the trash
+(query narrows it; limit, offset). restore takes trash="..." from there, or id and version; what a version replaces is kept as one too.
 "##;
 
 const NOTES: &str = r##"
@@ -70,6 +75,8 @@ It works for read, write, append, edit, link, add_picture and draw; append then 
 a heading in text keeps the heading, and with empty text removes the part. to "Essay#Sources" links to the heading.
 organize with path "School/Physics/" makes the folders that aren't there; kind is notebook or folder. With the path of a
 note, pin and star are true or false. Folders are renamed and moved with move, and deleted with delete.
+history with path lists the earlier versions of a note; with version too, its text. Without path it lists the trash
+(query narrows it). restore takes trash="..." from there, or path and version; what a version replaces is kept as one too.
 outline lists the headings of a note. search with a note as path lists its lines with any of the words. read also takes offset
 and limit in lines.
 "##;

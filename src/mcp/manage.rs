@@ -20,25 +20,43 @@ const MAX_LINKS: usize = 100;
 
 /// Whether the call is one of these actions (else it runs in `tools`).
 pub fn handles(tool: &str, args: &Value) -> bool {
-    tool == "notes" && matches!(args.get("action").and_then(Value::as_str), Some("links" | "move" | "delete" | "organize"))
+    let given = |field: &str| args.get(field).is_some_and(|v| !v.is_null());
+    match args.get("action").and_then(Value::as_str) {
+        Some("links" | "move" | "delete" | "organize") => tool == "notes",
+        Some("history") => tool != "notes" || !given("path"),
+        Some("restore") => tool != "notes" || given("trash"),
+        _ => false,
+    }
 }
 
 /// Run one of these actions. What the operation told the user (links
 /// updated, or ones that couldn't be) ends the answer.
-pub fn call(st: &mut AppState, args: &Value) -> Outcome {
+pub fn call(st: &mut AppState, tool: &str, args: &Value) -> Outcome {
     // Whichever way the call came, as in tools::call.
-    access::check(&st.settings.mcp, "notes", args).map_err(|r| r.message())?;
+    access::check(&st.settings.mcp, tool, args).map_err(|r| r.message())?;
+    st.toast_log = Some(Vec::new());
+    let outcome = if tool == "notes" { notes(st, args) } else { super::history::call(st, tool, args) };
+    with_said(st, outcome)
+}
+
+fn notes(st: &mut AppState, args: &Value) -> Outcome {
     let Some(map) = args.as_object() else { return Err("Arguments must be an object".into()) };
     let a = Args::new(map, NOTE_FIELDS)?;
     let action = a.action(access::NOTE_ACTIONS)?;
-    st.toast_log = Some(Vec::new());
     let outcome = match action {
         "move" => move_item(st, &a),
         "delete" => delete(st, &a),
         "organize" => organize(st, &a),
+        "history" => super::history::notes_in_trash(st, &a),
+        "restore" => super::history::restore_note(st, &a),
         _ => links(st, &a),
     };
     st.report_history_warning();
+    outcome
+}
+
+/// The answer, with what the operation told the user at its end.
+pub(super) fn with_said(st: &mut AppState, outcome: Outcome) -> Outcome {
     let said = st.toast_log.take().unwrap_or_default();
     let with_said = |mut text: String| {
         for line in &said {

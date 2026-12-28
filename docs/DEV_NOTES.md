@@ -769,6 +769,10 @@ call runs.
   changes what is. `access::check` asks only for the add permission, since what else is needed depends on
   what is there: every change to something that exists calls `access::require` first. Removing takes
   `remove=true` alone, and a folder that isn't found is an error, so it never widens to its list.
+* **History and trash (`history.rs`).** `history` lists earlier versions, or the trash when nothing is
+  named; `restore` takes a name from either. Tasks, events and the notes trash run on an `AppState`
+  through `trash::restore`, the version histories and `notes::ui::bring_back`; a note's versions need
+  only the note store. The trash asks for the add permission, a version for the change one too.
 * A tasks or calendar call that
   returns an error restores the task and event stores, so the window never keeps half a change.
   That covers memory only: a note call can leave a folder it made, and a later save can still

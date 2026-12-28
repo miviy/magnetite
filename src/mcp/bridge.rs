@@ -335,7 +335,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     }
     let writes = tools::check_write(tool, args)?;
     let manage = manage::handles(tool, args);
-    if manage {
+    if manage && tool == "notes" {
         st.notes.scan();
     }
     let mut args = std::borrow::Cow::Borrowed(args);
@@ -348,7 +348,9 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
             let path = args.get("path").and_then(Value::as_str).filter(|_| action(args) != "create");
             path.and_then(|p| Target::find(&st.notes, p).ok())
         };
-        let named = if manage {
+        let named = if manage && action(&args) == "restore" {
+            None
+        } else if manage {
             match manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?) {
                 Ok(rel) => Some(Target { rel, under: String::new() }),
                 // A folder to make.
@@ -390,7 +392,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     let before = crate::trash::marks(st);
     let (mut outcome, touched) = if manage {
         // Renaming, moving and trashing go the sidebar's way, on the live state.
-        (manage::call(st, args), Vec::new())
+        (manage::call(st, tool, args), Vec::new())
     } else {
         let mut cx = Cx {
             store: &mut st.store,
@@ -442,7 +444,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         }
     }
     // Refused for what is there already, which access::check can't know.
-    if let (Err(e), "organize") = (&outcome, action(args)) {
+    if let (Err(e), "organize" | "restore") = (&outcome, action(args)) {
         if let Some(doing) = access::denied(e) {
             tell_blocked(st, doing);
         }
@@ -784,7 +786,7 @@ fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> O
     access::check(&settings.mcp, tool, args).map_err(|r| r.message())?;
     let writes = tools::check_write(tool, args)?;
     if manage::handles(tool, args) {
-        return manage_on_files(storage, settings, args);
+        return if tool == "notes" { manage_on_files(storage, settings, args) } else { history_on_files(storage, settings, tool, args, writes) };
     }
     // A link is written by the name it is found by, old names included.
     let needs_tasks = tool == "tasks" || (tool == "agenda" && settings.mcp.tasks_read) || (tool == "notes" && action(args) == "link");
@@ -851,6 +853,22 @@ fn keep_versions<T: Versioned>(log: &mut History<T>, store: &T::Store) -> Option
     log.record(store).err().map(|e| format!("(earlier versions of {}s couldn't be kept: {e})", T::NAME))
 }
 
+/// `history` and `restore` of tasks or events.
+fn history_on_files(storage: Storage, settings: Settings, tool: &str, args: &Value, writes: bool) -> Outcome {
+    let store = if tool == "tasks" { read_tasks(&storage)? } else { TaskStore::default() };
+    let events = if tool == "calendar" { read_events(&storage)? } else { EventStore::default() };
+    let log = TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path());
+    let mut st = AppState::from_parts(storage, settings, store, events, log, Default::default(), Default::default());
+    let outcome = manage::call(&mut st, tool, args);
+    if !writes || outcome.is_err() {
+        return outcome;
+    }
+    st.toast_log = Some(Vec::new());
+    let saved = if tool == "tasks" { st.save_tasks() } else { st.save_events() };
+    saved.map_err(|e| format!("Couldn't save it: {e}. Nothing was changed."))?;
+    manage::with_said(&mut st, outcome)
+}
+
 /// Rename, move, trash or list the links of notes with the window closed:
 /// on an app state loaded for the call (without the window's start-up
 /// housekeeping), so links follow as they do in the window.
@@ -868,7 +886,7 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
         // Saving would replace the file that can't be read.
         return Err(format!("{}\nNothing was changed.", said.join("\n")));
     }
-    let mut outcome = manage::call(&mut st, args);
+    let mut outcome = manage::call(&mut st, "notes", args);
     // Task links to the notes, and naming records, moved with them.
     if st.store.dirty {
         if let Err(e) = st.storage.save_tasks(&mut st.store) {

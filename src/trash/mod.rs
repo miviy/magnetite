@@ -354,7 +354,7 @@ fn refresh(st: &mut AppState) {
 
 /// The deleted tasks, lists, events and calendars, newest first: also those
 /// of a section that is turned off ([`Bin::on`]).
-fn entries(st: &mut AppState) -> Rc<Vec<Entry>> {
+pub(crate) fn entries(st: &mut AppState) -> Rc<Vec<Entry>> {
     refresh(st);
     st.trash.entries.clone().unwrap_or_default()
 }

@@ -3358,16 +3358,28 @@ pub(crate) fn delete_trashed(st: &mut AppState, items: &[(String, u64)]) -> std:
     result
 }
 
+/// Bring a note or folder back from the trash. Returns where it is.
+/// `keep_links`: links in other notes that it would take over are rewritten
+/// to keep leading where they do.
+pub(crate) fn bring_back(st: &mut AppState, trash_name: &str, keep_links: bool) -> std::io::Result<String> {
+    st.notes_ui.trash = None;
+    if keep_links {
+        links_before(st);
+    }
+    let rel = st.notes.restore(trash_name)?;
+    let trashed = format!("{}/{trash_name}", super::store::TRASH_DIR);
+    relocate_auto_names(st, &trashed, Some(&rel));
+    if keep_links {
+        links_after(st, &[(trashed, rel.clone())], std::slice::from_ref(&rel));
+    }
+    Ok(rel)
+}
+
 /// Bring a note or folder back from the trash and show it. Returns whether
 /// it worked; if not, why is said.
 pub(crate) fn restore(st: &mut AppState, trash_name: &str) -> bool {
-    st.notes_ui.trash = None;
-    links_before(st);
-    match st.notes.restore(trash_name) {
+    match bring_back(st, trash_name, true) {
         Ok(rel) => {
-            let trashed = format!("{}/{trash_name}", super::store::TRASH_DIR);
-            relocate_auto_names(st, &trashed, Some(&rel));
-            links_after(st, &[(trashed, rel.clone())], std::slice::from_ref(&rel));
             st.toast_ok(format!("Restored \u{201c}{}\u{201d}", display_name(&rel)));
             if is_dir(&st.notes.entries, &rel) {
                 reveal_folder(&mut st.notes_ui, &rel);
