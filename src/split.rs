@@ -115,6 +115,9 @@ pub struct Split {
     request: Option<Request>,
     /// Frames a pane has waited to close.
     waits: u16,
+    /// Frames a press on the other pane has waited since less was queued in
+    /// the editor, and how much is ([`hold_press`]).
+    press: Option<(u16, usize)>,
     /// What the pane closed last showed.
     closed: Option<Resume>,
 }
@@ -402,6 +405,45 @@ impl AppState {
     }
 }
 
+/// The other pane's popups for a new event or task, which can reach past it.
+fn other_popups(st: &AppState) -> [Id; 2] {
+    let popups = [crate::views::calendar::editor::POPUP_ID, crate::views::calendar::QUICK_ADD_ID].map(Id::new);
+    if st.split.second { popups } else { popups.map(|id| id.with("second pane")) }
+}
+
+/// Whether `pos` is on the other pane, drawn in `rect`, or its `popups`.
+fn on_other(ctx: &egui::Context, rect: Rect, popups: [Id; 2], pos: egui::Pos2) -> bool {
+    match ctx.layer_id_at(pos) {
+        Some(layer) if popups.contains(&layer.id) => true,
+        // Nothing lies over the pane there (a dialog, a menu, the palette).
+        layer => rect.contains(pos) && layer.is_none_or(|l| l.order == egui::Order::Background),
+    }
+}
+
+/// Whether a press at `pos` waits a frame, as it goes to the other pane while
+/// typing (`typed` in this frame, or queued in the editor) still has to be
+/// written in this one: without the keyboard an editor drops it. `Some(true)`
+/// if the editor waits for the clipboard's text too.
+pub fn hold_press(ctx: &egui::Context, st: &mut AppState, pos: egui::Pos2, typed: bool) -> Option<bool> {
+    use crate::notes::editor;
+    let was = st.split.press.take();
+    let rect = st.split.other_rect.filter(|_| st.split.on() && !st.panes_held())?;
+    if !on_other(ctx, rect, other_popups(st), pos) {
+        return None;
+    }
+    let (queued, asking) = if editor_shown(ctx, st) { (editor::queued(&st.editor), editor::asking(&st.editor)) } else { (0, false) };
+    if !typed && queued == 0 && !asking {
+        return None;
+    }
+    // A command a frame is written: wait for as long as that goes on.
+    let waits = was.filter(|&(_, last)| queued >= last).map_or(0, |(waits, _)| waits + 1);
+    if waits >= CLOSE_WAIT_FRAMES {
+        return None;
+    }
+    st.split.press = Some((waits, queued));
+    Some(asking)
+}
+
 /// Before anything looks at the frame's input: do what was asked, and make
 /// the pane that was clicked, or that Tab went into, the active one.
 pub fn tick(ctx: &egui::Context, st: &mut AppState) {
@@ -410,15 +452,9 @@ pub fn tick(ctx: &egui::Context, st: &mut AppState) {
         run(ctx, st, request);
     }
     let Some(rect) = st.split.other_rect.filter(|_| st.split.on() && !st.panes_held()) else { return };
-    // Nothing lies over the pane there (a dialog, a menu, the palette).
-    let on_pane = |pos: egui::Pos2| rect.contains(pos) && ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background);
-    // Its popup for a new event or task can reach past it.
-    let mut popups = [crate::views::calendar::editor::POPUP_ID, crate::views::calendar::QUICK_ADD_ID].map(Id::new);
-    if !st.split.second {
-        popups = popups.map(|id| id.with("second pane"));
-    }
+    let popups = other_popups(st);
     let on_popup = |layer: egui::LayerId| popups.contains(&layer.id);
-    let on_pane = |pos: egui::Pos2| on_pane(pos) || ctx.layer_id_at(pos).is_some_and(on_popup);
+    let on_pane = |pos| on_other(ctx, rect, popups, pos);
     let pressed = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
     let (files, over) = ctx.input(|i| (!i.raw.dropped_files.is_empty() || !i.raw.hovered_files.is_empty(), i.pointer.latest_pos()));
     let focused = ctx.memory(|m| m.focused());
@@ -549,12 +585,16 @@ enum Left {
     Stays,
 }
 
+/// Whether the pane in place showed its note's editor last.
+fn editor_shown(ctx: &egui::Context, st: &AppState) -> bool {
+    st.section == Section::Notes && st.notes_ui.editor_pass.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+}
+
 /// Whether what was typed in the active pane is in its note, before the
 /// keyboard goes elsewhere (an editor without it drops what still waits).
 fn typing_done(ctx: &egui::Context, st: &mut AppState) -> bool {
     use crate::notes::editor;
-    let shown = st.notes_ui.editor_pass.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr());
-    if !shown || st.section != Section::Notes {
+    if !editor_shown(ctx, st) {
         return true;
     }
     if st.split.other_rect.is_none() && st.split.width < 2.0 * MIN_PANE + GAP {
@@ -580,8 +620,7 @@ fn can_hide_other(st: &mut AppState) -> bool {
 /// Get the pane in place ready to close.
 fn leave(ctx: &egui::Context, st: &mut AppState, waits: &mut u16) -> Left {
     use crate::notes::editor;
-    let shown = st.notes_ui.editor_pass.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr());
-    if shown && st.section == Section::Notes {
+    if editor_shown(ctx, st) {
         editor::finish_form(&mut st.editor);
         if !editor::settled(&st.editor) {
             if *waits < CLOSE_WAIT_FRAMES {

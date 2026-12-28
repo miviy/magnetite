@@ -777,7 +777,7 @@ pub(crate) fn finish_form(ed: &mut EditorState) {
 }
 
 /// A put in Vim mode waits for the clipboard's text, a frame at most.
-fn asking(ed: &EditorState) -> bool {
+pub(crate) fn asking(ed: &EditorState) -> bool {
     ed.vim.as_ref().is_some_and(|vim| vim.keys.asking())
 }
 

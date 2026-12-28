@@ -1716,6 +1716,9 @@ system: there are never more than two, always side by side.
   `key_scopes`. `split::tick` runs before anything reads the input, and makes a
   pane active when it is clicked, gets the focus by Tab, or has files dragged
   over it.
+- An editor writes queued typing a command a frame, and drops it without the
+  keyboard. So a press on the other pane waits (`split::hold_press`, asked by
+  `Clicks::prepare`) until that is through, with all input that came after it.
 - What works on every open note (autosave, closing the window, files that
   changed on disk, renames, link rewriting, the assistant's tools, the archive)
   goes through `in_each`, or looks at `note_beside` too.

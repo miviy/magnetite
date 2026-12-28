@@ -434,3 +434,35 @@ fn saving_covers_links_changed_by_the_other_panes_rename() {
     drop(w);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// The same when the other pane is clicked, before the queue is through or in
+/// the very frame of the typing. What is typed next goes to the other note.
+#[test]
+fn typing_that_still_waits_goes_in_before_the_other_pane_is_clicked() {
+    let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    for (i, (markdown, at_once)) in [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate() {
+        let (root, mut w) = two(&format!("click-queued-{i}"), PAIR, "Bio/Cells.md", "Bio/Lab.md");
+        w.app.st.settings.editor_markdown = markdown;
+        settle(&mut w);
+        crate::notes::editor::start_writing(&mut w.app.st.editor, 0);
+        settle(&mut w);
+        // More commands than a pane waits frames for.
+        let mut events: Vec<Event> = (0..40).flat_map(|_| [Event::Text("a".into()), key(Key::Enter)]).collect();
+        events.push(Event::Text("end ".into()));
+        if !at_once {
+            w.frame(std::mem::take(&mut events));
+            assert!(crate::notes::editor::queued(&w.app.st.editor) > 0, "some of it waits");
+        }
+        let pos = w.app.st.split.other_rect().unwrap().center();
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        events.extend([Event::PointerMoved(pos), button(true), button(false), Event::Text("there".into())]);
+        w.through_clicks(events);
+        assert_eq!((open(&w), beside(&w)), (Some("Bio/Lab.md"), Some("Bio/Cells.md")));
+        assert!(w.app.st.save_all());
+        let (cells, lab) = (read(&root, "Bio/Cells.md"), read(&root, "Bio/Lab.md"));
+        assert!(cells.matches('a').count() == 40 && cells.contains("end Cells") && !cells.contains("there"), "{markdown} {at_once}: {cells}");
+        assert!(lab.contains("there") && !lab.contains("end "), "{markdown} {at_once}: {lab}");
+        drop(w);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

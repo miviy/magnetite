@@ -599,6 +599,11 @@ impl Vim {
         }
     }
 
+    /// The clipboard's text came, but the note had lost the keyboard.
+    pub(crate) fn missed(&mut self) {
+        self.asked = None;
+    }
+
     /// The clipboard's text, asked for with [`Surface::ask_clipboard`].
     /// `false` when nothing had asked.
     pub(crate) fn clipboard(&mut self, text: &str, plain: bool, s: &mut dyn Surface) -> bool {

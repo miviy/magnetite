@@ -109,13 +109,19 @@ impl VimMode {
     pub(super) fn new_frame(&mut self, ui: &egui::Ui) {
         let frame = ui.ctx().cumulative_frame_nr();
         let Some(asked) = self.asked.filter(|&asked| asked < frame) else { return };
-        self.asked = None;
+        if asked + 1 < frame {
+            // Answered last frame, unless nothing here had the keyboard then.
+            self.asked = None;
+            self.keys.missed();
+            return;
+        }
         let answer = |e: &Event| matches!(e, Event::Paste(_));
-        let answered = asked + 1 == frame && ui.input(|i| i.events.iter().any(answer));
-        if !answered {
+        if !ui.input(|i| i.events.iter().any(answer)) {
+            self.asked = None;
             self.keys.unanswered();
         } else if !self.keys.asking() {
             // It was for the note open before.
+            self.asked = None;
             ui.input_mut(|i| i.events.iter().position(answer).map(|at| i.events.remove(at)));
         }
     }

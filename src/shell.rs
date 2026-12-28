@@ -283,7 +283,10 @@ struct Cleanup {
 
 impl eframe::App for Shell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        self.clicks.prepare(ctx, input);
+        self.clicks.prepare(ctx, input, |pos, typed| match &mut self.stage {
+            Stage::Running(running) => running.app.hold_press(ctx, pos, typed),
+            _ => None,
+        });
         // An app that waits while its folder moves may carry on: it has to
         // see a gesture end meanwhile.
         let running = match &mut self.stage {
