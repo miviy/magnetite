@@ -34,7 +34,7 @@ const SUB_ROW_H: f32 = 26.0;
 const SUB_ADD_TEXT: i8 = 26;
 /// Width reserved for a subtask row's ↑ ↓ ✕ buttons.
 const SUB_BUTTONS_W: f32 = 70.0;
-const MAX_ESTIMATE_MIN: u32 = 100 * 60;
+pub(crate) const MAX_ESTIMATE_MIN: u32 = 100 * 60;
 const MAX_REPEAT_EVERY: u16 = 999;
 const NOTE_MATCHES: usize = 30;
 const TAG_SUGGESTIONS: usize = 8;

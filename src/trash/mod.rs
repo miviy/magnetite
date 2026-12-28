@@ -297,11 +297,15 @@ fn queue(st: &mut AppState, bin: Bin) -> &mut Queue {
     }
 }
 
-/// The key of what was deleted since `before` was taken from [`marks`], for
+/// The keys of what was deleted since `before` was taken from [`marks`], for
 /// an Undo. Ask before the deletion is saved.
-pub fn deleted_since(st: &AppState, before: [u32; 2]) -> Option<Key> {
-    queues(st).iter().zip(before).find(|((_, q), before)| q.changes != *before)
-        .and_then(|((bin, q), _)| Some(Key { bin: *bin, key: q.added.last()?.key }))
+pub fn deleted_since(st: &AppState, before: [u32; 2]) -> Vec<Key> {
+    let mut keys = Vec::new();
+    for ((bin, q), before) in queues(st).iter().zip(before) {
+        let new = q.changes.wrapping_sub(before) as usize;
+        keys.extend(q.added[q.added.len().saturating_sub(new)..].iter().map(|r| Key { bin: *bin, key: r.key }));
+    }
+    keys
 }
 
 pub fn marks(st: &AppState) -> [u32; 2] {
@@ -634,11 +638,13 @@ pub fn restore(st: &mut AppState, key: Key) -> Option<Restored> {
     }
 }
 
-/// Undo a deletion, from its message.
-pub fn undo(st: &mut AppState, key: Key) {
-    if let Some(done) = restore(st, key) {
-        if done.elsewhere {
-            st.toast(done.message);
+/// Undo what a message says was deleted.
+pub fn undo(st: &mut AppState, keys: &[Key]) {
+    for key in keys {
+        if let Some(done) = restore(st, *key) {
+            if done.elsewhere {
+                st.toast(done.message);
+            }
         }
     }
 }

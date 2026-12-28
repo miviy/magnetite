@@ -51,7 +51,7 @@ const PICK_UP: Duration = Duration::from_secs(20);
 const REACH: Duration = Duration::from_secs(5);
 /// Bump when an older executor could interpret an operation differently.
 /// Older endpoints and requests without this field deserialize as zero.
-const BRIDGE_VERSION: u32 = 4;
+const BRIDGE_VERSION: u32 = 5;
 const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
 
 #[derive(Serialize, Deserialize)]
@@ -439,7 +439,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
             }
             _ => first.to_owned(),
         };
-        let shown = crate::widgets::ellipsize(&first, 80);
+        let shown = crate::widgets::ellipsize(first.trim_end_matches(':'), 80);
         st.assistant_toast(format!("Assistant: {shown}"), deleted);
     }
     // The change is made, saved and shown above like any other, but the
@@ -476,6 +476,13 @@ fn action(args: &Value) -> &str {
 /// Run a call for the data folder at `root`: through the window when it is
 /// open, else directly on the files.
 pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
+    if tool == "notes" {
+        match tools::items(tool, args) {
+            Ok(None) => {}
+            Ok(Some(items)) => return run_items(root, &items),
+            Err(why) => return (Err(why), Vec::new()),
+        }
+    }
     let drawn = match drawn(root, tool, args) {
         Ok(args) => args,
         Err(answer) => return (answer, Vec::new()),
@@ -493,6 +500,58 @@ pub fn run_all(root: &Path, tool: &str, args: &Value) -> super::server::Answer {
         Ok(content) => (outcome, content),
         Err(why) => (Err(why), Vec::new()),
     }
+}
+
+/// Several note calls, one after the other. A change stops at the first that
+/// fails, and the answer says what is done; a look goes on.
+fn run_items(root: &Path, items: &[Value]) -> super::server::Answer {
+    // More than an assistant takes in at once.
+    const MOST_TEXT: usize = 100_000;
+    // Mistakes that show before anything is done.
+    let mut writes = false;
+    for (i, item) in items.iter().enumerate() {
+        match tools::check_write("notes", item) {
+            Ok(w) => writes = w,
+            Err(e) => return (Err(format!("Item {}: {e}. Nothing was changed", i + 1)), Vec::new()),
+        }
+    }
+    let (mut said, mut content) = (String::new(), Vec::<Value>::new());
+    let (mut shown, mut fine) = (0, 0);
+    for (i, item) in items.iter().enumerate() {
+        let (outcome, pictures) = run_all(root, "notes", item);
+        if !said.is_empty() {
+            said.push('\n');
+        }
+        match outcome {
+            Ok(text) => {
+                fine += 1;
+                said.push_str(text.trim_end());
+            }
+            Err(e) if writes => {
+                let done = match i {
+                    0 => "Nothing was changed".to_owned(),
+                    1 => "Item 1 is done, so don't repeat it".to_owned(),
+                    _ => format!("Items 1 to {i} are done, so don't repeat them"),
+                };
+                let left = if i + 1 < items.len() { "; the ones after it weren't tried" } else { "" };
+                return (Err(format!("{said}Item {}: {e}\n{done}{left}.", i + 1)), content);
+            }
+            Err(e) => said.push_str(&format!("Item {}: {e}", i + 1)),
+        }
+        // As much as one answer brings (`pictures::MAX_ANSWER`).
+        let size: usize = pictures.iter().map(|p| p["data"].as_str().map_or(200, str::len)).sum();
+        if shown + size <= 850_000 {
+            shown += size;
+            content.extend(pictures);
+        } else {
+            said.push_str("\n(Its pictures didn't fit: read it by itself)");
+        }
+        if said.len() > MOST_TEXT && i + 1 < items.len() && !writes {
+            said.push_str(&format!("\n(Items {} to {} didn't fit: read them in another call)", i + 2, items.len()));
+            break;
+        }
+    }
+    (if fine > 0 { Ok(said) } else { Err(said) }, content)
 }
 
 /// For a `draw`, its arguments with the finished picture, made here so that
@@ -820,6 +879,27 @@ mod tests {
     }
 
     #[test]
+    fn several_notes_are_read_and_changed_in_one_call() {
+        let root = tmpdir("items");
+        save_settings(&root, access::recommended());
+        run(&root, "notes", &json!({"action": "create", "items": [{"path": "A", "text": "one two"}, {"path": "B", "text": "three"}]})).unwrap();
+        let read = run(&root, "notes", &json!({"action": "read", "items": ["A", "Missing", "B"]})).unwrap();
+        assert!(read.contains("one two") && read.contains("Item 2: ") && read.contains("three"), "{read}");
+        // One that fails stops the rest, and the answer says what is done.
+        let edits = json!({"action": "edit", "path": "A", "items": [{"find": "one", "replace": "1"}, {"find": "nope", "replace": ""}, {"find": "two", "replace": "2"}]});
+        let e = run(&root, "notes", &edits).unwrap_err();
+        assert!(e.contains("Item 2: ") && e.contains("Item 1 is done") && e.contains("weren't tried"), "{e}");
+        assert!(run(&root, "notes", &json!({"action": "read", "path": "A"})).unwrap().contains("1 two"));
+        // A mistake that shows beforehand changes nothing.
+        let e = run(&root, "notes", &json!({"action": "append", "items": [{"path": "A", "text": "x"}, {"path": "A", "texts": "y"}]})).unwrap_err();
+        assert!(e.starts_with("Item 2: ") && e.contains("Nothing was changed"), "{e}");
+        // Each is under the same permission as one alone.
+        assert!(run(&root, "notes", &json!({"action": "delete", "items": ["A", "B"]})).is_err());
+        assert!(!run(&root, "notes", &json!({"action": "read", "path": "A"})).unwrap().contains('x'));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_unreadable_file_is_reported_and_left_as_it_is() {
         let root = tmpdir("unreadable");
         save_settings(&root, access::recommended());
@@ -1050,16 +1130,16 @@ mod tests {
         // A date that is the event's own still deletes all of it.
         run_in_app(&mut st, "calendar", &json!({"action": "delete", "id": id, "date": "2030-01-02"})).unwrap();
         assert!(st.events.event(id).is_none());
-        let toast = st.toasts.iter().rposition(|t| t.undo.is_some()).expect("an undo toast");
-        let key = st.toasts.remove(toast).undo.unwrap();
-        crate::trash::undo(&mut st, key);
+        let toast = st.toasts.iter().rposition(|t| !t.undo.is_empty()).expect("an undo toast");
+        let keys = st.toasts.remove(toast).undo;
+        crate::trash::undo(&mut st, &keys);
         assert_eq!(st.events.event(id).unwrap().title, "Dentist", "back, though the deletion was saved");
         // One day of a series goes without an Undo: the series is still there.
         let added = run_in_app(&mut st, "calendar", &json!({"action": "add", "title": "Gym", "start": "2030-01-02 07:00", "repeat": "every day"})).unwrap();
         let id: u64 = added["Added #".len()..].split(' ').next().unwrap().parse().unwrap();
         let toasts = st.toasts.len();
         run_in_app(&mut st, "calendar", &json!({"action": "delete", "id": id, "date": "2030-01-03"})).unwrap();
-        assert!(st.toasts.len() > toasts && st.toasts.last().unwrap().undo.is_none());
+        assert!(st.toasts.len() > toasts && st.toasts.last().unwrap().undo.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1093,10 +1173,18 @@ mod tests {
         st.selected_task = Some(id);
         run_in_app(&mut st, "tasks", &json!({"action": "delete", "id": id})).unwrap();
         assert_eq!((st.store.task(id).is_none(), st.selected_task), (true, None));
-        let toast = st.toasts.iter().rposition(|t| t.undo.is_some()).expect("an undo toast");
-        let key = st.toasts.remove(toast).undo.unwrap();
-        crate::trash::undo(&mut st, key);
+        let toast = st.toasts.iter().rposition(|t| !t.undo.is_empty()).expect("an undo toast");
+        let keys = st.toasts.remove(toast).undo;
+        crate::trash::undo(&mut st, &keys);
         assert!(st.store.task(id).is_some());
+        // All that one call deleted comes back together.
+        let other = st.store.add_task(inbox, "Me too");
+        run_in_app(&mut st, "tasks", &json!({"action": "delete", "items": [id, other]})).unwrap();
+        assert!(st.store.task(id).is_none() && st.store.task(other).is_none());
+        let toast = st.toasts.pop().unwrap();
+        assert_eq!((toast.text.as_str(), toast.undo.len()), ("Assistant: Deleted 2 tasks", 2));
+        crate::trash::undo(&mut st, &toast.undo);
+        assert!(st.store.task(id).is_some() && st.store.task(other).is_some());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -283,7 +283,7 @@ fn nothing_leaves_the_tasks_before_the_trash_has_it() {
     assert!(st.store.dirty && fs::read_to_string(st.storage.tasks_path()).unwrap().contains("Essay"));
     // Undo works meanwhile, and so does saving again.
     let k = Key { bin: Bin::Tasks, key: st.store.trash.added()[0].key };
-    undo(&mut st, k);
+    undo(&mut st, &[k]);
     assert!(st.store.task(id).is_some());
     save(&mut st);
     st.store.delete_task(id);
