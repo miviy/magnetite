@@ -749,9 +749,15 @@ call runs.
   start-up housekeeping (archiving, tidying the task history). What the operation toasted
   (`AppState::toast_log`) ends the answer. `link` stays in `tools.rs`: it is a text edit, and
   writes the link `Names::wiki_dest` gives.
-* `server.rs` also offers two prompts, `today` and `week`, which run the agenda tool through the
-  same call (and permissions) and hand its text to the chat; `INSTRUCTIONS` asks the assistant to
+* `server.rs` also offers prompts (`PROMPTS`). Those with `days` run the agenda tool through the
+  same call (and permissions) and hand its text to the chat; `quiz` reads the note it is given and
+  sends its pictures along. `INSTRUCTIONS` asks the assistant to
   call the agenda before answering about plans. Prompts cost no context until the user picks one.
+* **Activity.** After each answer the server process, not the window, adds a line to
+  `<data>/.magnetite-mcp-activity.jsonl` (`activity.rs`): when, the name the client gave itself, and
+  what it did, never what a note or an answer said beyond a change's first line. It is off with the setting, cut to its
+  newest half past 256 KB, never copied with the folder, and Settings reads it again when it changed.
+  The client's name is whatever the client says: show it, don't trust it.
 * **`help` and `items`.** `help.rs` is what each tool answers to `help`: the fields that aren't in the
   tool list (`tools::UNLISTED`, a test keeps the two in step) and how notes are written. `items` runs
   the call's action once for each entry (`tools::items`), with the fields beside it as defaults.
@@ -801,7 +807,7 @@ call runs.
 * Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished
   tasks are asked for. Archived rows have no id, since no other action can reach them.
 * Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`
-  fingerprint of the visible schedule. Both prompts must flag partial results. Note reads use 1-based
+  fingerprint of the visible schedule. Prompts that send the agenda must flag partial results. Note reads use 1-based
   lines and Unicode scalar columns. Edits match the LF read view and keep original bytes outside
   the match. The first newline sets the style for inserted text in mixed files.
 * `server::serve` runs calls one at a time while a thread reads stdin, so a

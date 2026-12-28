@@ -10,12 +10,14 @@ use std::sync::Arc;
 
 use eframe::egui::{self, RichText, Ui};
 
-use super::controls::{action_row, button, choice, group, group_title, notice, row, switch_row_if};
+use super::controls::{action_row, button, choice, group, group_title, notice, row, switch_row, switch_row_if};
 use crate::mcp::access::{Area, Perm};
+use crate::mcp::activity::{self, Entry};
 use crate::model::{McpSettings, PictureSize};
 use crate::theme::Palette;
 
 pub(super) const SETUP_ID: &str = "tempo.settings.mcp_setup";
+pub(super) const CALLS_ID: &str = "tempo.settings.mcp_calls";
 pub(super) const COPIED_ID: &str = "tempo.settings.mcp_copied";
 
 /// How an assistant starts Magnetite's server, as each client writes it.
@@ -114,6 +116,127 @@ fn shell(s: &str, windows: bool) -> String {
     }
 }
 
+/// The permissions taken together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Level {
+    LookOnly,
+    Recommended,
+    Everything,
+    /// A mix of the user's own.
+    Custom,
+}
+
+impl Level {
+    const CHOICES: [Self; 3] = [Self::LookOnly, Self::Recommended, Self::Everything];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LookOnly => "Look only",
+            Self::Recommended => "Recommended",
+            Self::Everything => "Everything",
+            Self::Custom => "Custom",
+        }
+    }
+
+    fn allows(self, p: Perm, d: &McpSettings) -> bool {
+        match self {
+            Self::LookOnly => p == p.read() || p == Perm::NotesPictures,
+            Self::Recommended | Self::Custom => p.allowed(d),
+            Self::Everything => true,
+        }
+    }
+
+    fn of(s: &McpSettings, d: &McpSettings) -> Self {
+        Self::CHOICES.into_iter().find(|level| Perm::ALL.iter().all(|p| p.allowed(s) == level.allows(*p, d))).unwrap_or(Self::Custom)
+    }
+
+    fn set(self, s: &mut McpSettings, d: &McpSettings) {
+        if self != Self::Custom {
+            for p in Perm::ALL {
+                *p.slot(s) = self.allows(p, d);
+            }
+        }
+    }
+}
+
+/// The list of calls as last read, and when the file had changed.
+#[derive(Default)]
+pub(super) struct Calls {
+    stamp: Option<(std::time::SystemTime, u64)>,
+    entries: Vec<Entry>,
+    /// Who called, with their last call: the latest first.
+    who: Vec<(String, chrono::NaiveDateTime)>,
+}
+
+impl Calls {
+    fn read(root: &Path) -> Self {
+        // The stamp first: a call added in between is read again.
+        let stamp = activity::stamp(root);
+        let entries = activity::read(root);
+        let mut who: Vec<(String, chrono::NaiveDateTime)> = Vec::new();
+        for e in &entries {
+            if !who.iter().any(|(name, _)| *name == e.who) {
+                who.push((e.who.clone(), e.at));
+            }
+        }
+        Self { stamp, entries, who }
+    }
+}
+
+fn name(who: &str) -> &str {
+    if who.is_empty() { "An assistant" } else { who }
+}
+
+/// What assistants did, and which ones there are. Returns why the list
+/// couldn't be cleared.
+fn activity(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Palette, root: &Path) -> Option<String> {
+    const SHOWN: usize = 200;
+    let id = egui::Id::new(CALLS_ID);
+    let kept = ui.data(|data| data.get_temp::<Arc<Calls>>(id)).filter(|c| c.stamp == activity::stamp(root));
+    let calls = kept.unwrap_or_else(|| {
+        let calls = Arc::new(Calls::read(root));
+        ui.data_mut(|data| data.insert_temp(id, calls.clone()));
+        calls
+    });
+    if s.enabled && s.activity {
+        // Assistants add to it from outside the window.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+    }
+    let mut failed = None;
+    group(ui, "Activity", |ui| {
+        let help = "What each assistant looked at or changed, and when. The list stays in your data folder, and assistants can't read it with Magnetite's tools.";
+        switch_row(ui, "Keep a list of what assistants do", Some(help), &mut s.activity, d.activity);
+        action_row(ui, "Clear the list", None, |ui| {
+            let clear = ui.add_enabled_ui(!calls.entries.is_empty(), |ui| button(ui, "Clear")).inner;
+            if clear.clicked() {
+                failed = activity::clear(root).err().map(|e| format!("Couldn't clear the list: {e}"));
+                // Drawn from the list just dropped: draw the page again.
+                ui.ctx().request_repaint();
+            }
+            clear
+        });
+    });
+    if calls.entries.is_empty() {
+        notice(ui, if s.activity { "No assistant has used this folder yet." } else { "The list is off and empty." });
+        return failed;
+    }
+    let today = crate::model::today();
+    let when = |at| crate::history::when_label(at, today);
+    let people: Vec<String> = calls.who.iter().take(8).map(|(who, at)| format!("{} ({})", name(who), when(*at))).collect();
+    notice(ui, &format!("Last used by {}.", people.join(", ")));
+    ui.add_space(4.0);
+    let line = ui.text_style_height(&egui::TextStyle::Body);
+    let rows = calls.entries.len().min(SHOWN);
+    egui::ScrollArea::vertical().id_salt(CALLS_ID).max_height(240.0).min_scrolled_height(240.0).auto_shrink([false, true]).show_rows(ui, line, rows, |ui, range| {
+        for e in &calls.entries[range] {
+            let text = format!("{}  \u{b7}  {}  \u{b7}  {}", when(e.at), name(&e.who), e.what);
+            let text = RichText::new(text).color(if e.failed { pal.warn } else { ui.visuals().text_color() });
+            ui.add(egui::Label::new(text).truncate());
+        }
+    });
+    failed
+}
+
 /// A folder being chosen in the system's dialog.
 pub type Pick = Option<std::sync::mpsc::Receiver<crate::feeds::Picked>>;
 
@@ -140,6 +263,13 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
     notice(ui, intro);
 
     ui.add_enabled_ui(s.enabled, |ui| {
+        group(ui, "Permissions", |ui| {
+            let help = "Look only: see tasks, events and notes, change nothing. Recommended: also add, and change what keeps earlier versions. \
+                        Everything: also delete, change events and move notes. Below you can set each one yourself.";
+            let mut level = Level::of(s, d);
+            row(ui, "What assistants may do", Some(help), &mut level, Level::Recommended, |ui, v| choice(ui, v, &Level::CHOICES, Level::label));
+            level.set(s, d);
+        });
         for area in Area::ALL {
             group(ui, area.label(), |ui| {
                 for p in Perm::ALL.into_iter().filter(|p| p.area() == area) {
@@ -157,14 +287,6 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
                 }
             });
         }
-        let recommended = Perm::ALL.iter().all(|p| p.allowed(s) == p.allowed(d));
-        ui.add_space(8.0);
-        let restore = ui.add_enabled_ui(!recommended, |ui| button(ui, "Use recommended permissions")).inner;
-        if restore.on_disabled_hover_text("These are the recommended permissions").clicked() {
-            for p in Perm::ALL {
-                *p.slot(s) = p.allowed(d);
-            }
-        }
         notice(
             ui,
             "An assistant can only add, change or delete what it may see. \
@@ -174,6 +296,7 @@ pub(super) fn page(ui: &mut Ui, s: &mut McpSettings, d: &McpSettings, pal: &Pale
         );
     });
 
+    let failed = activity(ui, s, d, pal, root).or(failed);
     connect(ui, pal, &setup);
     failed
 }
@@ -374,6 +497,24 @@ mod tests {
         assert_eq!(shell("@list", true), "'@list'");
         assert_eq!(shell("it\u{2019}s", true), "'it\u{2019}\u{2019}s'");
         assert_eq!(toml("a\nb\u{7f}"), "\"a\\u000Ab\\u007F\"");
+    }
+
+    #[test]
+    fn a_level_sets_every_permission_and_is_told_from_them() {
+        let d = McpSettings::default();
+        let mut s = d.clone();
+        assert_eq!(Level::of(&s, &d), Level::Recommended);
+        for level in Level::CHOICES {
+            level.set(&mut s, &d);
+            assert_eq!(Level::of(&s, &d), level);
+        }
+        assert!(Perm::ALL.iter().all(|p| p.allowed(&s)));
+        Level::LookOnly.set(&mut s, &d);
+        assert!(s.notes_read && s.notes_pictures && !s.notes_add && !s.tasks_add && !s.calendar_change);
+        s.tasks_add = true;
+        assert_eq!(Level::of(&s, &d), Level::Custom);
+        Level::Custom.set(&mut s, &d);
+        assert!(s.tasks_add && !s.notes_add, "a mix of one's own is left alone");
     }
 
     #[test]

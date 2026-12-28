@@ -617,13 +617,30 @@ fn the_mcp_page_sets_permissions_and_turns_assistants_off() {
     assert!(window.st.settings.mcp.enabled);
     window.click_switch("Delete tasks");
     assert!(window.st.settings.mcp.tasks_delete);
-    window.click_switch("Replace and edit text");
-    assert!(!window.st.settings.mcp.notes_change);
-    window.scroll_to("Use recommended permissions");
-    window.click_label("Use recommended permissions");
+    window.click_label("Custom");
+    window.click_label("Look only");
+    assert!(!window.st.settings.mcp.notes_add && window.st.settings.mcp.notes_read);
+    window.click_label("Look only");
+    window.click_label("Recommended");
     assert_eq!(window.st.settings.mcp, McpSettings { enabled: true, ..McpSettings::default() });
 
+    window.click_switch("Replace and edit text");
+    assert!(!window.st.settings.mcp.notes_change);
+    window.click_switch("Replace and edit text");
+
+    // What assistants did, as the server writes it down.
+    window.scroll_to("No assistant has used this folder yet.");
+    let root = window.st.storage.root.clone();
+    let line = r#"{"at":"2020-01-02T10:00:00","who":"Claude","what":"Notes, read: Diary"}"#;
+    std::fs::write(root.join(crate::mcp::activity::FILE), format!("{line}\n")).unwrap();
+    window.scroll_to("Program to run");
+    assert!(window.labels.iter().any(|(l, _)| l.contains("Claude") && l.contains("Notes, read: Diary")), "{:?}", window.labels);
+    window.click_label("Clear");
+    assert!(!root.join(crate::mcp::activity::FILE).exists());
+
     window.scroll_to("Claude Code");
+    // Scrolled past its end, the page glides back.
+    window.finish_transition();
     window.click_label("Claude Code");
     window.scroll_to("claude mcp remove --scope user magnetite");
     let setup = |w: &Window| w.ctx.data(|d| d.get_temp::<Arc<mcp::Setup>>(temp_id(mcp::SETUP_ID)));

@@ -527,6 +527,7 @@ fn forget_temp_state(ctx: &egui::Context) {
 fn forget_mcp_state(d: &mut egui::util::IdTypeMap) {
     d.remove::<Arc<mcp::Setup>>(temp_id(mcp::SETUP_ID));
     d.remove::<(egui::Id, f64)>(temp_id(mcp::COPIED_ID));
+    d.remove::<Arc<mcp::Calls>>(temp_id(mcp::CALLS_ID));
 }
 
 // ===========================================================================

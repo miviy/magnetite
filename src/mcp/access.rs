@@ -224,6 +224,11 @@ pub fn needs(tool: &str, action: &str) -> Option<Perm> {
     })
 }
 
+/// Whether the action changes something, for the list of what was done.
+pub fn changes(tool: &str, action: &str) -> bool {
+    needs(tool, action).is_some_and(|p| p != p.read() && p != Perm::NotesPictures)
+}
+
 /// Why a call may not run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {

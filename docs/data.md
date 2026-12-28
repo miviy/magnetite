@@ -54,6 +54,7 @@ Magnetite/
     note-marks.json           which notes you pinned and starred (paths only)
   Exports/                    calendar and task exports
   .magnetite-mcp              while Magnetite is open: how its MCP server reaches the window
+  .magnetite-mcp-activity.jsonl  what AI assistants did, for Settings; stays behind when the folder is copied
 ```
 
 ## Back up or move to another computer
