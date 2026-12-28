@@ -292,6 +292,11 @@ pub fn require(s: &McpSettings, perm: Perm) -> Result<(), Refused> {
     if perm.allowed(s) { Ok(()) } else { Err(Refused::Denied(perm.doing())) }
 }
 
+/// What the user turned off, when the error `text` says that.
+pub(super) fn denied(text: &str) -> Option<&'static str> {
+    Perm::ALL.into_iter().map(Perm::doing).find(|doing| text.contains(&Refused::Denied(doing).message()))
+}
+
 /// Assistants allowed in, with every permission on, for tests of what the
 /// tools do.
 #[cfg(test)]

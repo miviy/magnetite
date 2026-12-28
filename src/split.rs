@@ -352,7 +352,7 @@ impl AppState {
     }
 
     /// Open a second pane on the right, showing `section`.
-    fn open_pane(&mut self, section: Section) {
+    pub(crate) fn open_pane(&mut self, section: Section) {
         // Details that were beside their list would now cover it.
         if self.details_fit && (self.split.width - GAP) / 2.0 < DETAILS_BESIDE {
             self.selected_task = None;

@@ -2534,7 +2534,7 @@ fn name_chars(s: &str) -> impl Iterator<Item = char> + '_ {
     s.trim().chars().map(|c| if c == '_' || c == '-' { ' ' } else { c }).flat_map(char::to_lowercase)
 }
 
-fn name_eq(a: &str, b: &str) -> bool {
+pub(crate) fn name_eq(a: &str, b: &str) -> bool {
     name_chars(a).eq(name_chars(b))
 }
 
