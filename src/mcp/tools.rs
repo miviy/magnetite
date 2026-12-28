@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::plan::Plan;
 use crate::events::{Calendar, Event, EventStore, Scope};
-use crate::model::{self, Id, ImageStorage, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
+use crate::model::{self, Id, ImageStorage, PictureSource, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::notes::format::{self, Format};
 use crate::notes::images;
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
@@ -27,7 +27,8 @@ use crate::storage::Storage;
 use super::sections::{self, Target};
 use super::access;
 use super::planning;
-use super::pictures::{picture_in, Find, Picture, Pictures, FULL_SIDE};
+use super::pictures::{self, picture_in, Find, Picture, Pictures, FULL_SIDE};
+use super::{redraw, web};
 
 /// The stores a tool call works on, and the moment it runs at.
 pub struct Cx<'a> {
@@ -95,11 +96,11 @@ const DESCRIBED: [Described; 3] = [
         about: "The user's notes, by path; folders end in /.",
         notes: &[
             ("search", "search: all words, or \"a phrase\"."),
-            ("read", "read: offset, limit in lines; pictures=false for none."),
+            ("read", "read: offset, limit in lines; pictures=false."),
             ("write", "write replaces all; needs version from read."),
             ("edit", "edit: unique find, replace."),
-            ("add_picture", "add_picture: file into path, after find; text describes it."),
-            ("draw", "draw: a diagram; without text it says how."),
+            ("add_picture", "add_picture: file (path, https) into path after find; text describes it."),
+            ("draw", "draw: a diagram, or change one in file; no text: how."),
             ("move", "move to `to`: links follow."),
             ("organize", "organize: folders, pins, stars."),
             ("history", HISTORY),
@@ -112,10 +113,10 @@ const DESCRIBED: [Described; 3] = [
         title: "Calendar",
         about: "The user's events.",
         notes: &[
-            ("list", "list: query without days looks at every date."),
+            ("list", "list: query alone looks at every date."),
             ("free", "free: gaps between events."),
-            ("update", "update changes a whole repeat unless date is given."),
-            ("delete", "delete a repeat with date or series=true."),
+            ("update", "update without date changes a whole repeat."),
+            ("delete", "delete a repeat: date or series=true."),
             ("history", HISTORY),
             ("help", MANY),
         ],
@@ -142,8 +143,8 @@ fn field_schemas(tool: &str) -> Value {
             "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces"},
             "notes": {"type": "string", "description": "Replaces"},
             "subtasks": {"type": "array", "items": {"type": "string"}, "description": "Replaces; \"[x] \" = done"},
-            "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
-            "remind": {"type": "string", "description": "30m (before due), at 4pm, a moment, auto, \"\" = none"},
+            "repeat": {"type": "string", "description": "every 2 weeks; \"\" stops"},
+            "remind": {"type": "string", "description": "30m (before due), at 4pm, auto, \"\" = none"},
             "items": {"type": "array", "items": {}},
             "query": {"type": "string"},
             "show": {"enum": ["open", "done", "all"]},
@@ -151,7 +152,7 @@ fn field_schemas(tool: &str) -> Value {
             "offset": {"type": "integer"}
         }),
         "notes" => json!({
-            "path": {"type": "string", "description": "School/Essay.md, a unique name, or Essay#Heading"},
+            "path": {"type": "string", "description": "School/Essay.md, unique name or Essay#Heading"},
             "to": {"type": "string"},
             "text": {"type": "string"},
             "find": {"type": "string"},
@@ -169,14 +170,14 @@ fn field_schemas(tool: &str) -> Value {
             "id": {"type": "integer"},
             "title": {"type": "string"},
             "start": {"type": "string", "description": "YYYY-MM-DD HH:MM or fri 5pm; no time = all day"},
-            "end": {"type": "string", "description": "Time or moment; all day: last day"},
+            "end": {"type": "string", "description": "Time; all day: last day"},
             "calendar": {"type": "string"},
             "location": {"type": "string"},
             "notes": {"type": "string"},
-            "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
+            "repeat": {"type": "string", "description": "every 2 weeks; \"\" stops"},
             "from": {"type": "string"},
             "days": {"type": "integer", "description": "7 (default) to 42"},
-            "date": {"type": "string", "description": "update/delete one occurrence"},
+            "date": {"type": "string"},
             "series": {"type": "boolean"},
             "items": {"type": "array", "items": {}},
             "query": {"type": "string"}
@@ -192,7 +193,7 @@ pub fn list(s: &model::McpSettings) -> Value {
         tools.push(json!({
             "name": "agenda",
             "title": "Agenda",
-            "description": "The user's plans and free time: overdue tasks, each day's events and deadlines.",
+            "description": "The user's overdue tasks, and each day's events, deadlines and free time.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,7 +239,8 @@ pub fn list(s: &model::McpSettings) -> Value {
             fields.insert("action".into(), json!({"enum": on}));
         }
         // Without these two, a client takes a tool for one that can destroy.
-        let mut hints = json!({"openWorldHint": false});
+        let web = tool.name == "notes" && s.pictures_from == PictureSource::Anywhere && on.contains(&"add_picture");
+        let mut hints = json!({"openWorldHint": web});
         if on.iter().all(|action| write_fields(tool.name, action).is_none()) {
             hints["readOnlyHint"] = true.into();
         } else if on.iter().all(|action| write_fields(tool.name, action).is_none() || matches!(*action, "add" | "create" | "append" | "add_picture" | "draw" | "organize" | "restore")) {
@@ -273,8 +275,8 @@ fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("calendar", "delete") => &["id", "date", "series"],
         ("calendar", "organize") => &["calendar", "rename", "color", "visible", "remove"],
         ("notes", "create" | "append") => &["path", "text"],
-        ("notes", "add_picture") => &["path", "file", "find", "text"],
-        ("notes", "draw") => &["path", "find", "text", DRAWN],
+        ("notes", "add_picture") => &["path", "file", "find", "text", MADE],
+        ("notes", "draw") => &["path", "file", "version", "find", "text", MADE],
         ("notes", "write") => &["path", "text", "version"],
         ("notes", "edit") => &["path", "find", "replace"],
         ("notes", "link") => &["path", "to", "find"],
@@ -300,7 +302,7 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
         ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
         ("notes", "links" | "outline") => &["path"],
-        ("notes", "find_pictures") => &["query", "limit", "offset"],
+        ("notes", "find_pictures") => &["path", "query", "limit", "offset"],
         _ => return None,
     })
 }
@@ -482,10 +484,11 @@ pub(super) const TASK_FIELDS: &[&str] = &[
     "action", "items", "plan", "merge", "important", "estimate", "hide_until", "note", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset", "group", "tag", "rename", "color", "remove", "trash", "version",
 ];
-pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", "kind", "pin", "star", "trash", DRAWN];
-/// The finished picture of a `draw`, in hex: the server puts it in place of
-/// what the assistant wrote (`bridge::drawn`).
-pub(super) const DRAWN: &str = "png";
+pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", "kind", "pin", "star", "trash", MADE];
+/// What the server made ready for the window (`bridge::ready`), which an
+/// assistant can't send: the finished picture of a `draw`, in hex, or the
+/// file that a downloaded picture is in.
+pub(super) const MADE: &str = "made";
 pub(super) const EVENT_FIELDS: &[&str] =
     &["action", "items", "minutes", "between", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query", "rename", "color", "visible", "remove", "trash", "version", "limit", "offset"];
 
@@ -1504,16 +1507,26 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
     let found = resolve_note(cx.notes, path);
     let target = match found {
         // Not a note: a picture in the notes folder, shown larger than in one.
-        Err(_) if images::attach::looks_like_image(Path::new(path.trim())) => {
+        Err(_) if web::is_address(path) || images::attach::looks_like_image(Path::new(path.trim())) => {
             if !allowed {
                 return Err("Not allowed: the user has turned off seeing pictures for assistants in Magnetite (Settings > AI assistants).".into());
             }
-            let rel = path.trim().trim_start_matches('/').replace('\\', "/");
-            // In a folder the user picked, its full path; else one in the notes folder.
-            let folders = cx.settings.mcp.picture_folders.clone();
-            let picked = folders.iter().any(|f| Path::new(path.trim()).starts_with(f));
-            let rel = if picked { path.trim().to_owned() } else { rel };
-            cx.pictures = Pictures { side: FULL_SIDE, items: vec![Picture { rel: rel.clone(), line: None }], folders, ..Pictures::default() };
+            let mut pictures = Pictures::allowed(&cx.settings.mcp, FULL_SIDE);
+            let full = pictures::typed(path);
+            let inside = path.trim().trim_start_matches('/').replace('\\', "/");
+            // In a folder the user picked, or anywhere they allow, its full
+            // path; else one in the notes folder.
+            let elsewhere = full.is_absolute()
+                && (pictures.folders.iter().any(|f| full.starts_with(f)) || pictures.from != PictureSource::Folders && !cx.notes.root.join(&inside).is_file());
+            let rel = if web::is_address(path) {
+                path.trim().to_owned()
+            } else if elsewhere {
+                full.to_str().ok_or("path can't be used")?.to_owned()
+            } else {
+                inside
+            };
+            pictures.items.push(Picture { rel: rel.clone(), line: None });
+            cx.pictures = pictures;
             return Ok(rel);
         }
         _ => Target::find(cx.notes, path)?,
@@ -1533,7 +1546,7 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
     if !markdown || !wanted {
         return Ok(out);
     }
-    let (pictures, outside) = Pictures::in_note(&rel, &text, shown, &cx.notes.root, cx.settings.mcp.picture_size.side(), &cx.settings.mcp.picture_folders);
+    let (pictures, outside) = Pictures::in_note(&rel, &text, shown, &cx.notes.root, &cx.settings.mcp);
     if !allowed {
         if !pictures.items.is_empty() {
             out.push_str("(The user has turned off pictures for assistants)\n");
@@ -1612,7 +1625,12 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
         }
         "find_pictures" => {
             let find = Find { query: a.str("query")?.unwrap_or("").trim().to_lowercase(), offset: a.count("offset", 0, usize::MAX >> 1)?, limit: a.limit(DEFAULT_ROWS, MAX_ROWS)? };
-            cx.pictures = Pictures { folders: cx.settings.mcp.picture_folders.clone(), find: Some(find), ..Pictures::default() };
+            let s = &cx.settings.mcp;
+            let folders = match a.str("path")?.map(str::trim).filter(|p| !p.is_empty()) {
+                None => pictures::usual_folders(s),
+                Some(path) => vec![pictures::folder(s, path, &cx.notes.root)?],
+            };
+            cx.pictures = Pictures { folders, find: Some(find), ..Pictures::default() };
             Ok(String::new())
         }
         "add_picture" => add_picture(cx, a),
@@ -1771,8 +1789,8 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
     Ok(format!("Linked {} to {target} with {link}", from.label()))
 }
 
-/// Copy a picture from a folder the user picked into the notes folder, and
-/// show it in a note.
+/// Copy a picture into the notes folder from where the user lets pictures
+/// come from, and show it in a note.
 fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
     let target = Target::find(cx.notes, a.need_str("path")?)?;
     let rel = target.rel.clone();
@@ -1780,12 +1798,20 @@ fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
         return Err(format!("{rel} can't show pictures: only Markdown notes can"));
     }
     let file = a.need_str("file")?.trim();
-    let folders = &cx.settings.mcp.picture_folders;
-    if !Path::new(file).is_absolute() {
-        return Err("file must be a full path, as find_pictures lists it".into());
-    }
-    let cannot = |why: String| format!("{file} can't be added: {why}");
-    let source = picture_in(Path::new(file), folders.iter().map(Path::new), "a folder the user picked for pictures (notes find_pictures lists what is)").map_err(cannot)?;
+    let s = &cx.settings.mcp;
+    let cannot = |why: String| if web::is_data(file) { format!("The picture can't be added: {why}") } else { format!("{file} can't be added: {why}") };
+    let source = match a.str(MADE)? {
+        Some(made) => Path::new(made).to_owned(),
+        None => {
+            let path = pictures::typed(file);
+            if !path.is_absolute() {
+                return Err("file must be a full path, as find_pictures lists it, or an https address".into());
+            }
+            let root = (s.pictures_from != PictureSource::Folders).then_some(cx.notes.root.as_path());
+            let folders = s.picture_folders.iter().map(Path::new).chain(root);
+            picture_in(&path, folders, root, "a folder the user picked for pictures (notes find_pictures lists what is)").map_err(cannot)?
+        }
+    };
     if std::fs::metadata(&source).is_ok_and(|m| m.len() > MAX_ADDED) {
         return Err(cannot(format!("it is larger than {} MB", MAX_ADDED / (1024 * 1024))));
     }
@@ -1801,12 +1827,16 @@ fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
     let added = cx.notes.add_image(&rel, &source, storage, &cx.notes.image_folder).map_err(|e| cannot(e.to_string()))?;
     let alt = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or_else(|| added.alt.clone());
     let markup = images::links::markup(&alt, &added.dest);
-    show_added(cx, &target, find, &markup, added).map(|(rel, _)| format!("Added a picture to {rel}\n{markup}"))
+    show_added(cx, &target, find, &markup, added).map(|(rel, _)| {
+        let from = if web::is_address(file) { format!(" from {}", web::site(file)) } else { String::new() };
+        format!("Added a picture{from} to {rel}\n{markup}")
+    })
 }
 
-/// Keep a drawing the server made from the assistant's text, and show it.
+/// Keep a drawing the server made from the assistant's text, and show it: a
+/// new one, or in place of the one in `file`.
 fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
-    let Some(png) = a.str(DRAWN)? else { return Ok(super::draw::HELP.into()) };
+    let Some(png) = a.str(MADE)? else { return Ok(super::draw::HELP.into()) };
     let target = Target::find(cx.notes, a.need_str("path")?)?;
     let rel = target.rel.clone();
     if !cx.notes.holds_image_links(&rel) {
@@ -1815,34 +1845,67 @@ fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
     let byte = |pair: &[u8]| std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok());
     let png = png.as_bytes().chunks(2).map(byte).collect::<Option<Vec<u8>>>().ok_or("The drawing arrived damaged")?;
     let opened = crate::notes::drawing::file::read(&png).map_err(|e| e.to_string())?.ok_or("The drawing arrived damaged")?;
-    let find = a.str("find")?.filter(|f| !f.is_empty());
-    let text = read_note(cx.notes, &rel)?;
-    with_picture(&text[target.range(&text, cx.settings)?], find, "![](a.png)")?;
-    let title = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or_else(|| "Diagram".into());
+    let title = a.str("text")?.map(alt_text).filter(|t| !t.is_empty());
     let storage = images::attach::storage_for(&rel, cx.settings.image_storage);
-    let name: String = title.chars().take(60).collect();
-    // With its ending, since a title may hold a dot.
-    let name = format!("{}.png", name.trim());
-    let added = cx.notes.add_made_image(&rel, &png, &name, opened.shown.round() as u16, storage, &cx.notes.image_folder);
-    let added = added.map_err(|e| format!("The drawing can't be kept: {e}"))?;
-    let (markup, file) = (added.markup.clone(), added.file.clone());
-    let (rel, line) = show_added(cx, &target, find, &markup, added)?;
+    let keep = |cx: &Cx, name: &str| {
+        let added = cx.notes.add_made_image(&rel, &png, name, opened.shown.round() as u16, storage, &cx.notes.image_folder);
+        added.map_err(|e| format!("The drawing can't be kept: {e}"))
+    };
+    let text = read_note(cx.notes, &rel)?;
+    let (file, line, said) = if let Some(old) = a.str("file")? {
+        if a.str("find")?.is_some_and(|f| !f.is_empty()) {
+            return Err("find is for a new drawing: this one stays where it is".into());
+        }
+        // Again what the assistant saw: the window can have saved it since.
+        let was = redraw::open(&cx.notes.root, old)?;
+        if a.str("version")? != Some(redraw::version(&was.drawing).as_str()) {
+            return Err(redraw::STALE.into());
+        }
+        let relink = |part: &str, dest: &str| redraw::relink(part, &rel, old, dest, title.as_deref(), opened.shown / was.shown);
+        // Look before keeping it, so that a note without it leaves nothing behind.
+        relink(&text[target.range(&text, cx.settings)?], "a.png")?;
+        let added = keep(cx, &redraw::next_name(&cx.notes.root, old))?;
+        let (dest, file) = (added.dest.clone(), added.file.clone());
+        let (rel, line) = keep_added(cx, &target, added, &dest, |part| relink(part, &dest))?;
+        let said = format!(
+            "Changed a drawing in {rel}\nThe one before stays as {old}, and an earlier version of the note shows it.\n{}",
+            redraw::items(file.as_deref().unwrap_or(old), &opened, cx.settings)
+        );
+        (file, line, said)
+    } else {
+        let find = a.str("find")?.filter(|f| !f.is_empty());
+        with_picture(&text[target.range(&text, cx.settings)?], find, "![](a.png)")?;
+        let name: String = title.unwrap_or_else(|| "Diagram".into()).chars().take(60).collect();
+        // With its ending, since a title may hold a dot.
+        let added = keep(cx, &format!("{}.png", name.trim()))?;
+        let (markup, file) = (added.markup.clone(), added.file.clone());
+        let (rel, line) = show_added(cx, &target, find, &markup, added)?;
+        let said = format!("Drew a diagram in {rel}\n{markup}\nThe user can edit it in Magnetite, and draw with its path as file changes it.");
+        (file, line, said)
+    };
     if let Some(file) = file.filter(|_| cx.settings.mcp.notes_pictures) {
         // So that the assistant sees how it came out.
-        cx.pictures = Pictures { side: cx.settings.mcp.picture_size.side(), items: vec![Picture { rel: file, line: Some(line) }], ..Default::default() };
+        cx.pictures = Pictures::allowed(&cx.settings.mcp, cx.settings.mcp.picture_size.side());
+        cx.pictures.items.push(Picture { rel: file, line: Some(line) });
     }
-    Ok(format!("Drew a diagram in {rel}\n{markup}\nThe user can edit it in Magnetite. To change it yourself, draw it again and edit this line out."))
+    Ok(said)
 }
 
 /// Put `markup` for a picture that was just `added` into the note, or take
 /// the picture's file back. Returns the note and the line it is on.
 fn show_added(cx: &mut Cx, target: &Target, find: Option<&str>, markup: &str, added: images::attach::Added) -> Result<(String, usize), String> {
+    keep_added(cx, target, added, markup, |part| with_picture(part, find, markup))
+}
+
+/// Change a part of the note so that it shows `added`, or take the file
+/// back. The line is the one `mark` is on.
+fn keep_added(cx: &mut Cx, target: &Target, added: images::attach::Added, mark: &str, edit: impl FnOnce(&str) -> Result<String, String>) -> Result<(String, usize), String> {
     let copy = added.file.filter(|_| !added.reused).and_then(|f| cx.notes.identity_of(&f).map(|identity| (f, identity)));
     let mut line = 0;
     let settings = cx.settings;
     let changed = change_note(cx, &target.rel, |old| {
-        let new = target.edit(old, settings, |part| with_picture(part, find, markup))?;
-        line = new.find(markup).map_or(0, |at| new[..at].matches('\n').count()) + 1;
+        let new = target.edit(old, settings, edit)?;
+        line = new.find(mark).map_or(0, |at| new[..at].matches('\n').count()) + 1;
         Ok(new)
     });
     if let (Err(_), Some((file, identity))) = (&changed, copy) {
@@ -3675,6 +3738,7 @@ mod tests {
     fn a_read_brings_the_pictures_on_the_lines_it_shows() {
         let mut w = World::new("pictures");
         w.settings.mcp.picture_folders.clear();
+        w.settings.mcp.pictures_from = PictureSource::Folders;
         let far = std::env::temp_dir().join("elsewhere.png");
         let text = format!("![a](Lab.assets/a.png) ![b](../b%20c.png)\n`![no](no.png)`\n![far](<{}>)\n![a](Lab.assets/a.png)\n", far.display());
         w.ok("notes", json!({"action":"create","path":"Physics/Lab","text":text}));
@@ -3698,7 +3762,7 @@ mod tests {
         assert!(w.call("notes", json!({"action":"read","path":"b c.png"})).unwrap_err().starts_with("Not allowed"));
         w.settings.mcp.notes_pictures = true;
         assert_eq!(w.ok("notes", json!({"action":"read","path":"/b c.png"})), "b c.png");
-        assert_eq!(w.pictures, Pictures { side: FULL_SIDE, items: vec![Picture { rel: "b c.png".into(), line: None }], folders: w.settings.mcp.picture_folders.clone(), ..Pictures::default() });
+        assert_eq!(w.pictures, Pictures { side: FULL_SIDE, items: vec![Picture { rel: "b c.png".into(), line: None }], from: PictureSource::Folders, folders: w.settings.mcp.picture_folders.clone(), ..Pictures::default() });
         assert!(w.call("notes", json!({"action":"read","path":"Lab","pictures":"no"})).is_err());
     }
 
@@ -3713,6 +3777,7 @@ mod tests {
         }
         std::fs::write(picked.join("fake.png"), "no picture").unwrap();
         w.settings.mcp.picture_folders = vec![picked.to_str().unwrap().to_owned()];
+        w.settings.mcp.pictures_from = PictureSource::Folders;
         // What is elsewhere stays unknown, whether it exists or not.
         for name in ["private.png", "none.png"] {
             let refused = w.call("notes", json!({"action":"create","path":format!("{name}.md"),"text":"x"})).and_then(|_| w.call("notes", json!({"action":"add_picture","path":name,"file":w_path(&w.root, name)})));
@@ -3751,6 +3816,14 @@ mod tests {
         assert_eq!(std::fs::read(w.root.join("Notes database/Lab.assets/board.png")).unwrap(), png);
         w.settings.mcp.picture_folders.clear();
         assert!(w.call("notes", add(file("board.png"), json!({}))).unwrap_err().contains("pick a folder"));
+        // Anywhere: what isn't a picture is still refused, and so is the trash.
+        w.settings.mcp.pictures_from = PictureSource::Computer;
+        std::fs::create_dir_all(w.root.join("Notes database/.trash")).unwrap();
+        std::fs::write(w.root.join("Notes database/.trash/old.png"), &png).unwrap();
+        assert!(w.ok("notes", add(file(".hidden/board.png"), json!({}))).starts_with("Added a picture to Lab.md"));
+        for refused in [file("fake.png"), w_path(&w.root, "Notes database/.trash/old.png"), "board.png".into()] {
+            assert!(w.call("notes", add(refused.clone(), json!({}))).is_err(), "{refused}");
+        }
     }
 
     #[test]
@@ -3788,7 +3861,7 @@ mod tests {
             let elsewhere = |f: &str| (f == "version" && tool != "notes") || (matches!(f, "limit" | "offset") && tool == "calendar");
             let unlisted = |f: &str| UNLISTED.contains(&f) || elsewhere(f);
             let mut keys: Vec<String> = schema.as_object().unwrap().keys().cloned().collect();
-            let mut want: Vec<String> = fields.iter().filter(|s| **s != DRAWN && !unlisted(s)).map(|s| s.to_string()).collect();
+            let mut want: Vec<String> = fields.iter().filter(|s| **s != MADE && !unlisted(s)).map(|s| s.to_string()).collect();
             keys.sort();
             want.sort();
             assert_eq!(keys, want, "{tool}");

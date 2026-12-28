@@ -602,6 +602,10 @@ fn picture_folders_are_picked_and_removed() {
     window.scroll_to("/scans");
     window.click_label("Remove");
     assert_eq!(window.st.settings.mcp.picture_folders, ["/scans"]);
+    window.scroll_to("Pictures from");
+    window.click_label("Anywhere");
+    window.click_label("Picked folders");
+    assert_eq!(window.st.settings.mcp.pictures_from, crate::model::PictureSource::Folders);
 }
 
 #[test]

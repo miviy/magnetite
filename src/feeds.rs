@@ -45,7 +45,7 @@ fn calendar_address(input: &str) -> Result<&str, String> {
         return Err("That address is too long.".into());
     }
     if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("A calendar address can't contain spaces.".into());
+        return Err("An address can't contain spaces.".into());
     }
     let scheme_end = s.find("://").ok_or("Paste a link that starts with https:// or webcal://.")?;
     let rest = &s[scheme_end + 3..];
@@ -88,7 +88,7 @@ pub type Fetched = Result<ics::Imported, String>;
 pub fn start_fetch(url: String, ctx: egui::Context) -> Receiver<Fetched> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("magnetite-feed".into()).spawn(move || {
-        let result = fetch(&url).and_then(|bytes| ics::parse(&String::from_utf8_lossy(&bytes)));
+        let result = fetch_calendar(&url).and_then(|bytes| ics::parse(&String::from_utf8_lossy(&bytes)));
         let _ = tx.send(result);
         ctx.request_repaint();
     });
@@ -130,9 +130,10 @@ pub(crate) fn hide_console(_cmd: &mut Command) {
 }
 
 /// Supply the private URL over stdin so process listings only show options.
-fn curl() -> Command {
+fn curl(max: usize, accept: &str) -> Command {
     let mut cmd = system_tool("/usr/bin/curl", "curl.exe", "curl");
-    let max = ics::MAX_BYTES.to_string();
+    let max = max.to_string();
+    let accept = format!("Accept: {accept}");
     let agent = format!("Magnetite/{}", env!("CARGO_PKG_VERSION"));
     cmd.args([
         "-q", // must come first: ignore ~/.curlrc
@@ -156,7 +157,7 @@ fn curl() -> Command {
         "--user-agent",
         &agent,
         "--header",
-        "Accept: text/calendar, text/plain;q=0.8, */*;q=0.5",
+        &accept,
         "--config",
         "-",
     ]);
@@ -172,43 +173,80 @@ fn curl_url_config(url: &str) -> Result<String, String> {
     Ok(format!("url = \"{url}\"\n"))
 }
 
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
+fn fetch_calendar(url: &str) -> Result<Vec<u8>, String> {
     let config = curl_url_config(url)?;
-    let mut child = curl().spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "Refreshing linked calendars needs curl, which wasn't found on this computer.".to_string(),
-        _ => format!("Could not start curl: {e}"),
+    fetch(&config, ics::MAX_BYTES, "text/calendar, text/plain;q=0.8, */*;q=0.5").map_err(|e| match e {
+        Failed::NoCurl => "Refreshing linked calendars needs curl, which wasn't found on this computer.".into(),
+        Failed::TooLarge => format!("The calendar is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)),
+        Failed::Curl(code, said) => curl_error(code, &said),
+        Failed::Other(why) => why,
+    })
+}
+
+/// Why a download failed.
+pub(crate) enum Failed {
+    NoCurl,
+    TooLarge,
+    /// How curl ended, and what it said.
+    Curl(Option<i32>, String),
+    Other(String),
+}
+
+/// Download at most `max` bytes. `config` tells curl the address.
+fn fetch(config: &str, max: usize, accept: &str) -> Result<Vec<u8>, Failed> {
+    let mut child = curl(max, accept).spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Failed::NoCurl,
+        _ => Failed::Other(format!("Could not start curl: {e}")),
     })?;
     let sent = child.stdin.take().expect("curl stdin is piped").write_all(config.as_bytes());
     if let Err(e) = sent {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("Could not send the calendar address to curl: {e}"));
+        return Err(Failed::Other(format!("Could not send the address to curl: {e}")));
     }
     let mut body = Vec::new();
     if let Some(out) = child.stdout.take() {
         // Never hold more than the limit, whatever the server sends.
-        let read = out.take(ics::MAX_BYTES as u64 + 1).read_to_end(&mut body);
-        if read.is_err() || body.len() > ics::MAX_BYTES {
+        let read = out.take(max as u64 + 1).read_to_end(&mut body);
+        if read.is_err() || body.len() > max {
             let _ = child.kill();
         }
         if let Err(e) = read {
             // Reap it, so no finished curl lingers.
             let _ = child.wait();
-            return Err(format!("Download failed: {e}"));
+            return Err(Failed::Other(format!("Download failed: {e}")));
         }
     }
     let mut err = String::new();
     if let Some(e) = child.stderr.take() {
         let _ = e.take(4096).read_to_string(&mut err);
     }
-    let status = child.wait().map_err(|e| format!("Download failed: {e}"))?;
-    if body.len() > ics::MAX_BYTES {
-        return Err(format!("The calendar is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)));
+    let status = child.wait().map_err(|e| Failed::Other(format!("Download failed: {e}")))?;
+    if body.len() > max || status.code() == Some(63) {
+        return Err(Failed::TooLarge);
     }
-    if status.success() {
-        return Ok(body);
-    }
-    Err(curl_error(status.code(), &err))
+    if status.success() { Ok(body) } else { Err(Failed::Curl(status.code(), err)) }
+}
+
+/// Download a picture from an `https://` address on the public web, for an
+/// assistant the user lets do that (`mcp::web`).
+pub(crate) fn fetch_picture(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let config = curl_url_config(url)?;
+    fetch(&config, max, "image/png, image/jpeg, image/webp, image/gif, image/bmp, */*;q=0.1").map_err(|e| match e {
+        Failed::NoCurl => "downloading needs curl, which isn't on this computer".into(),
+        Failed::TooLarge => format!("it is larger than {} MB", max / (1024 * 1024)),
+        Failed::Curl(Some(22), said) => match said.split_whitespace().last().filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())) {
+            Some(code) => format!("the site answered with error {code}"),
+            None => "the site refused the request".into(),
+        },
+        Failed::Curl(Some(1), _) => "it leads to an address that isn't https".into(),
+        Failed::Curl(Some(6 | 7), _) => "the site can't be reached".into(),
+        Failed::Curl(Some(28), _) => "the site took too long to answer".into(),
+        Failed::Curl(Some(47), _) => "it leads to too many other addresses".into(),
+        Failed::Curl(Some(code), _) => format!("the download failed (curl error {code})"),
+        Failed::Curl(None, _) => "the download was interrupted".into(),
+        Failed::Other(why) => why,
+    })
 }
 
 /// A short, friendly reason for a failed download (never the address).
@@ -231,7 +269,6 @@ fn curl_error(code: Option<i32>, stderr: &str) -> String {
             "The secure connection failed (the server's certificate isn't trusted).".into()
         }
         Some(47) => "Too many redirects.".into(),
-        Some(63) => format!("The calendar is larger than {} MB.", ics::MAX_BYTES / (1024 * 1024)),
         Some(c) => format!("The download failed (curl error {c})."),
         None => "The download was interrupted.".into(),
     }
@@ -595,7 +632,7 @@ mod tests {
 
     #[test]
     fn curl_runs_https_only_without_a_shell_or_config() {
-        let cmd = curl();
+        let cmd = curl(ics::MAX_BYTES, "text/calendar");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[0], "-q");
         for pair in [["--proto", "=https"], ["--proto-redir", "=https"], ["--max-redirs", "5"]] {
@@ -604,7 +641,7 @@ mod tests {
         assert!(args.contains(&"--max-filesize".to_string()));
         assert!(args.ends_with(&["--config".to_string(), "-".to_string()]));
         assert!(!args.iter().any(|arg| arg.contains("://")));
-        assert!(fetch("http://example.com/a.ics").is_err());
+        assert!(fetch_calendar("http://example.com/a.ics").is_err());
     }
 
     #[test]

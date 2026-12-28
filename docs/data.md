@@ -147,7 +147,7 @@ Only a folder that holds nothing but files counts as an image folder: a folder o
 
 Other notes that show a picture from a note's image folder, or from a folder you rename or move, keep showing it: their links follow the file. A picture still copying when you type, move or rename the note still goes where you dropped it. The image links in earlier versions follow too, the note's own and other notes', so a restored version still shows its pictures.
 
-Magnetite shows PNG, JPEG, GIF, WebP and BMP images up to 100 MB from files on your computer; it never downloads pictures that a note links on the web.
+Magnetite shows PNG, JPEG, GIF, WebP and BMP images up to 100 MB from files on your computer; it never downloads pictures that a note links on the web. (An assistant you connected can download one that it names itself, unless you turn that off: see [AI assistants](ai-assistants.md#what-assistants-can-do).)
 
 On Windows, a picture linked from another computer (`//server/folder/photo.png`) loads only if that network folder is connected to a drive letter or holds your notes or your user folder, because merely looking at it signs you in to that computer. You can still click one to open it.
 

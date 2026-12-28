@@ -307,6 +307,7 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Mcp, "Activity", "Keep a list of what assistants do", "ai mcp log history connected used"),
     e(T::Mcp, "Activity", "Clear the list", "ai mcp log history activity delete"),
     e(T::Mcp, "Notes", "Picture size", "assistant ai mcp images photos detail"),
+    e(T::Mcp, "Notes", "Pictures from", "assistant ai mcp images photos add web download anywhere computer folders privacy access"),
     e(T::Mcp, "Notes", "Picture folders", "assistant ai mcp images photos add downloads screenshots access"),
     e(T::Advanced, "Magnetite folder", "Folder", "data location where path notes database open show reveal finder explorer copy"),
     e(T::Advanced, "Magnetite folder", "Move or change", "move copy relocate another folder location drive"),
@@ -390,7 +391,7 @@ pub(super) fn row_to_mark(entry: &Entry, s: &Settings) -> Option<&'static str> {
         (SettingsTab::Appearance, "Cursor height") if !s.caret.shape().has_height() => "Cursor style",
         (SettingsTab::Updates, "Day") if s.update_frequency != "weekly" => "How often",
         (SettingsTab::Updates, "Time") if s.update_frequency == "launch" => "How often",
-        (SettingsTab::Mcp, "Picture size" | "Picture folders") if !s.mcp.notes_pictures || !s.mcp.notes_read => "See pictures in notes",
+        (SettingsTab::Mcp, "Picture size" | "Pictures from" | "Picture folders") if !s.mcp.notes_pictures || !s.mcp.notes_read => "See pictures in notes",
         (_, label) => label,
     })
 }

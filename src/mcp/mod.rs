@@ -11,6 +11,7 @@ pub mod activity;
 mod manage;
 pub mod bridge;
 mod draw;
+mod redraw;
 mod help;
 mod history;
 mod organize;
@@ -19,6 +20,7 @@ mod planning;
 mod sections;
 mod server;
 pub mod tools;
+mod web;
 
 use std::path::Path;
 
