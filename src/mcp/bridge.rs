@@ -32,6 +32,7 @@ use super::access::{self, Refused};
 use super::manage;
 use super::pictures::Pictures;
 use super::tools::{self, Cx, Outcome};
+use crate::plan::Plan;
 use crate::events::EventStore;
 use crate::history::events::EventHistory;
 use crate::history::log::{History, Versioned};
@@ -391,6 +392,8 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
             store: &mut st.store,
             events: &mut st.events,
             notes: &mut st.notes,
+            plan: &mut st.plan,
+            plan_problem: None,
             settings: &st.settings,
             storage: &st.storage,
             now: crate::model::now(),
@@ -437,7 +440,8 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     if outcome.is_ok() && writes && (matches!(tool, "tasks" | "calendar") || st.store.dirty) {
         // On disk before the assistant hears it worked. A failed save stays
         // queued, and the window keeps retrying it.
-        let saved = if tool == "calendar" { st.save_events() } else { st.save_tasks() };
+        // The plan after the tasks it points to.
+        let saved = if tool == "calendar" { st.save_events() } else { st.save_tasks().and_then(|()| st.storage.save_plan(&mut st.plan)) };
         if let (Err(e), Ok(text)) = (saved, outcome.as_mut()) {
             text.push_str(&format!("\nChanged in Magnetite but not saved to disk yet ({e}); Magnetite keeps trying. Don't repeat the change.\n"));
         }
@@ -760,6 +764,9 @@ fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> O
     // A link is written by the name it is found by, old names included.
     let needs_tasks = tool == "tasks" || (tool == "agenda" && settings.mcp.tasks_read) || (tool == "notes" && action(args) == "link");
     let needs_events = tool == "calendar" || (tool == "agenda" && settings.mcp.calendar_read);
+    let free = tool == "calendar" && action(args) == "free" && settings.mcp.tasks_read;
+    let needs_tasks = needs_tasks || free;
+    let needs_plan = needs_tasks && tool != "notes";
     let mut store = if needs_tasks { read_tasks(&storage)? } else { TaskStore::default() };
     let mut events = if needs_events { read_events(&storage)? } else { EventStore::default() };
     let mut notes = NoteStore::new(storage.notes_root());
@@ -768,7 +775,19 @@ fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> O
     notes.markdown_in_text = settings.markdown_in_text;
     let mut task_log = (writes && tool == "tasks").then(|| TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path()));
     let mut event_log = (writes && tool == "calendar").then(|| EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path()));
-    let mut cx = Cx { store: &mut store, events: &mut events, notes: &mut notes, settings: &settings, storage: &storage, now: crate::model::now(), touched: Vec::new(), pictures: Pictures::default() };
+    let (mut plan, plan_problem) = if needs_plan { read_plan(&storage) } else { Default::default() };
+    let mut cx = Cx {
+        store: &mut store,
+        events: &mut events,
+        notes: &mut notes,
+        plan: &mut plan,
+        plan_problem,
+        settings: &settings,
+        storage: &storage,
+        now: crate::model::now(),
+        touched: Vec::new(),
+        pictures: Pictures::default(),
+    };
     let mut outcome = tools::call(&mut cx, tool, args);
     *pictures = std::mem::take(&mut cx.pictures);
     if outcome.is_err() || !writes {
@@ -779,6 +798,8 @@ fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> O
         warning = keep_versions(log, &store);
         storage.save_tasks(&mut store).map_err(|e| format!("Couldn't save tasks: {e}"))?;
     }
+    // After the tasks it points to.
+    storage.save_plan(&mut plan).map_err(|e| format!("The tasks are saved, but the plan couldn't be: {e}"))?;
     if let Some(log) = event_log.as_mut().filter(|_| events.dirty) {
         warning = keep_versions(log, &events);
         storage.save_events(&mut events).map_err(|e| format!("Couldn't save the calendar: {e}"))?;
@@ -875,6 +896,18 @@ fn read_settings(storage: &Storage) -> Result<Settings, String> {
             Err(e) => Err(blocked(&e)),
         },
         Err(e) => Err(blocked(&e)),
+    }
+}
+
+fn read_plan(storage: &Storage) -> (Plan, Option<String>) {
+    let read = match fs::read(storage.plan_path()) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Plan::default()),
+        Err(e) => Err(e.to_string()),
+    };
+    match read {
+        Ok(plan) => (plan, None),
+        Err(e) => (Plan::default(), Some(format!("plan.json can't be read ({e}). Open Magnetite to recover it."))),
     }
 }
 
@@ -980,6 +1013,14 @@ mod tests {
         }
         let read = run(&root, "notes", &json!({"action": "read", "items": ["L1", "L2", "L3", "L4"]})).unwrap();
         assert!(read.len() < tools::MOST_TEXT + 200 && read.ends_with("(Items 3 to 4 didn't fit: read them in another call)"), "{}", read.len());
+        // The plan is a file of its own, and one that can't be read is left alone.
+        run(&root, "tasks", &json!({"action": "add", "title": "Read", "plan": "today"})).unwrap();
+        assert!(run(&root, "tasks", &json!({"action": "list", "plan": "today"})).unwrap().contains("Read"));
+        let plan = Storage::new(root.clone()).plan_path();
+        fs::write(&plan, "{ not json").unwrap();
+        assert!(run(&root, "tasks", &json!({"action": "add", "title": "Write", "plan": "today"})).unwrap_err().contains("plan.json"));
+        run(&root, "tasks", &json!({"action": "add", "title": "Other"})).unwrap();
+        assert_eq!(fs::read_to_string(&plan).unwrap(), "{ not json");
         // A task finds its note though nothing listed the notes before.
         run(&root, "tasks", &json!({"action": "add", "items": [{"title": "Essay", "note": "A"}]})).unwrap();
         // Each is under the same permission as one alone.

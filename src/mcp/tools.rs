@@ -16,6 +16,7 @@ use std::path::Path;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{json, Map, Value};
 
+use crate::plan::Plan;
 use crate::events::{Calendar, Event, EventStore, Scope};
 use crate::model::{self, Id, ImageStorage, Priority, ReminderChoice, Settings, Status, Subtask, Task, TaskPlace, TaskStore};
 use crate::notes::format::{self, Format};
@@ -25,6 +26,7 @@ use crate::storage::Storage;
 
 use super::sections::{self, Target};
 use super::access;
+use super::planning;
 use super::pictures::{picture_in, Find, Picture, Pictures, FULL_SIDE};
 
 /// The stores a tool call works on, and the moment it runs at.
@@ -32,6 +34,10 @@ pub struct Cx<'a> {
     pub store: &'a mut TaskStore,
     pub events: &'a mut EventStore,
     pub notes: &'a mut NoteStore,
+    /// What is planned on which day.
+    pub plan: &'a mut Plan,
+    /// Why the plan can't be used, when its file can't be read.
+    pub plan_problem: Option<String>,
     pub settings: &'a Settings,
     /// Where finished tasks go once they are archived.
     pub storage: &'a Storage,
@@ -72,7 +78,7 @@ struct Described {
 /// Points to `help` for the fields in [`UNLISTED`], which no schema has.
 const MANY: &str = "help: items for several at once, more fields.";
 #[cfg(test)]
-const UNLISTED: &[&str] = &["merge", "important", "estimate", "hide_until", "note", "until", "alert", "url"];
+const UNLISTED: &[&str] = &["merge", "important", "estimate", "hide_until", "note", "until", "alert", "url", "plan", "minutes", "between"];
 
 const DESCRIBED: [Described; 3] = [
     Described {
@@ -106,6 +112,7 @@ const DESCRIBED: [Described; 3] = [
         about: "The user's events.",
         notes: &[
             ("list", "list: query without days looks at every date."),
+            ("free", "free: gaps between events."),
             ("update", "update changes a whole repeat unless date is given."),
             ("delete", "delete a repeat with date or series=true."),
             ("help", MANY),
@@ -166,7 +173,7 @@ fn field_schemas(tool: &str) -> Value {
             "notes": {"type": "string"},
             "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
             "from": {"type": "string"},
-            "days": {"type": "integer", "description": "list: 7 (default) to 42"},
+            "days": {"type": "integer", "description": "7 (default) to 42"},
             "date": {"type": "string", "description": "update/delete one occurrence"},
             "series": {"type": "boolean"},
             "items": {"type": "array", "items": {}},
@@ -250,10 +257,10 @@ pub fn list(s: &model::McpSettings) -> Value {
 /// must never silently broaden it (e.g. calendar "from" instead of "date").
 fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
     Some(match (tool, action) {
-        ("tasks", "add") => &["title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "important", "estimate", "hide_until", "note"],
+        ("tasks", "add") => &["title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "important", "estimate", "hide_until", "note", "plan"],
         ("tasks", "update") => &[
             "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "merge", "repeat", "remind", "important", "estimate",
-            "hide_until", "note",
+            "hide_until", "note", "plan",
         ],
         ("tasks", "delete") => &["id"],
         ("calendar", "add") => &["title", "start", "end", "calendar", "location", "notes", "repeat", "until", "alert", "url"],
@@ -275,10 +282,11 @@ fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
 /// everything as what was asked for.
 fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
     Some(match (tool, action) {
-        ("tasks", "list") => &["query", "show", "status", "priority", "due", "list", "folder", "tags", "limit", "offset"],
+        ("tasks", "list") => &["query", "show", "status", "priority", "due", "list", "folder", "tags", "plan", "limit", "offset"],
         ("tasks", "get") => &["id"],
         ("tasks", "lists") | (_, "help") => &[],
         ("calendar", "list") => &["query", "from", "days", "calendar"],
+        ("calendar", "free") => &["from", "days", "minutes", "between"],
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
         ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
         ("notes", "links" | "outline") => &["path"],
@@ -374,6 +382,7 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
     // are live, so put back what it touched.
     let writes = check_write(tool, args)?;
     let tasks_before = (writes && tool == "tasks").then(|| cx.store.clone());
+    let plan_before = (writes && tool == "tasks").then(|| cx.plan.clone());
     let events_before = (writes && tool == "calendar").then(|| cx.events.clone());
     let several = items(tool, args)?;
     let named_note = |call: &Value| call.get("note").is_some_and(|n| !n.is_null());
@@ -391,6 +400,9 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
     if outcome.is_err() {
         if let Some(before) = tasks_before {
             *cx.store = before;
+        }
+        if let Some(before) = plan_before {
+            *cx.plan = before;
         }
         if let Some(before) = events_before {
             *cx.events = before;
@@ -434,7 +446,7 @@ fn all_or_none(cx: &mut Cx, tool: &str, items: &[Value], writes: bool) -> Outcom
 }
 
 const TASK_FIELDS: &[&str] = &[
-    "action", "items", "merge", "important", "estimate", "hide_until", "note", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
+    "action", "items", "plan", "merge", "important", "estimate", "hide_until", "note", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset",
 ];
 pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", DRAWN];
@@ -442,7 +454,7 @@ pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text
 /// what the assistant wrote (`bridge::drawn`).
 pub(super) const DRAWN: &str = "png";
 const EVENT_FIELDS: &[&str] =
-    &["action", "items", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query"];
+    &["action", "items", "minutes", "between", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query"];
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -460,7 +472,7 @@ impl<'a> Args<'a> {
         Ok(Self(map))
     }
 
-    fn bool(&self, key: &str) -> Result<Option<bool>, String> {
+    pub(super) fn bool(&self, key: &str) -> Result<Option<bool>, String> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -480,7 +492,7 @@ impl<'a> Args<'a> {
         self.str(key)?.ok_or_else(|| format!("{key} is required"))
     }
 
-    fn int(&self, key: &str) -> Result<Option<i64>, String> {
+    pub(super) fn int(&self, key: &str) -> Result<Option<i64>, String> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             // Some clients send numbers as strings.
@@ -494,16 +506,16 @@ impl<'a> Args<'a> {
         Id::try_from(id).map_err(|_| "id must be positive".to_string())
     }
 
-    fn count(&self, key: &str, default: usize, max: usize) -> Result<usize, String> {
+    pub(super) fn count(&self, key: &str, default: usize, max: usize) -> Result<usize, String> {
         Ok(self.int(key)?.map_or(default, |n| n.clamp(0, max as i64) as usize))
     }
 
     /// A page size: at least one row, so "more" always moves on.
-    fn limit(&self, default: usize, max: usize) -> Result<usize, String> {
+    pub(super) fn limit(&self, default: usize, max: usize) -> Result<usize, String> {
         Ok(self.count("limit", default, max)?.max(1))
     }
 
-    fn strs(&self, key: &str) -> Result<Option<Vec<String>>, String> {
+    pub(super) fn strs(&self, key: &str) -> Result<Option<Vec<String>>, String> {
         match self.0.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Array(items)) => items
@@ -533,7 +545,7 @@ impl<'a> Args<'a> {
 
 /// A date with an optional time: ISO forms first (what assistants write),
 /// then everything the quick-add bar understands ("fri 5pm", "tomorrow").
-fn when(text: &str, cx: &Cx) -> Result<(NaiveDate, Option<NaiveTime>), String> {
+pub(super) fn when(text: &str, cx: &Cx) -> Result<(NaiveDate, Option<NaiveTime>), String> {
     let t = text.trim();
     let (d, time) = read_when(t, cx)?;
     // Far-off years would overflow the date arithmetic that follows.
@@ -601,15 +613,15 @@ fn repeat_rule(text: &str, cx: &Cx) -> Result<Option<model::Recurrence>, String>
     }
 }
 
-fn day(d: NaiveDate) -> String {
+pub(super) fn day(d: NaiveDate) -> String {
     d.format("%a %Y-%m-%d").to_string()
 }
 
-fn hm(t: NaiveTime) -> String {
+pub(super) fn hm(t: NaiveTime) -> String {
     t.format("%H:%M").to_string()
 }
 
-fn clears(text: &str) -> bool {
+pub(super) fn clears(text: &str) -> bool {
     let t = text.trim();
     t.is_empty() || t.eq_ignore_ascii_case("none")
 }
@@ -677,6 +689,11 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
     (today, days, see_tasks, see_events).hash(&mut page.view);
     page.section(&mut out, "Overdue", overdue.iter().map(|t| format!("- task {}", task_line(cx, t, true))));
 
+    if see_tasks {
+        let left = cx.plan.carried(today, cx.store);
+        let left = left.iter().filter_map(|(_, id)| cx.store.task(*id)).filter(|t| !t.is_overdue(cx.now) && t.due.is_none_or(|d| d > last));
+        page.section(&mut out, "Planned earlier, not done", left.map(|t| format!("- task {}", task_line(cx, t, true))));
+    }
     let occurrences = if see_events { occurrences(cx.events, today, days, |_| true) } else { Vec::new() };
     for i in 0..days {
         let d = today + Duration::days(i as i64);
@@ -686,12 +703,20 @@ fn agenda(cx: &mut Cx, a: &Args) -> Outcome {
         let day_start = d.and_time(NaiveTime::MIN);
         let events: Vec<_> =
             occurrences.iter().filter(|(e, s)| s.date() == d || (*s < day_start && *s + e.duration() > day_start)).collect();
-        let count = events.len() + due.len();
+        // Meant for that day though due on another.
+        let planned: Vec<&Task> = if see_tasks {
+            let there = |e: &crate::plan::Entry| cx.store.task(e.task).filter(|t| !crate::plan::is_done(e, t) && t.due != Some(d) && !t.is_overdue(cx.now));
+            cx.plan.day(d).iter().filter_map(there).collect()
+        } else {
+            Vec::new()
+        };
+        let count = events.len() + due.len() + planned.len();
         if count == 0 && offset == 0 {
             out.push_str(&format!("{}:\n- nothing scheduled\n", day(d)));
         }
         let rows = events.into_iter().map(|(e, start)| format!("- event {}", event_line(cx.events, e, *start, start.date() < d)))
-            .chain(due.into_iter().map(|t| format!("- task {}", task_line(cx, t, false))));
+            .chain(due.into_iter().map(|t| format!("- task {}", task_line(cx, t, false))))
+            .chain(planned.into_iter().map(|t| format!("- planned task {}", task_line(cx, t, true))));
         page.section(&mut out, &day(d), rows);
     }
 
@@ -749,6 +774,7 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
             if done {
                 cx.store.set_status(id, Status::Done);
             }
+            planning::set(cx, a, id)?;
             let t = cx.store.task(id).ok_or("The task vanished")?;
             Ok(format!("Added {}", task_line(cx, t, true)))
         }
@@ -779,6 +805,7 @@ fn tasks(cx: &mut Cx, a: &Args) -> Outcome {
                 let next = cx.store.task(id).and_then(|t| t.due).map(day).unwrap_or_default();
                 note = format!(" (repeats: next due {next})");
             }
+            planning::set(cx, a, id)?;
             let t = cx.store.task(id).ok_or("The task vanished")?;
             Ok(format!("Updated {}{note}", task_line(cx, t, true)))
         }
@@ -999,6 +1026,13 @@ fn reminder(text: &str, t: &Task, cx: &Cx) -> Result<NaiveDateTime, String> {
 }
 
 fn list_tasks(cx: &mut Cx, a: &Args) -> Outcome {
+    if let Some(days) = a.str("plan")?.filter(|p| !p.trim().is_empty()) {
+        let known = ["action", "plan", "limit", "offset"];
+        if let Some((other, _)) = a.0.iter().find(|(k, v)| !known.contains(&k.as_str()) && !v.is_null()) {
+            return Err(format!("plan lists the plan of a day by itself; it doesn't go with {other}"));
+        }
+        return planning::list(cx, days, a.limit(DEFAULT_ROWS, MAX_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?);
+    }
     let status = a.str("status")?.map(read_status).transpose()?;
     let show = a.str("show")?.unwrap_or(if status == Some(Status::Done) { "done" } else { "open" });
     if !matches!(show, "open" | "done" | "all") {
@@ -1162,7 +1196,7 @@ fn sort_open(v: &mut [&Task]) {
 }
 
 /// `#42 Pay rent · due Mon 2026-12-07 17:00 (overdue) · Bills · high · #home`
-fn task_line(cx: &Cx, t: &Task, with_date: bool) -> String {
+pub(super) fn task_line(cx: &Cx, t: &Task, with_date: bool) -> String {
     let mut s = format!("#{} {}", t.id, t.title);
     let mut part = |p: String| {
         s.push_str(" \u{b7} ");
@@ -1201,6 +1235,9 @@ fn task_line(cx: &Cx, t: &Task, with_date: bool) -> String {
             Some(f) => format!("{} (folder {})", list.name, f.name),
             None => list.name.clone(),
         });
+    }
+    if let Some(planned) = cx.plan.open_day(t) {
+        part(format!("planned {}", day(planned)));
     }
     if t.priority != Priority::None {
         part(t.priority.label().to_lowercase());
@@ -2069,6 +2106,7 @@ fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
             out.push_str(&format!("Calendars: {}\n", names.join(", ")));
             Ok(out)
         }
+        "free" => planning::free(cx, a),
         "add" => {
             let title = model::clean_name(a.need_str("title")?, "");
             if title.is_empty() {
@@ -2389,7 +2427,7 @@ fn find_events(cx: &Cx, from: Option<NaiveDate>, query: &str, wanted: impl Fn(&E
 }
 
 /// Every occurrence overlapping `days` days from `from`, by start.
-fn occurrences(events: &EventStore, from: NaiveDate, days: usize, wanted: impl Fn(&Event) -> bool) -> Vec<(&Event, NaiveDateTime)> {
+pub(super) fn occurrences(events: &EventStore, from: NaiveDate, days: usize, wanted: impl Fn(&Event) -> bool) -> Vec<(&Event, NaiveDateTime)> {
     let start = from.and_time(NaiveTime::MIN);
     let until = start + Duration::days(days as i64);
     let mut out = Vec::new();
@@ -2461,6 +2499,8 @@ mod tests {
         store: TaskStore,
         events: EventStore,
         notes: NoteStore,
+        plan: Plan,
+        plan_problem: Option<String>,
         settings: Settings,
         root: PathBuf,
         /// What the last call sends along.
@@ -2475,7 +2515,7 @@ mod tests {
             let notes = NoteStore::new(root.join("Notes database"));
             // Every permission on: these tests are about what the tools do.
             let settings = Settings { mcp: access::everything(), ..Settings::default() };
-            Self { store: TaskStore::with_defaults(), events: EventStore::with_defaults(), notes, settings, root, pictures: Pictures::default() }
+            Self { store: TaskStore::with_defaults(), events: EventStore::with_defaults(), notes, plan: Plan::default(), plan_problem: None, settings, root, pictures: Pictures::default() }
         }
 
         fn call(&mut self, tool: &str, args: Value) -> Outcome {
@@ -2483,6 +2523,8 @@ mod tests {
                 store: &mut self.store,
                 events: &mut self.events,
                 notes: &mut self.notes,
+                plan: &mut self.plan,
+                plan_problem: self.plan_problem.clone(),
                 settings: &self.settings,
                 storage: &Storage::new(self.root.clone()),
                 now: d(2026, 12, 9).and_hms_opt(8, 0, 0).unwrap(),
@@ -2784,6 +2826,54 @@ mod tests {
     }
 
     #[test]
+    fn tasks_are_planned_on_days_and_free_time_is_found() {
+        let mut w = World::new("plan");
+        w.ok("tasks", json!({"action": "add", "plan": "today", "items": [{"title": "Read", "estimate": 45}, {"title": "Essay", "due": "2026-12-20"}, "Shop"]}));
+        let ids: Vec<u64> = ["Read", "Essay", "Shop"].iter().map(|t| w.task(t).id).collect();
+        let order = |out: &str| ["Read", "Essay", "Shop"].map(|t| out.find(&format!(" {t} ")).unwrap_or(usize::MAX));
+        let listed = w.ok("tasks", json!({"action": "list", "plan": "today"}));
+        let [read, essay, shop] = order(&listed);
+        assert!(read < essay && essay < shop && shop < usize::MAX, "{listed}");
+        // The order of a call is the order of the day.
+        w.ok("tasks", json!({"action": "update", "plan": "today", "items": [ids[2], ids[0], ids[1]]}));
+        let [read, essay, shop] = order(&w.ok("tasks", json!({"action": "list", "plan": "today"})));
+        assert!(shop < read && read < essay);
+        assert_eq!(w.task("Essay").due, Some(d(2026, 12, 20)), "the due date stays");
+        let agenda = w.ok("agenda", json!({}));
+        assert!(agenda.contains("- planned task #") && agenda.contains("Essay \u{b7} due Sun 2026-12-20 \u{b7} Inbox \u{b7} planned Wed 2026-12-09"), "{agenda}");
+        // All or nothing takes the plan along.
+        let before = w.plan.clone();
+        assert!(w.call("tasks", json!({"action": "update", "plan": "fri", "items": [ids[0], 9_999]})).is_err());
+        assert_eq!(w.plan, before);
+        w.ok("tasks", json!({"action": "update", "id": ids[0], "plan": "2026-12-08"}));
+        assert!(w.ok("tasks", json!({"action": "list", "plan": "today"})).contains("left from Tue 2026-12-08"));
+        assert!(w.ok("agenda", json!({})).contains("Planned earlier, not done:\n- task #"));
+        w.ok("tasks", json!({"action": "update", "id": ids[0], "plan": ""}));
+        assert!(!w.ok("tasks", json!({"action": "list", "plan": "2026-12-01..2026-12-31"})).contains("Read"));
+        assert!(w.call("tasks", json!({"action": "list", "plan": "today", "query": "x"})).is_err());
+        w.plan_problem = Some("broken".into());
+        assert_eq!(w.call("tasks", json!({"action": "update", "id": ids[0], "plan": "today"})), Err("broken".into()));
+        w.plan_problem = None;
+
+        // It is 08:00 on Wednesday the 9th.
+        w.ok("calendar", json!({"action": "add", "items": [
+            {"title": "Class", "start": "2026-12-09 09:00", "end": "10:00"},
+            {"title": "Lab", "start": "2026-12-09 09:30", "end": "11:15"},
+            {"title": "Trip", "start": "2026-12-10"},
+            {"title": "Night", "start": "2026-12-10 21:00", "end": "2026-12-11 09:00"},
+        ]}));
+        let free = w.ok("calendar", json!({"action": "free", "days": 3}));
+        assert!(free.contains("Wed 2026-12-09: 08:00-09:00 (1 h), 11:15-22:00 (10 h 45 min) \u{b7} 2 tasks planned\n"), "{free}");
+        assert!(free.contains("Thu 2026-12-10: 08:00-21:00 (13 h) \u{b7} all day: Trip\n"), "{free}");
+        assert!(free.contains("Fri 2026-12-11: 09:00-22:00 (13 h)\n"), "{free}");
+        let free = w.ok("calendar", json!({"action": "free", "days": 1, "minutes": 90, "between": "08:00-24:00"}));
+        assert!(free.contains(": 11:15-24:00 (12 h 45 min)"), "{free}");
+        for wrong in ["9", "12:00-10:00", "a-b"] {
+            assert!(w.call("calendar", json!({"action": "free", "between": wrong})).is_err());
+        }
+    }
+
+    #[test]
     fn mistakes_are_named_so_the_assistant_can_fix_them() {
         let mut w = World::new("mistakes");
         let e = w.call("tasks", json!({"action": "add", "title": "x", "due_date": "fri"})).unwrap_err();
@@ -2806,6 +2896,8 @@ mod tests {
             store: &mut TaskStore::default(),
             events: &mut EventStore::default(),
             notes: &mut NoteStore::new(w.root.join("Notes database")),
+            plan: &mut Plan::default(),
+            plan_problem: None,
             settings: &w.settings,
             storage: &Storage::new(w.root.clone()),
             now: at(2026, 12, 9, 8, 0),
@@ -3608,7 +3700,7 @@ mod tests {
         // Every client sends this with each conversation: keep it lean.
         let size = |s| serde_json::to_string(&list(s)).unwrap().len();
         let (all, usual) = (size(&access::everything()), size(&access::recommended()));
-        assert!(all < 3_900 && usual < 3_600, "tool list is {all} bytes, and {usual} as recommended");
+        assert!(all < 4_000 && usual < 3_750, "tool list is {all} bytes, and {usual} as recommended");
         let all = list(&access::everything());
         let names: Vec<_> = all.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["agenda", "tasks", "notes", "calendar"]);
@@ -3631,7 +3723,7 @@ mod tests {
         let mut s = access::recommended();
         let tool = |s: &model::McpSettings, name: &str| list(s).as_array().unwrap().iter().find(|t| t["name"] == name).cloned();
         let calendar = tool(&s, "calendar").unwrap();
-        assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "add", "help"]));
+        assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "free", "add", "help"]));
         assert!(calendar["description"].as_str().unwrap().ends_with("Turned off by the user: update, delete."), "{calendar}");
         assert!(calendar["inputSchema"]["properties"].get("series").is_none() && calendar["inputSchema"]["properties"].get("start").is_some());
         assert_eq!(calendar["annotations"], json!({"openWorldHint": false, "destructiveHint": false}));

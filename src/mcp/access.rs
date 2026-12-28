@@ -20,7 +20,7 @@ pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > A
 /// The actions of each tool, as their schemas list them.
 pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists", "help"];
 pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "outline", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "draw", "move", "delete", "help"];
-pub const EVENT_ACTIONS: &[&str] = &["list", "add", "update", "delete", "help"];
+pub const EVENT_ACTIONS: &[&str] = &["list", "free", "add", "update", "delete", "help"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -209,7 +209,7 @@ pub fn needs(tool: &str, action: &str) -> Option<Perm> {
         ("tasks", "add") => TasksAdd,
         ("tasks", "update") => TasksChange,
         ("tasks", "delete") => TasksDelete,
-        ("calendar", "list" | "help") => CalendarRead,
+        ("calendar", "list" | "free" | "help") => CalendarRead,
         ("calendar", "add") => CalendarAdd,
         ("calendar", "update") => CalendarChange,
         ("calendar", "delete") => CalendarDelete,
