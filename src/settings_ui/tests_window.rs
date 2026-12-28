@@ -383,6 +383,28 @@ fn theme_menus_keep_dark_and_light_choices_separate() {
 }
 
 #[test]
+fn theme_menus_keep_their_height_after_a_choice() {
+    let mut window = Window::new("theme-height", egui::vec2(1180.0, 760.0));
+    window.open_page(SettingsTab::Appearance);
+    for dark in [false, true] {
+        let mut chosen = theme::chosen(&window.st.settings, dark).name;
+        let mut first = None;
+        // From the top of the menu, where the most options come after.
+        for t in theme::THEMES.iter().filter(|t| t.dark == dark).take(3).cycle().skip(1).take(4) {
+            // The closed menu's name comes before the open menu's options.
+            window.click_label(chosen);
+            let option = window.position(t.name);
+            let menu = window.ctx.layer_id_at(option).unwrap();
+            let height = window.ctx.memory(|m| m.area_rect(menu.id)).unwrap().height();
+            assert_eq!(height, *first.get_or_insert(height), "the menu changed height after choosing {chosen}");
+            window.click(option);
+            assert_eq!(theme::chosen(&window.st.settings, dark).id, t.id);
+            chosen = t.name;
+        }
+    }
+}
+
+#[test]
 fn theme_menu_fits_after_the_window_shrinks() {
     let mut window = Window::new("theme-resize", egui::vec2(660.0, 720.0));
     window.open_page(SettingsTab::Appearance);
