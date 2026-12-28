@@ -1310,8 +1310,9 @@ fn native(keys: &Vim, s: &Source) -> (usize, usize) {
     }
 }
 
-/// What the frame's text field did, once it was shown: `r` is its output.
-pub(super) fn shown(ui: &egui::Ui, id: Id, vim: &mut VimMode, r: &egui::text_edit::TextEditOutput) {
+/// What the frame's text field did, once it was shown: `r` is its output,
+/// drawn `moved` from its place on the page.
+pub(super) fn shown(ui: &egui::Ui, id: Id, vim: &mut VimMode, r: &egui::text_edit::TextEditOutput, moved: egui::Vec2) {
     let focused = r.response.response.has_focus();
     let typed = std::mem::take(&mut vim.typed);
     if !focused {
@@ -1339,7 +1340,7 @@ pub(super) fn shown(ui: &egui::Ui, id: Id, vim: &mut VimMode, r: &egui::text_edi
     if let Some(align) = look.to {
         let caret = char_range(&TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).unwrap_or_default());
         let at = if vim.keys.visual() && vim.keys.cursor >= vim.keys.anchor { caret.end } else { caret.start };
-        let rect = r.galley.pos_from_cursor(CCursor::new(at)).translate(r.galley_pos.to_vec2());
+        let rect = r.galley.pos_from_cursor(CCursor::new(at)).translate(r.galley_pos.to_vec2() - moved);
         ui.scroll_to_rect(rect, align);
     }
     vim.view = Some(View { galley: Arc::clone(&r.galley), origin: r.galley_pos, clip: ui.clip_rect() });

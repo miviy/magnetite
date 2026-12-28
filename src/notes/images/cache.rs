@@ -147,6 +147,8 @@ pub struct ImageCache {
     searching: HashSet<String>,
     /// Where to search next, for paths asked for while a search ran.
     next_search: Option<(egui::Context, PathBuf)>,
+    /// Finished work waits for the next frame (see `hold_frame`).
+    still: bool,
     /// The picture held with the mouse, in whichever view shows the note.
     pub held: Option<super::view::Held>,
 }
@@ -190,6 +192,7 @@ impl ImageCache {
     /// once per frame before drawing images.
     pub fn begin_frame(&mut self) {
         let now = Instant::now();
+        self.still = false;
         self.receive();
         self.receive_search();
         self.entries.retain(|_, e| e.decoding || e.probing || now.duration_since(e.used) < ENTRY_IDLE);
@@ -216,6 +219,12 @@ impl ImageCache {
         if self.found.len() > 256 {
             self.found.clear();
         }
+    }
+
+    /// Instead of `begin_frame`, for a frame in which no picture may change
+    /// its size: finished work waits. The caller asks for another frame.
+    pub fn hold_frame(&mut self) {
+        self.still = true;
     }
 
     /// What is known about `path`. Asks the worker to look when it hasn't, or
@@ -277,7 +286,9 @@ impl ImageCache {
         // Paired with the worker's swap: an answer sent before it cleared
         // the flag is in the channel by the time this reads it.
         self.starved.swap(true, Ordering::AcqRel);
-        self.receive();
+        if !self.still {
+            self.receive();
+        }
         self.in_flight < MAX_IN_FLIGHT
     }
 
@@ -1004,6 +1015,26 @@ mod tests {
         // Still full: it waits, and the worker is asked to wake the UI.
         cache.probe(&ctx, Path::new("/x/c.png"), Path::new("/x"));
         assert!(!cache.entries[Path::new("/x/c.png")].probing && cache.starved.load(Ordering::Acquire));
+    }
+
+    /// A full worker is no reason to take an answer in a frame held still.
+    #[test]
+    fn a_held_frame_takes_no_answers() {
+        let ctx = egui::Context::default();
+        let mut cache = ImageCache::default();
+        let (jobs, _jobs) = std::sync::mpsc::channel();
+        let (answers, done) = std::sync::mpsc::channel();
+        cache.worker = Some(Worker { jobs, done });
+        let (first, root) = (PathBuf::from("/x/0.png"), Path::new("/x"));
+        for n in 0..MAX_IN_FLIGHT {
+            cache.probe(&ctx, &root.join(format!("{n}.png")), root);
+        }
+        answers.send(Done::Probed { path: first.clone(), stamp: None, probe: Probe::Size([40, 30]), drawing: false }).unwrap();
+        cache.hold_frame();
+        cache.probe(&ctx, &root.join("more.png"), root);
+        assert_eq!(cache.probe(&ctx, &first, root), Probe::Pending);
+        cache.begin_frame();
+        assert_eq!(cache.probe(&ctx, &first, root), Probe::Size([40, 30]));
     }
 
     /// A picture whose size was known but whose pixels turn out damaged
