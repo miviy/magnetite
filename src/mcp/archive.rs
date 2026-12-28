@@ -204,7 +204,7 @@ fn bring_back(st: &mut AppState, tool: &str, hashes: &[u64]) -> Outcome {
             wanted.push(row);
         }
     }
-    let before: HashSet<Id> = st.events.events.iter().map(|e| e.id).collect();
+    let mut before: HashSet<Id> = st.events.events.iter().map(|e| e.id).collect();
     let keys: Vec<Key> = wanted.iter().map(|r| r.key.clone()).collect();
     let report = archive::run(st, &keys, true, false);
     if report.moved == 0 {
@@ -222,6 +222,8 @@ fn bring_back(st: &mut AppState, tool: &str, hashes: &[u64]) -> Outcome {
             }
             _ => {
                 let id = st.events.events.iter().find(|e| e.title == r.title && !before.contains(&e.id)).map(|e| e.id);
+                // Another of the same name is the next one.
+                before.extend(id);
                 id.map_or_else(|| r.title.clone(), |id| format!("#{id} {}", r.title))
             }
         }).collect();
@@ -330,6 +332,19 @@ mod tests {
         assert!(w.err("tasks", json!({"action": "archive", "id": task})).contains("plan.json"));
         assert_eq!(std::fs::read_to_string(&plan).unwrap(), "{ not json");
         assert!(w.ok("tasks", json!({"action": "list"})).contains("Essay"));
+    }
+
+    #[test]
+    fn events_of_one_name_come_back_with_their_own_numbers() {
+        let w = World::new("archive-twins");
+        let add = |day: &str| id(&w.ok("calendar", json!({"action": "add", "title": "Quiz", "start": day})));
+        let ids = [add("2030-01-02 10:00"), add("2030-01-09 10:00")];
+        w.ok("calendar", json!({"action": "archive", "items": ids}));
+        let list = w.ok("calendar", json!({"action": "history", "archived": true}));
+        let keys: Vec<&str> = list.split("archived=\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+        let items: Vec<_> = keys.iter().map(|k| json!({"archived": k})).collect();
+        let said = w.ok("calendar", json!({"action": "restore", "items": items}));
+        assert!(ids.iter().all(|id| said.contains(&format!("#{id} Quiz"))), "{said}");
     }
 
     #[test]

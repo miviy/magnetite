@@ -19,7 +19,23 @@ fn args_of(args: &Value) -> Result<Args<'_>, String> {
     if args.get("items").is_some_and(|i| !i.is_null()) {
         return Err("focus takes one task at a time".into());
     }
-    Args::new(args.as_object().ok_or("Arguments must be an object")?, tools::TASK_FIELDS)
+    let a = Args::new(args.as_object().ok_or("Arguments must be an object")?, tools::TASK_FIELDS)?;
+    let timer = a.str("timer")?.map(str::trim);
+    if let Some(odd) = timer.filter(|t| !TIMERS.contains(t)) {
+        return Err(format!("Unknown timer \u{201c}{odd}\u{201d}: {}, or none to see how it stands", TIMERS.join(", ")));
+    }
+    // A field that does nothing would pass for one that did.
+    let takes: &[&str] = match timer {
+        Some("start") => &["id", "minutes"],
+        Some("log") => &["id", "minutes", "sessions"],
+        _ => &[],
+    };
+    for field in ["id", "minutes", "sessions"] {
+        if !takes.contains(&field) && a.int(field)?.is_some() {
+            return Err(format!("{field} doesn't go with {}", timer.map_or("a look at the timer".to_owned(), |t| format!("timer={t}"))));
+        }
+    }
+    Ok(a)
 }
 
 /// Without a window: the answer to a look, and a refusal of what needs one.
@@ -27,7 +43,7 @@ fn args_of(args: &Value) -> Result<Args<'_>, String> {
 pub fn without_window(st: &AppState, args: &Value) -> Result<Option<String>, String> {
     let a = args_of(args)?;
     on(st)?;
-    match a.str("timer")? {
+    match a.str("timer")?.map(str::trim) {
         None => Ok(Some("Magnetite isn't open, so no focus timer is running\n".into())),
         Some("log") if a.int("id")?.is_some() => Ok(None),
         Some("log") => Err("Magnetite isn't open, and only its window counts the sessions of a day. With id, they are logged on that task".into()),
@@ -45,20 +61,6 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
     let a = args_of(args)?;
     on(st)?;
     let timer = a.str("timer")?.map(str::trim);
-    if let Some(odd) = timer.filter(|t| !TIMERS.contains(t)) {
-        return Err(format!("Unknown timer \u{201c}{odd}\u{201d}: {}, or none to see how it stands", TIMERS.join(", ")));
-    }
-    // A field that does nothing would pass for one that did.
-    let takes: &[&str] = match timer {
-        Some("start") => &["id", "minutes"],
-        Some("log") => &["id", "minutes", "sessions"],
-        _ => &[],
-    };
-    for field in ["id", "minutes", "sessions"] {
-        if !takes.contains(&field) && a.int(field)?.is_some() {
-            return Err(format!("{field} doesn't go with {}", timer.map_or("a look at the timer".to_owned(), |t| format!("timer={t}"))));
-        }
-    }
     let task = match a.int("id")? {
         None => None,
         Some(_) => {
@@ -74,6 +76,11 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
     let on_task = task.as_ref().map(|t| format!(" on #{} {}", t.id, t.title)).unwrap_or_default();
     let now = SystemTime::now();
     st.pomodoro.roll_day(st.today);
+    // Time that ran out since the last frame counts first, and what is said
+    // of it is for the user, not part of the answer.
+    let log = st.toast_log.take();
+    let ended = pomodoro::settle(st, now);
+    st.toast_log = log;
     let active = st.pomodoro.is_active();
     let idle = || Err("No focus session is running; timer=start starts one".to_owned());
     let did = match timer {
@@ -88,7 +95,7 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
         }
         Some("log") => {
             let sessions = a.int("sessions")?.unwrap_or(1);
-            if sessions == 0 || sessions.abs() > MOST_LOGGED {
+            if sessions == 0 || !(-MOST_LOGGED..=MOST_LOGGED).contains(&sessions) {
                 return Err(format!("sessions must be 1 to {MOST_LOGGED}, or below zero to take some back"));
             }
             let sessions = sessions as i32;
@@ -101,6 +108,7 @@ pub fn call(st: &mut AppState, args: &Value) -> Outcome {
             let all = task.as_ref().and_then(|t| st.store.task(t.id)).map(|t| format!("; it has {} now", t.pomodoros)).unwrap_or_default();
             return Ok(if sessions < 0 { format!("Took back {what}{all}") } else { format!("Logged {what}{all}") });
         }
+        Some("skip" | "stop") if ended && (!active || timer == Some("skip")) => "Time had just run out by itself".to_owned(),
         _ if !active => return idle(),
         Some("pause") if st.pomodoro.is_paused() => return Err("The focus timer is paused already".into()),
         Some("resume") if st.pomodoro.is_running() => return Err("The focus timer is running already".into()),
@@ -162,6 +170,7 @@ mod tests {
         let w = World::new("focus-closed");
         let task = id(&w.ok("tasks", json!({"action": "add", "title": "Essay"})));
         assert!(w.ok("tasks", json!({"action": "focus"})).contains("isn't open"));
+        assert!(w.err("tasks", json!({"action": "focus", "sessions": 2})).contains("doesn't go with a look"));
         for call in [json!({"action": "focus", "timer": "start", "id": task}), json!({"action": "focus", "timer": "log"})] {
             assert!(w.err("tasks", call).contains("isn't open"));
         }
@@ -199,11 +208,31 @@ mod tests {
         assert!(call(json!({"timer": "stop"})).unwrap().0.contains("No focus session is running"));
         assert!(call(json!({"timer": "log", "sessions": 2, "minutes": 30})).unwrap().0.starts_with("Logged 2 focus sessions"));
         assert!(call(json!({})).unwrap().0.contains("Today: 2 sessions (60 min"));
+        for sessions in [0, 101, i64::MIN] {
+            assert!(call(json!({"timer": "log", "sessions": sessions})).unwrap_err().contains("1 to 100"));
+        }
         assert_eq!(shown[0], "Assistant: Started a 45-minute focus session on Essay");
         st.settings.focus_timer = false;
         assert!(run_in_app(&mut st, "tasks", &json!({"action": "focus"})).unwrap_err().contains("turned off the focus timer"));
         st.settings.focus_timer = true;
         st.settings.mcp = McpSettings { tasks_focus: false, ..access::everything() };
         assert!(run_in_app(&mut st, "tasks", &json!({"action": "focus"})).unwrap_err().contains("using the focus timer"));
+    }
+
+    #[test]
+    fn a_session_that_ran_out_counts_before_the_timer_is_stopped() {
+        let w = World::new("focus-ended");
+        let task = id(&w.ok("tasks", json!({"action": "add", "title": "Essay"}))) as crate::model::Id;
+        let mut st = w.window();
+        let mut sessions = Vec::new();
+        for timer in ["stop", "skip"] {
+            let min = std::time::Duration::from_secs(60);
+            st.pomodoro.roll_day(st.today);
+            st.pomodoro.start_for(Some(task), min, std::time::SystemTime::now() - min * 2);
+            run_in_app(&mut st, "tasks", &json!({"action": "focus", "timer": timer})).unwrap();
+            sessions.push((st.pomodoro.sessions_today, st.store.task(task).unwrap().pomodoros, st.pomodoro.is_active()));
+        }
+        assert_eq!(sessions, [(1, 1, false), (2, 2, true)]);
+        assert_ne!(st.pomodoro.phase, crate::pomodoro::Phase::Work);
     }
 }

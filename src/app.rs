@@ -343,6 +343,9 @@ impl MagnetiteApp {
             if !job.claim() {
                 continue;
             }
+            // The last frame can be from yesterday.
+            st.today = model::today();
+            st.now = model::now();
             let answer = if *discard_on_exit {
                 (Err("Magnetite is closing without saving; nothing was changed".into()), Default::default())
             } else {
