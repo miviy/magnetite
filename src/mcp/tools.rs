@@ -115,6 +115,8 @@ const DESCRIBED: [Described; 3] = [
 
 /// Most items of one call.
 const MAX_ITEMS: usize = 100;
+/// Most text of a look at several, in bytes: more than an assistant takes in.
+pub(super) const MOST_TEXT: usize = 100_000;
 
 /// The schema of every field a tool takes.
 fn field_schemas(tool: &str) -> Value {
@@ -372,7 +374,13 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
     let writes = check_write(tool, args)?;
     let tasks_before = (writes && tool == "tasks").then(|| cx.store.clone());
     let events_before = (writes && tool == "calendar").then(|| cx.events.clone());
-    let outcome = match items(tool, args)? {
+    let several = items(tool, args)?;
+    let named_note = |call: &Value| call.get("note").is_some_and(|n| !n.is_null());
+    if tool == "tasks" && writes && cx.settings.mcp.notes_read && several.as_deref().map_or(named_note(args), |all| all.iter().any(named_note)) {
+        // With the window closed nothing has listed them yet.
+        cx.notes.scan();
+    }
+    let outcome = match several {
         // The server makes a call of each (`bridge::run_items`), since a
         // change to a file can't be taken back with the others.
         Some(_) if tool == "notes" => Err("items isn't known there".into()),
@@ -403,11 +411,17 @@ fn run(cx: &mut Cx, tool: &str, map: &Map<String, Value>) -> Outcome {
 
 /// Every item, or an error: the caller then puts the stores back.
 fn all_or_none(cx: &mut Cx, tool: &str, items: &[Value], writes: bool) -> Outcome {
-    let mut said = Vec::with_capacity(items.len());
+    let mut said: Vec<String> = Vec::with_capacity(items.len());
+    let mut size = 0;
     for (i, item) in items.iter().enumerate() {
+        if !writes && size > MOST_TEXT {
+            said.push(format!("(Items {} to {} didn't fit: read them in another call)", i + 1, items.len()));
+            break;
+        }
         let one = item.as_object().ok_or("items must hold objects")?;
         let none = if writes { ". Nothing was changed" } else { "" };
         said.push(run(cx, tool, one).map_err(|e| format!("Item {}: {e}{none}", i + 1))?.trim_end().to_owned());
+        size += said[i].len();
     }
     if !writes || said.len() == 1 {
         return Ok(said.join("\n\n"));
@@ -1391,7 +1405,7 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
             let folders = cx.settings.mcp.picture_folders.clone();
             let picked = folders.iter().any(|f| Path::new(path.trim()).starts_with(f));
             let rel = if picked { path.trim().to_owned() } else { rel };
-            cx.pictures = Pictures { side: FULL_SIDE, items: vec![Picture { rel: rel.clone(), line: None }], folders, find: None };
+            cx.pictures = Pictures { side: FULL_SIDE, items: vec![Picture { rel: rel.clone(), line: None }], folders, ..Pictures::default() };
             return Ok(rel);
         }
         found => found?,
@@ -3311,7 +3325,7 @@ mod tests {
         assert!(w.call("notes", json!({"action":"read","path":"b c.png"})).unwrap_err().starts_with("Not allowed"));
         w.settings.mcp.notes_pictures = true;
         assert_eq!(w.ok("notes", json!({"action":"read","path":"/b c.png"})), "b c.png");
-        assert_eq!(w.pictures, Pictures { side: FULL_SIDE, items: vec![Picture { rel: "b c.png".into(), line: None }], folders: w.settings.mcp.picture_folders.clone(), find: None });
+        assert_eq!(w.pictures, Pictures { side: FULL_SIDE, items: vec![Picture { rel: "b c.png".into(), line: None }], folders: w.settings.mcp.picture_folders.clone(), ..Pictures::default() });
         assert!(w.call("notes", json!({"action":"read","path":"Lab","pictures":"no"})).is_err());
     }
 

@@ -45,6 +45,8 @@ pub struct Pictures {
     pub folders: Vec<String>,
     /// The answer is a list of the pictures in `folders`.
     pub find: Option<Find>,
+    /// Open notes that saving renamed before the call, from and to.
+    pub renamed: Vec<(String, String)>,
 }
 
 /// Which pictures in the user's folders to list.
@@ -95,7 +97,7 @@ impl Pictures {
                 None => outside.push(line),
             }
         }
-        (Self { side, items, folders: folders.to_vec(), find: None }, outside)
+        (Self { side, items, folders: folders.to_vec(), ..Self::default() }, outside)
     }
 
     /// The answer's content after its text, which is `text_len` bytes long:
@@ -431,7 +433,7 @@ mod tests {
         assert!(list("", 1).contains("(more: offset=1)") && !list("new", 30).contains("old.png"));
 
         let path = picked.join("old.png").to_str().unwrap().to_owned();
-        let one = |folders: &[String]| Pictures { side: 512, items: vec![Picture { rel: path.clone(), line: None }], folders: folders.to_vec(), find: None };
+        let one = |folders: &[String]| Pictures { side: 512, items: vec![Picture { rel: path.clone(), line: None }], folders: folders.to_vec(), ..Pictures::default() };
         assert_eq!(one(&folders).content(&root, 0).unwrap()[1]["type"], "image");
         assert!(one(&[]).content(&root, 0).is_err() && one(&folders[1..]).content(&root, 0).is_err());
         // Links to pictures elsewhere take no room.
