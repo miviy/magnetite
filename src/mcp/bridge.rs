@@ -329,7 +329,7 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     // checks again; this one also tells the user.
     if let Err(refused) = access::check(&st.settings.mcp, tool, args) {
         if let Refused::Denied(doing) = refused {
-            st.toast(format!("Blocked an assistant from {doing} (Settings > AI assistants)"));
+            tell_blocked(st, doing);
         }
         return Err(refused.message());
     }
@@ -435,7 +435,16 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
     let organized = writes && outcome.is_ok() && action(args) == "organize";
     if organized && tool == "tasks" {
         for (from, to) in super::organize::tags_changed(args) {
-            crate::views::tags::follow(st, &from, to.as_deref());
+            st.in_each(|st| {
+                crate::views::tags::follow(st, &from, to.as_deref());
+                true
+            });
+        }
+    }
+    // Refused for what is there already, which access::check can't know.
+    if let (Err(e), "organize") = (&outcome, action(args)) {
+        if let Some(doing) = access::denied(e) {
+            tell_blocked(st, doing);
         }
     }
     if organized && tool == "notes" && !st.save_note_places() {
@@ -483,6 +492,10 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         )),
         other => other,
     }
+}
+
+fn tell_blocked(st: &mut AppState, doing: &str) {
+    st.toast(format!("Blocked an assistant from {doing} (Settings > AI assistants)"));
 }
 
 /// A note named after its first line keeps that naming after an assistant

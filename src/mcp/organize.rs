@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::access::{self, Perm};
 use super::tools::{clears, Args, Cx, Outcome};
+use crate::quickadd::name_eq;
 use crate::model::{self, At, Id, LIST_COLORS};
 use crate::views::tags::COLOR_NAMES;
 
@@ -27,13 +28,10 @@ fn color(text: &str) -> Result<[u8; 3], String> {
         .ok_or_else(|| format!("Unknown color \u{201c}{text}\u{201d}; use #rrggbb or one of {}", COLOR_NAMES.join(", ").to_lowercase()))
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
-}
-
-/// The one of `all` with that name, or none; several are an error.
+/// The one of `all` with that name (compared as the other actions and quick
+/// add do), or none; several are an error.
 fn named<'a>(all: impl Iterator<Item = (Id, &'a str)>, name: &str, what: &str) -> Result<Option<Id>, String> {
-    let found: Vec<Id> = all.filter(|(_, n)| same(n, name)).map(|(id, _)| id).collect();
+    let found: Vec<Id> = all.filter(|(_, n)| name_eq(n, name)).map(|(id, _)| id).collect();
     match found[..] {
         [] => Ok(None),
         [one] => Ok(Some(one)),
@@ -188,7 +186,7 @@ fn list(cx: &mut Cx, a: &Args) -> Outcome {
         let (grouped, plain) = (in_group(cx, &f)?, by_name(cx, &l)?);
         match (grouped, f.split_once('/')) {
             (Some(id), _) => (found, name) = (Some(id), f),
-            (None, Some((list, inner))) if folder.is_none() && plain.is_none() => {
+            (None, Some((list, inner))) if folder.is_none() && (plain.is_none() || in_group(cx, list)?.is_some()) => {
                 let (list, inner) = (list.trim().to_owned(), inner.trim().to_owned());
                 if list.is_empty() || inner.is_empty() || inner.contains('/') {
                     return Err("list must be a name, List/Folder, or Group/List/Folder".into());
@@ -265,7 +263,9 @@ fn list(cx: &mut Cx, a: &Args) -> Outcome {
         done.push(put_in(cx, id, &name, &group)?); // A list made just now.
     }
     let of = |cx: &Cx, name: &str| named(cx.store.list(id).into_iter().flat_map(|l| &l.folders).map(|f| (f.id, f.name.as_str())), name, "folders");
-    match (of(cx, &folder)?, remove, rename) {
+    let there = of(cx, &folder)?;
+    let folder = there.and_then(|f| cx.store.task_folder(id, f)).map_or(folder, |f| f.name.clone());
+    match (there, remove, rename) {
         (None, false, None) => {
             cx.store.add_task_folder(id, &folder);
             done.push(format!("Made the folder {name}/{folder}"));
@@ -402,6 +402,13 @@ mod tests {
         assert_eq!(w.ok("tasks", json!({"list": "Uni/Math/Sheets"})), "Made the list Math; Put Math in the group Uni; Made the folder Math/Sheets");
         assert_eq!((w.list("Math").folder, w.list("Math").folders.len()), (Some(uni), 1));
         assert!(w.call("tasks", json!({"list": "Physics/Labs/More"})).is_err());
+        // A list called as the group is, and names as quick add reads them.
+        w.0.store.add_list("Uni", None);
+        w.ok("tasks", json!({"list": "Uni/Math/Exams"}));
+        assert_eq!(w.list("Math").folders.len(), 2);
+        assert_eq!(w.ok("tasks", json!({"list": "Uni/Math", "folder": "exams"})), "The folder Math/Exams is there already");
+        w.ok("tasks", json!({"list": "Home work"}));
+        assert_eq!(w.ok("tasks", json!({"list": "home-work"})), "The list Home work is there already");
         w.ok("tasks", json!({"list": "Physics", "rename": "Mechanics", "group": ""}));
         assert_eq!(w.list("Mechanics").folder, None);
         assert!(w.call("tasks", json!({"list": "Mechanics", "rename": "history"})).is_err());
@@ -460,8 +467,11 @@ mod tests {
         run_in_app(&mut w.0, "tasks", &json!({"action": "add", "items": [{"title": "a", "tags": ["2026", "old"]}, {"title": "b", "tags": ["new"]}]})).unwrap();
         w.0.selection = Selection::Tag("old".into());
         w.0.filter.toggle_tag("2026");
+        w.0.open_pane(crate::state::Section::Tasks);
+        w.0.in_other(|st| st.selection = Selection::Tag("old".into())).unwrap();
         assert_eq!(w.ok("tasks", json!({"tag": "#old", "rename": "new", "color": "teal"})), "Joined the tag old to new");
         assert_eq!(w.0.selection, Selection::Tag("new".into()));
+        assert_eq!(w.0.in_other(|st| st.selection.clone()), Some(Selection::Tag("new".into())));
         assert_eq!(w.0.store.tag_color("new"), LIST_COLORS[5]);
         assert_eq!(w.ok("tasks", json!({"tag": "2026", "remove": true})), "Removed the tag 2026 from 1 tasks");
         assert!(w.0.toasts.iter().any(|t| t.text == "Assistant: Removed the tag 2026 from 1 tasks"));
@@ -546,11 +556,17 @@ mod tests {
         ] {
             let e = w.call(tool, args.clone()).unwrap_err();
             assert!(e.contains("turned off"), "{args}: {e}");
+            assert!(w.0.toasts.pop().is_some_and(|t| t.text.starts_with("Blocked an assistant from")), "{args}");
         }
         // New ones are fine.
         w.ok("tasks", json!({"list": "New", "group": "Uni", "color": "blue"}));
         w.ok("tasks", json!({"list": "School/Tests"}));
         w.ok("notes", json!({"path": "School/New/", "kind": "folder"}));
+        // Other notes stay as they are, even where a new folder takes over a link.
+        w.0.notes.create_file("", "Index", "md", "[[New/]]\n").unwrap();
+        w.0.notes.scan();
+        w.ok("notes", json!({"path": "New/"}));
+        assert_eq!(std::fs::read_to_string(w.1.join("Notes database/Index.md")).unwrap(), "[[New/]]\n");
         w.0.settings.mcp.tasks_add = false;
         assert!(w.call("tasks", json!({"list": "Another"})).is_err());
         assert!(help::of("tasks").contains("organize"));

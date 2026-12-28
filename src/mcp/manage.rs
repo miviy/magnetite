@@ -161,12 +161,19 @@ fn find_folders(st: &AppState, folder: &str) -> Result<(String, Vec<Missing>), S
     Ok((dest, missing))
 }
 
-/// Make them, the last one as `kind`.
-fn make_folders(st: &mut AppState, missing: Vec<Missing>, kind: Option<FolderKind>) -> Result<(), String> {
+/// Make them, the last one as `kind`. `keep_links`: as the sidebar makes one,
+/// where folder links in other notes that it would take over are rewritten to
+/// keep their place.
+fn make_folders(st: &mut AppState, missing: Vec<Missing>, kind: Option<FolderKind>, keep_links: bool) -> Result<(), String> {
     let last = missing.len().saturating_sub(1);
     for (i, (parent, name, path)) in missing.into_iter().enumerate() {
-        // As the sidebar makes one: folder links it would take over keep their place.
-        let made = notes_ui::make_folder(st, &parent, &name, kind.filter(|_| i == last)).map_err(|e| format!("Couldn't make the folder {name}: {}", e.message()))?;
+        let kind = kind.filter(|_| i == last);
+        let made = if keep_links {
+            notes_ui::make_folder(st, &parent, &name, kind)
+        } else {
+            st.notes.create_folder(&parent, &name, kind).map_err(|e| OpError::Failed(e.to_string()))
+        };
+        let made = made.map_err(|e| format!("Couldn't make the folder {name}: {}", e.message()))?;
         if made != path {
             // Another name than planned (something took it meanwhile): leave nothing behind.
             if let Ok(abs) = st.notes.abs(&made) {
@@ -200,7 +207,10 @@ fn organize(st: &mut AppState, a: &Args) -> Outcome {
             if marks {
                 return Err(FOR_NOTES.into());
             }
-            make_folders(st, missing, kind)?;
+            // Without leave to change notes their links stay as they are, as
+            // when `create` makes a folder.
+            let keep_links = access::Perm::NotesChange.allowed(&st.settings.mcp);
+            make_folders(st, missing, kind, keep_links)?;
             return Ok(format!("Made the folder {dest}/"));
         }
     };
@@ -220,6 +230,7 @@ fn organize(st: &mut AppState, a: &Args) -> Outcome {
         return Ok(format!("{rel}/ is now a {}", kind.id()));
     }
     let mut done = Vec::new();
+    let was_pinned = st.notes.marks.is_pinned(&rel);
     if let Some(on) = pin {
         st.notes.set_pinned(&rel, on);
         if st.notes.marks.is_pinned(&rel) != on {
@@ -230,6 +241,7 @@ fn organize(st: &mut AppState, a: &Args) -> Outcome {
     if let Some(on) = star {
         st.notes.set_starred(&rel, on);
         if st.notes.marks.is_starred(&rel) != on {
+            st.notes.set_pinned(&rel, was_pinned);
             return Err(format!("Couldn't star {rel}: too many notes are starred"));
         }
         done.push(if on { "starred" } else { "not starred" });
@@ -289,7 +301,7 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     if !move_first && taken(st, &at(parent_rel(&rel), &clean)) {
         return Err(format!("Something named {} is already there; pick another name", at(&dest, &current)));
     }
-    make_folders(st, missing, None)?;
+    make_folders(st, missing, None, true)?;
     st.notes.scan();
     let mut now = rel.clone();
     let steps: [bool; 2] = if move_first { [true, false] } else { [false, true] };
