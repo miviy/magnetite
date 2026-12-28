@@ -50,7 +50,12 @@ How notes are written (Markdown):
 draw makes diagrams: call it without text for how. Pictures are copied from folders the user picked: find_pictures lists them.
 read brings the pictures of a note too; with the path of a picture, only that one. links lists links both ways.
 link writes a link to `to` around find, or at the end; add_picture too goes at the end without find.
-A long note: read with offset and limit (lines), or search with path for the lines that hold a word.
+
+Part of a note: path "Essay#Sources" is the heading Sources and all under it ("Essay#Part 1#Sources" when there are several).
+It works for read, write, append, edit, link, add_picture and draw; append then adds at the end of that part. write without
+a heading in text keeps the heading, and with empty text removes the part. to "Essay#Sources" links to the heading.
+outline lists the headings of a note. search with a note as path lists its lines with any of the words. read also takes offset
+and limit in lines.
 "##;
 
 pub fn of(tool: &str) -> String {

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::sections::Target;
 use super::access::{self, Refused};
 use super::manage;
 use super::pictures::Pictures;
@@ -344,10 +345,11 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         // write, append and edit change a note that exists; create makes one.
         let existing = |args: &Value, st: &AppState| {
             let path = args.get("path").and_then(Value::as_str).filter(|_| action(args) != "create");
-            path.and_then(|p| tools::resolve_note(&st.notes, p).ok())
+            path.and_then(|p| Target::find(&st.notes, p).ok())
         };
         let named = if manage {
-            Some(manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?)?)
+            let rel = manage::resolve_item(st, args.get("path").and_then(Value::as_str).ok_or("path is required")?)?;
+            Some(Target { rel, under: Vec::new() })
         } else {
             existing(&args, st)
         };
@@ -368,14 +370,15 @@ fn dispatch(st: &mut AppState, tool: &str, args: &Value, pictures: &mut Pictures
         if !saved || !st.in_each(AppState::flush_note) {
             return Err("A note open in Magnetite has changes that couldn't be saved, so this change wasn't made".into());
         }
-        if let Some((_, after)) = renamed.iter().find(|(before, _)| named.as_ref() == Some(before)) {
+        if let Some((_, after)) = renamed.iter().find(|(before, _)| named.as_ref().is_some_and(|n| n.rel == *before)) {
             if let Some(obj) = args.to_mut().as_object_mut() {
-                obj.insert("path".into(), Value::String(after.clone()));
+                let under = named.map(|n| n.under).unwrap_or_default();
+                obj.insert("path".into(), Value::String(Target { rel: after.clone(), under }.label()));
             }
         }
         renames = renamed;
         if !manage {
-            target = existing(&args, st).and_then(|rel| st.notes.open(&rel).ok().map(|n| (rel, n.saved_hash)));
+            target = existing(&args, st).and_then(|t| st.notes.open(&t.rel).ok().map(|n| (t.rel, n.saved_hash)));
         }
     }
     let args = args.as_ref();
@@ -615,14 +618,15 @@ fn run_items(root: &Path, items: &[Value]) -> super::server::Answer {
 /// What the note called `path` is called since saving renamed it.
 fn new_name(renamed: &[(String, String)], path: &str) -> Option<String> {
     let plain = |p: &str| p.strip_suffix(".md").unwrap_or(p).to_lowercase();
-    let mut now = path.to_owned();
+    let (note, under) = path.split_at(path.find('#').unwrap_or(path.len()));
+    let mut now = note.to_owned();
     for (before, after) in renamed {
         let (want, had) = (plain(&now), plain(before));
         if want == had || had.strip_suffix(&want).is_some_and(|folder| folder.ends_with('/')) {
             now.clone_from(after);
         }
     }
-    (now != path).then_some(now)
+    (now != note).then(|| now + under)
 }
 
 /// For a `draw`, its arguments with the finished picture, made here so that
@@ -1207,6 +1211,7 @@ mod tests {
         for path in ["Old", "old.md", "School/Old"] {
             assert_eq!(new_name(&renamed, path).as_deref(), Some("School/New.md"), "{path}");
         }
+        assert_eq!(new_name(&renamed, "Old#Part").as_deref(), Some("School/New.md#Part"));
         assert!(new_name(&renamed, "ld").is_none() && new_name(&renamed, "Other/Old").is_none());
     }
 

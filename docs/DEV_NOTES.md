@@ -758,6 +758,10 @@ call runs.
   Tasks and events do it inside one call, so one mistake takes back all of it. For notes the server
   makes a call of each (`bridge::run_items`), since files can't be taken back together: it checks the
   fields of all first, stops at the first change that fails and says which are done.
+* **Parts of a note (`sections.rs`).** `Essay#Sources` as a path is a `Target`: the note and the headings
+  that lead to the part. `Target::find` tries the whole path as a note first, since a name may hold a `#`.
+  Changes to a note's text go through `change_part`, so each works on a part too. The version of
+  a part leaves out the blank lines that end it, as its read does.
 * A tasks or calendar call that
   returns an error restores the task and event stores, so the window never keeps half a change.
   That covers memory only: a note call can leave a folder it made, and a later save can still

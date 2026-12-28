@@ -12,6 +12,7 @@ pub mod bridge;
 mod draw;
 mod help;
 mod pictures;
+mod sections;
 mod server;
 pub mod tools;
 
