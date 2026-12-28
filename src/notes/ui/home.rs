@@ -286,7 +286,16 @@ fn snippet_of(text: &str, title: &str, markdown: bool) -> String {
             }
             continue;
         }
-        let plain = line
+        // A picture's code says nothing here.
+        let mut shown = std::borrow::Cow::Borrowed(line);
+        for image in crate::notes::markdown::images(line).into_iter().rev() {
+            let shown = shown.to_mut();
+            shown.replace_range(image.markup.clone(), "");
+            if shown[..image.markup.start].ends_with(' ') && shown[image.markup.start..].starts_with(' ') {
+                shown.remove(image.markup.start);
+            }
+        }
+        let plain = shown
             .trim()
             .trim_start_matches(['#', '>', '-', '*', '+'])
             .trim_start()
@@ -944,6 +953,7 @@ mod tests {
         let text = "---\ntags: [a]\n---\n# Meeting notes\n\n## Monday sync\n- [ ] Ship **the** redesign\n> Follow up\n";
         assert_eq!(snippet_of(text, "Meeting notes", true), "Monday sync. Ship the redesign. Follow up");
         assert_eq!(snippet_of("", "Empty", true), "");
+        assert_eq!(snippet_of("Plan:\n\n![Board|208](<x.assets/a b.png>)\n\nSee ![x](y.png) it", "x", true), "Plan: See it");
         assert_eq!(snippet_of("# Title only\n", "Title only", true), "");
         // Code as it is written, without the marks around it.
         let code = "Try this:\n```python\n__x__ = [1]\n```\n> ```\n> y\n> ```\nDone\n";
