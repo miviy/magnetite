@@ -23,6 +23,7 @@ use crate::notes::images;
 use crate::notes::store::{sanitize_component, NoteStore, MAX_DEPTH, MAX_EDIT_BYTES};
 use crate::storage::Storage;
 
+use super::sections::{self, Target};
 use super::access;
 use super::pictures::{picture_in, Find, Picture, Pictures, FULL_SIDE};
 
@@ -77,7 +78,7 @@ const DESCRIBED: [Described; 3] = [
     Described {
         name: "tasks",
         title: "Tasks",
-        about: "The user's to-dos, homework and deadlines.",
+        about: "The user's to-dos and deadlines.",
         notes: &[("help", MANY)],
         actions: access::TASK_ACTIONS,
     },
@@ -87,9 +88,9 @@ const DESCRIBED: [Described; 3] = [
         about: "The user's notes, by path; Folder/ is a folder.",
         notes: &[
             ("search", "search: all words, or \"a phrase\"."),
-            ("read", "read: offset and limit are lines; pictures=false for none."),
-            ("write", "write replaces all and needs version from read."),
-            ("edit", "edit: unique find, required replace."),
+            ("read", "read: offset, limit in lines; pictures=false for none."),
+            ("write", "write replaces all; needs version from read."),
+            ("edit", "edit: unique find, replace."),
             ("find_pictures", "find_pictures: files that may be added."),
             ("add_picture", "add_picture: file into path, after find; text describes it."),
             ("draw", "draw a diagram into path; without text it says how."),
@@ -141,7 +142,7 @@ fn field_schemas(tool: &str) -> Value {
             "offset": {"type": "integer"}
         }),
         "notes" => json!({
-            "path": {"type": "string", "description": "School/Essay.md, or a unique name"},
+            "path": {"type": "string", "description": "School/Essay.md, a unique name, or Essay#Heading"},
             "to": {"type": "string"},
             "text": {"type": "string"},
             "find": {"type": "string"},
@@ -280,7 +281,7 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
         ("calendar", "list") => &["query", "from", "days", "calendar"],
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
         ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
-        ("notes", "links") => &["path"],
+        ("notes", "links" | "outline") => &["path"],
         ("notes", "find_pictures") => &["query", "limit", "offset"],
         _ => return None,
     })
@@ -1276,7 +1277,7 @@ pub(super) fn page(total: usize, offset: usize, noun: &str, rows: impl Iterator<
 
 /// The first line ending sets the style for inserted text in mixed files.
 /// Existing bytes outside the edit are never normalized.
-fn newline(text: &str) -> &'static str {
+pub(super) fn newline(text: &str) -> &'static str {
     if text.split_once('\n').is_some_and(|(line, _)| line.ends_with('\r')) { "\r\n" } else { "\n" }
 }
 
@@ -1292,12 +1293,35 @@ fn inserted(old: &str, text: &str) -> String {
 /// without collecting every position in a repetitive note.
 fn unique_match(text: &str, find: &str) -> Result<usize, String> {
     let Some(at) = text.find(find) else {
-        return Err("find wasn't found in the note (it must match exactly, including spaces)".into());
+        return Err(match nearly(text, find) {
+            Some(close) => format!("find must match exactly, spaces included. This is close:\n{close}"),
+            None => "find wasn't found in the note (it must match exactly, including spaces)".into(),
+        });
     };
     if text.rfind(find) != Some(at) {
-        return Err("find occurs more than once. Include more text around it so it occurs once".into());
+        let mut lines: Vec<usize> = text.match_indices(find).take(9).map(|(b, _)| text[..b].matches('\n').count() + 1).collect();
+        lines.dedup();
+        let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
+        return Err(format!("find occurs more than once (lines {}). Include more text around it so it occurs once", lines.join(", ")));
     }
     Ok(at)
+}
+
+/// The lines of `text` that `find` would match but for spaces, capitals and
+/// curly quotes, so the assistant can copy them.
+fn nearly(text: &str, find: &str) -> Option<String> {
+    let plain = |s: &str| {
+        let s: String = s.chars().map(|c| match c { '\u{2018}' | '\u{2019}' => '\'', '\u{201c}' | '\u{201d}' => '"', '\u{2013}' | '\u{2014}' => '-', c => c }).collect();
+        s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    };
+    let want: Vec<String> = find.lines().map(plain).filter(|l| !l.is_empty()).collect();
+    if want.is_empty() || find.len() > 2_000 {
+        return None;
+    }
+    let lines: Vec<(&str, String)> = text.lines().map(|l| (l, plain(l))).filter(|(_, p)| !p.is_empty()).collect();
+    let at = lines.windows(want.len()).position(|w| w.iter().zip(&want).all(|((_, have), want)| have.contains(want.as_str())))?;
+    let close = lines[at..at + want.len()].iter().map(|(l, _)| *l).collect::<Vec<_>>().join("\n");
+    (close.len() <= 4_000).then_some(close)
 }
 
 /// Reads expose LF. Map the unique match back to the original byte range,
@@ -1394,7 +1418,7 @@ fn read_page(rel: &str, text: &str, a: &Args) -> Result<(String, Range<usize>), 
 fn read(cx: &mut Cx, a: &Args) -> Outcome {
     let path = a.need_str("path")?;
     let allowed = cx.settings.mcp.notes_pictures;
-    let rel = match resolve_note(cx.notes, path) {
+    let target = match Target::find(cx.notes, path) {
         // Not a note: a picture in the notes folder, shown larger than in one.
         Err(_) if images::attach::looks_like_image(Path::new(path.trim())) => {
             if !allowed {
@@ -1410,8 +1434,16 @@ fn read(cx: &mut Cx, a: &Args) -> Outcome {
         }
         found => found?,
     };
-    let text = read_note(cx.notes, &rel)?;
-    let (mut out, shown) = read_page(&rel, &text, a)?;
+    let rel = target.rel.clone();
+    let mut text = read_note(cx.notes, &rel)?;
+    if !target.under.is_empty() {
+        // Lines count from the part's heading.
+        text = text[target.range(&text, cx.settings)?].trim_end().to_owned();
+    }
+    let (mut out, shown) = read_page(&target.label(), &text, a)?;
+    if target.under.is_empty() && shown.start == 0 && shown.end < text.trim_end().len() {
+        out.push_str(&sections::rest(&rel, &text, shown.end, cx.settings));
+    }
     let wanted = a.bool("pictures")?.unwrap_or(true);
     let markdown = Format::of(&rel).is_some_and(|f| f.editing(cx.settings.markdown_in_text) == Format::Markdown);
     if !markdown || !wanted {
@@ -1460,8 +1492,14 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             if terms.is_empty() {
                 return Err("query is required".into());
             }
-            let folder = folder_arg(cx.notes, a)?;
             let (limit, offset) = (a.limit(DEFAULT_ROWS, MAX_ROWS)?, a.count("offset", 0, usize::MAX >> 1)?);
+            let folder = match folder_arg(cx.notes, a) {
+                Ok(folder) => folder,
+                Err(e) => {
+                    let Some(rel) = find_note(cx.notes, a.need_str("path")?.trim())? else { return Err(e) };
+                    return search_note(cx.notes, &rel, &terms, limit, offset);
+                }
+            };
             let hits = cx.notes.search_all(&terms, |rel| folder.as_deref().is_none_or(|f| in_folder(rel, f)));
             if hits.is_empty() {
                 return Ok(format!("No note mentions {}\n", query.trim()));
@@ -1482,6 +1520,10 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             Ok(out)
         }
         "read" => read(cx, a),
+        "outline" => {
+            let target = Target::find(cx.notes, a.need_str("path")?)?;
+            sections::outline(&target, &read_note(cx.notes, &target.rel)?, cx.settings)
+        }
         "find_pictures" => {
             let find = Find { query: a.str("query")?.unwrap_or("").trim().to_lowercase(), offset: a.count("offset", 0, usize::MAX >> 1)?, limit: a.limit(DEFAULT_ROWS, MAX_ROWS)? };
             cx.pictures = Pictures { folders: cx.settings.mcp.picture_folders.clone(), find: Some(find), ..Pictures::default() };
@@ -1498,26 +1540,42 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
         "write" => {
             let text = a.need_str("text")?;
             let seen = a.str("version")?.ok_or("write replaces the whole note: read it to its end first and give the version that shows (or use append or edit)")?;
+            let target = Target::find(cx.notes, a.need_str("path")?)?;
+            let cx_settings = cx.settings;
             let mut now = String::new();
-            let rel = change_note(cx, a.need_str("path")?, |old| {
-                if version_of(old) != seen.trim() {
+            change_part(cx, &target, |old| {
+                // As `read` shows it: a part goes without the blank lines at its end.
+                if version_of(if target.under.is_empty() { old } else { old.trim_end() }) != seen.trim() {
                     return Err("The note isn't as it was at that version. Read it again, so newer text isn't lost. Nothing was changed.".into());
                 }
-                let new = inserted(old, text);
-                now = version_of(&new);
+                let mut new = inserted(old, text);
+                if !target.under.is_empty() {
+                    if text.trim().is_empty() {
+                        // The part goes, its heading too.
+                        return Ok(String::new());
+                    }
+                    let keeps = sections::headings(&target.rel, &new, cx_settings).first().is_none_or(|h| !new[..h.range.start].trim().is_empty());
+                    if keeps {
+                        let heading = old.lines().next().unwrap_or_default();
+                        new = format!("{heading}{}{new}", newline(old));
+                    }
+                }
+                now = version_of(if target.under.is_empty() { &new } else { new.trim_end() });
                 Ok(new)
             })?;
             // On its own line: the window shows the user the first.
-            Ok(format!("Wrote {rel}\nversion {now}"))
+            Ok(format!("Wrote {}\nversion {now}", target.label()))
         }
         "link" => link_note(cx, a),
         // These move files and keep links working, on the app's whole state.
         "links" | "move" | "delete" => Err(format!("notes {action} runs through Magnetite's notes, not on plain files")),
         "append" => {
             let text = a.need_str("text")?;
-            change_note(cx, a.need_str("path")?, |old| {
+            let target = Target::find(cx.notes, a.need_str("path")?)?;
+            change_part(cx, &target, |old| {
                 let nl = newline(if old.contains('\n') { old } else { text });
-                let mut new = old.to_owned();
+                // Under a heading, before the blank lines that end the part.
+                let mut new = if target.under.is_empty() { old } else { old.trim_end() }.to_owned();
                 if !new.is_empty() && !new.ends_with('\n') {
                     new.push_str(nl);
                 }
@@ -1527,7 +1585,7 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
                 }
                 Ok(new)
             })
-            .map(|rel| format!("Appended to {rel}"))
+            .map(|()| format!("Appended to {}", target.label()))
         }
         _ => {
             let find = a.need_str("find")?;
@@ -1535,7 +1593,9 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
             if find.is_empty() {
                 return Err("find can't be empty".into());
             }
-            change_note(cx, a.need_str("path")?, |old| edit_text(old, find, replace)).map(|rel| format!("Edited {rel}"))
+            let target = Target::find(cx.notes, a.need_str("path")?)?;
+            change_part(cx, &target, |old| edit_text(old, find, replace))?;
+            Ok(format!("Edited {}", target.label()))
         }
     }
 }
@@ -1544,15 +1604,27 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
 /// occurrence of `find`, or on a line of its own at the end. The link is the
 /// shortest that leads there from that note, as the editor writes it.
 fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
-    let rel = resolve_note(cx.notes, a.need_str("path")?)?;
+    let from = Target::find(cx.notes, a.need_str("path")?)?;
+    let rel = from.rel.clone();
     if Format::of(&rel) != Some(Format::Markdown) {
         return Err(format!("Links work in Markdown notes, and {rel} isn't one"));
     }
-    let target = resolve_note(cx.notes, a.need_str("to")?)?;
-    if target == rel {
+    let to = Target::find(cx.notes, a.need_str("to")?)?;
+    let target = to.label();
+    if to.rel == rel && to.under.is_empty() {
         return Err("A note can't link to itself".into());
     }
-    let dest = crate::notes::links::Names::new(&cx.notes.entries, &cx.store.note_aliases).wiki_dest(&target, &rel);
+    let mut dest = if to.rel == rel { String::new() } else { crate::notes::links::Names::new(&cx.notes.entries, &cx.store.note_aliases).wiki_dest(&to.rel, &rel) };
+    if let Some(heading) = to.under.last() {
+        // As the note writes it, and only one that is there.
+        let text = read_note(cx.notes, &to.rel)?;
+        let start = to.range(&text, cx.settings)?.start;
+        let title = sections::headings(&to.rel, &text, cx.settings).into_iter().find(|h| h.range.start == start).map_or_else(|| heading.clone(), |h| h.title);
+        if title.contains(['[', ']', '|', '#']) {
+            return Err(format!("The heading \u{201c}{title}\u{201d} can't be linked to because of the signs in it; link to the note"));
+        }
+        dest = format!("{dest}#{title}");
+    }
     let find = a.str("find")?.filter(|f| !f.is_empty());
     let link = match find {
         Some(f) if f.contains(['\n', '\r']) || f.contains("[[") || f.contains("]]") => {
@@ -1563,12 +1635,12 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
         _ => format!("[[{dest}]]"),
     };
     let written = link.clone();
-    change_note(cx, &rel, |old| {
+    change_part(cx, &from, |old| {
         use crate::notes::markdown;
         // The new text, where the link starts in it, and how much text it replaced.
         let (new, at, replaced) = match find {
             None => {
-                let mut new = old.to_owned();
+                let mut new = if from.under.is_empty() { old } else { old.trim_end() }.to_owned();
                 if !new.is_empty() && !new.ends_with('\n') {
                     new.push_str(newline(old));
                 }
@@ -1606,13 +1678,14 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
         }
         Ok(new)
     })?;
-    Ok(format!("Linked {rel} to {target} with {link}"))
+    Ok(format!("Linked {} to {target} with {link}", from.label()))
 }
 
 /// Copy a picture from a folder the user picked into the notes folder, and
 /// show it in a note.
 fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
-    let rel = resolve_note(cx.notes, a.need_str("path")?)?;
+    let target = Target::find(cx.notes, a.need_str("path")?)?;
+    let rel = target.rel.clone();
     if !cx.notes.holds_image_links(&rel) {
         return Err(format!("{rel} can't show pictures: only Markdown notes can"));
     }
@@ -1628,7 +1701,8 @@ fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
     }
     // Look before copying, so that a wrong `find` leaves no copy behind.
     let find = a.str("find")?.filter(|f| !f.is_empty());
-    with_picture(&read_note(cx.notes, &rel)?, find, "![](a.png)")?;
+    let text = read_note(cx.notes, &rel)?;
+    with_picture(&text[target.range(&text, cx.settings)?], find, "![](a.png)")?;
     let storage = match images::attach::storage_for(&rel, cx.settings.image_storage) {
         // The note is to keep the picture, whatever becomes of the folder.
         ImageStorage::LinkOriginal => images::attach::storage_for(&rel, ImageStorage::NoteFolder),
@@ -1637,13 +1711,14 @@ fn add_picture(cx: &mut Cx, a: &Args) -> Outcome {
     let added = cx.notes.add_image(&rel, &source, storage, &cx.notes.image_folder).map_err(|e| cannot(e.to_string()))?;
     let alt = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or_else(|| added.alt.clone());
     let markup = images::links::markup(&alt, &added.dest);
-    show_added(cx, &rel, find, &markup, added).map(|(rel, _)| format!("Added a picture to {rel}\n{markup}"))
+    show_added(cx, &target, find, &markup, added).map(|(rel, _)| format!("Added a picture to {rel}\n{markup}"))
 }
 
 /// Keep a drawing the server made from the assistant's text, and show it.
 fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
     let Some(png) = a.str(DRAWN)? else { return Ok(super::draw::HELP.into()) };
-    let rel = resolve_note(cx.notes, a.need_str("path")?)?;
+    let target = Target::find(cx.notes, a.need_str("path")?)?;
+    let rel = target.rel.clone();
     if !cx.notes.holds_image_links(&rel) {
         return Err(format!("{rel} can't show drawings: only Markdown notes can"));
     }
@@ -1651,7 +1726,8 @@ fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
     let png = png.as_bytes().chunks(2).map(byte).collect::<Option<Vec<u8>>>().ok_or("The drawing arrived damaged")?;
     let opened = crate::notes::drawing::file::read(&png).map_err(|e| e.to_string())?.ok_or("The drawing arrived damaged")?;
     let find = a.str("find")?.filter(|f| !f.is_empty());
-    with_picture(&read_note(cx.notes, &rel)?, find, "![](a.png)")?;
+    let text = read_note(cx.notes, &rel)?;
+    with_picture(&text[target.range(&text, cx.settings)?], find, "![](a.png)")?;
     let title = a.str("text")?.map(alt_text).filter(|t| !t.is_empty()).unwrap_or_else(|| "Diagram".into());
     let storage = images::attach::storage_for(&rel, cx.settings.image_storage);
     let name: String = title.chars().take(60).collect();
@@ -1660,7 +1736,7 @@ fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
     let added = cx.notes.add_made_image(&rel, &png, &name, opened.shown.round() as u16, storage, &cx.notes.image_folder);
     let added = added.map_err(|e| format!("The drawing can't be kept: {e}"))?;
     let (markup, file) = (added.markup.clone(), added.file.clone());
-    let (rel, line) = show_added(cx, &rel, find, &markup, added)?;
+    let (rel, line) = show_added(cx, &target, find, &markup, added)?;
     if let Some(file) = file.filter(|_| cx.settings.mcp.notes_pictures) {
         // So that the assistant sees how it came out.
         cx.pictures = Pictures { side: cx.settings.mcp.picture_size.side(), items: vec![Picture { rel: file, line: Some(line) }], ..Default::default() };
@@ -1670,11 +1746,12 @@ fn add_drawing(cx: &mut Cx, a: &Args) -> Outcome {
 
 /// Put `markup` for a picture that was just `added` into the note, or take
 /// the picture's file back. Returns the note and the line it is on.
-fn show_added(cx: &mut Cx, rel: &str, find: Option<&str>, markup: &str, added: images::attach::Added) -> Result<(String, usize), String> {
+fn show_added(cx: &mut Cx, target: &Target, find: Option<&str>, markup: &str, added: images::attach::Added) -> Result<(String, usize), String> {
     let copy = added.file.filter(|_| !added.reused).and_then(|f| cx.notes.identity_of(&f).map(|identity| (f, identity)));
     let mut line = 0;
-    let changed = change_note(cx, rel, |old| {
-        let new = with_picture(old, find, markup)?;
+    let settings = cx.settings;
+    let changed = change_note(cx, &target.rel, |old| {
+        let new = target.edit(old, settings, |part| with_picture(part, find, markup))?;
         line = new.find(markup).map_or(0, |at| new[..at].matches('\n').count()) + 1;
         Ok(new)
     });
@@ -1769,6 +1846,14 @@ fn folder_arg(notes: &NoteStore, a: &Args) -> Result<Option<String>, String> {
     found.map(|d| Some(d.to_owned())).ok_or_else(|| format!("No folder {want}/"))
 }
 
+/// The lines of one note that have any of `terms`.
+fn search_note(notes: &NoteStore, rel: &str, terms: &[String], limit: usize, offset: usize) -> Outcome {
+    let text = read_note(notes, rel)?;
+    let hits: Vec<(usize, &str)> = text.lines().enumerate().filter(|(_, l)| terms.iter().any(|t| model::contains_ci(l, t))).collect();
+    let rows = hits.iter().skip(offset).take(limit).map(|(i, l)| format!("{rel}:{}: {}", i + 1, crate::widgets::ellipsize(l.trim(), 300)));
+    Ok(page(hits.len(), offset, "lines", rows))
+}
+
 fn in_folder(rel: &str, folder: &str) -> bool {
     rel.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
@@ -1800,7 +1885,17 @@ pub fn resolve_note(notes: &NoteStore, path: &str) -> Result<String, String> {
     if want.is_empty() {
         return Err("path is required".into());
     }
-    find_note(notes, want)?.ok_or_else(|| format!("No note \u{201c}{want}\u{201d}; try notes search"))
+    find_note(notes, want)?.ok_or_else(|| {
+        // Those with all of its words in their name, or its name in them.
+        let name = format::label(want).to_lowercase();
+        let near = |rel: &str| {
+            let label = format::label(rel).to_lowercase();
+            (label.chars().count() > 3 && name.contains(&label)) || name.split_whitespace().all(|w| label.contains(w))
+        };
+        let near: Vec<&str> = notes.notes().map(|e| e.rel.as_str()).filter(|r| !name.trim().is_empty() && near(r)).take(5).collect();
+        let hint = if near.is_empty() { "try notes search".to_owned() } else { format!("did you mean {}?", near.join(", ")) };
+        format!("No note \u{201c}{want}\u{201d}; {hint}")
+    })
 }
 
 /// A missing note may still be a folder. Ambiguous names stay errors.
@@ -1879,6 +1974,12 @@ fn change_note(cx: &mut Cx, path: &str, edit: impl FnOnce(&str) -> Result<String
         cx.touched.push(rel.clone());
     }
     Ok(rel)
+}
+
+/// Change a note, or the part of it that `target` names.
+fn change_part(cx: &mut Cx, target: &Target, edit: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+    let settings = cx.settings;
+    change_note(cx, &target.rel, |old| target.edit(old, settings, edit)).map(|_| ())
 }
 
 fn create_note(cx: &mut Cx, path: &str, text: &str) -> Result<String, String> {
@@ -2577,6 +2678,73 @@ mod tests {
         let e = w.events.event(e.id).unwrap();
         assert!(e.repeat_until.is_none() && e.alert_min.is_none() && e.url.is_empty());
         assert!(w.call("calendar", json!({"action": "add", "title": "Once", "start": "2026-12-14", "until": "2027-01-01"})).unwrap_err().contains("doesn't repeat"));
+    }
+
+    #[test]
+    fn part_of_a_note_is_read_and_changed_by_its_heading() {
+        let mut w = World::new("sections");
+        let text = "Intro\n\n# Plan\n\nStart\n\n## Notes\n\nfirst\n\n# Sources\n\n- A book\n\n## Notes\n\nsecond\n\n```\n# not a heading\n```\n\n# End\nlast\n";
+        w.ok("notes", json!({"action": "create", "path": "Essay", "text": text}));
+        w.ok("notes", json!({"action": "create", "path": "C# basics", "text": "x\n"}));
+        let get = |w: &mut World| read_note(&w.notes, "Essay.md").unwrap();
+        let outline = w.ok("notes", json!({"action": "outline", "path": "Essay"}));
+        assert!(outline.contains("\n3: # Plan (8 lines)\n7: ## Notes (4 lines)\n11: # Sources (") && !outline.contains("not a heading"), "{outline}");
+        let read = w.ok("notes", json!({"action": "read", "path": "Essay#sources"}));
+        assert!(read.starts_with("Essay.md#sources (") && read.contains("- A book") && read.contains("second") && !read.contains("Start") && !read.contains("last"), "{read}");
+        let e = w.call("notes", json!({"action": "read", "path": "Essay#Notes"})).unwrap_err();
+        assert!(e.contains("lines 7, 15"), "{e}");
+        assert!(w.ok("notes", json!({"action": "read", "path": "Essay#Plan#Notes"})).contains("first"));
+        let e = w.call("notes", json!({"action": "read", "path": "Essay#Nope"})).unwrap_err();
+        assert!(e.starts_with("No heading") && e.contains("# Sources"), "{e}");
+        // A name with the sign in it is still a note.
+        assert!(w.ok("notes", json!({"action": "read", "path": "C# basics"})).contains('x'));
+
+        w.ok("notes", json!({"action": "append", "path": "Essay#Plan#Notes", "text": "more"}));
+        assert!(get(&mut w).contains("first\nmore\n\n# Sources"), "{}", get(&mut w));
+        w.ok("notes", json!({"action": "append", "path": "Essay#End", "text": "more"}));
+        assert!(get(&mut w).ends_with("# End\nlast\nmore\n"));
+        w.ok("notes", json!({"action": "edit", "path": "Essay#Sources", "find": "A book", "replace": "Two books"}));
+        assert!(w.call("notes", json!({"action": "edit", "path": "Essay#Sources", "find": "Start", "replace": ""})).is_err(), "it is in another part");
+        assert!(w.call("notes", json!({"action": "write", "path": "Essay#Plan#Notes", "text": "new", "version": "00000000"})).is_err());
+        let version = w.version("Essay#Plan#Notes");
+        w.ok("notes", json!({"action": "write", "path": "Essay#Plan#Notes", "text": "new", "version": version}));
+        assert!(get(&mut w).contains("## Notes\nnew\n\n# Sources"), "{}", get(&mut w));
+        let version = w.version("Essay#Plan#Notes");
+        let said = w.ok("notes", json!({"action": "write", "path": "Essay#Plan#Notes", "text": "## Ideas\n\nx", "version": version}));
+        assert!(get(&mut w).contains("Start\n\n## Ideas\n\nx\n\n# Sources"), "{}", get(&mut w));
+        assert!(said.contains(&w.version("Essay#Ideas")));
+        let version = w.version("Essay#Ideas");
+        w.ok("notes", json!({"action": "write", "path": "Essay#Ideas", "text": "", "version": version}));
+        assert!(get(&mut w).contains("Start\n\n# Sources"), "{}", get(&mut w));
+
+        w.ok("notes", json!({"action": "create", "path": "Other", "text": "See here.\n"}));
+        w.ok("notes", json!({"action": "link", "path": "Other", "to": "Essay#sources", "find": "here"}));
+        assert_eq!(read_note(&w.notes, "Other.md").unwrap(), "See [[Essay#Sources|here]].\n");
+        w.ok("notes", json!({"action": "link", "path": "Essay#Plan", "to": "Essay#End"}));
+        assert!(get(&mut w).contains("Start\n[[#End]]\n\n# Sources"), "{}", get(&mut w));
+        assert!(w.call("notes", json!({"action": "link", "path": "Other", "to": "Essay#Gone"})).is_err());
+
+        // Windows line endings stay.
+        std::fs::write(w.root.join("Notes database/Win.md"), "# A\r\none\r\n\r\n# B\r\ntwo\r\n").unwrap();
+        w.ok("notes", json!({"action": "append", "path": "Win#A", "text": "x\ny"}));
+        assert_eq!(read_note(&w.notes, "Win.md").unwrap(), "# A\r\none\r\nx\r\ny\r\n\r\n# B\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn a_long_note_says_what_is_still_to_come_and_errors_point_to_the_right_place() {
+        let mut w = World::new("hints");
+        let long: String = (0..40).map(|i| format!("# Part {i}\n{}\n", "words ".repeat(500))).collect();
+        w.ok("notes", json!({"action": "create", "path": "School/Long story", "text": long}));
+        let read = w.ok("notes", json!({"action": "read", "path": "Long story"}));
+        assert!(read.contains("Still to come") && read.contains(": # Part 39 (2 lines)") && !read.contains(": # Part 0 ("), "{}", &read[read.len() - 500..]);
+        assert!(w.call("notes", json!({"action": "read", "path": "story"})).unwrap_err().ends_with("did you mean School/Long story.md?"));
+        w.ok("notes", json!({"action": "create", "path": "Quote", "text": "It\u{2019}s  a Test\nand more\nand more\n"}));
+        let e = w.call("notes", json!({"action": "edit", "path": "Quote", "find": "it's a test", "replace": "x"})).unwrap_err();
+        assert!(e.contains("close:\nIt\u{2019}s  a Test"), "{e}");
+        let e = w.call("notes", json!({"action": "edit", "path": "Quote", "find": "and more", "replace": "x"})).unwrap_err();
+        assert!(e.contains("lines 2, 3"), "{e}");
+        let found = w.ok("notes", json!({"action": "search", "path": "Quote", "query": "MORE"}));
+        assert!(found.contains("Quote.md:2: and more") && found.contains(":3:"), "{found}");
     }
 
     #[test]
