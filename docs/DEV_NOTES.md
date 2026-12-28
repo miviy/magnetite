@@ -716,13 +716,16 @@ four tools (agenda, tasks, notes, calendar), `server.rs` the JSON-RPC (both the 
 handshake of MCP 2025-11-25 and earlier and the stateless 2026-07-28 requests), `bridge.rs` where a
 call runs.
 
-* **Context is the budget.** Clients send the tool list with every conversation and keep every
-  result. Add an `action` or a field before adding a tool, keep descriptions to one short line, and
-  answer in compact text lines, not JSON. `the_tool_list_stays_small` fails past 4,000 bytes, and
-  checks that every field a tool reads is in its schema.
+* **Context is the budget, above all in chats that don't use Magnetite.** Clients send the
+  instructions and the tool list with every conversation. So `tools::list` is built from the user's
+  permissions: actions that are off are only named, and fields that only they take are left out.
+  `the_tool_list_stays_small` caps its size; make room before adding to it, add an `action` or a
+  field before a tool, and put what is needed only in use into an answer or an error. The instructions say to leave Magnetite alone unless asked.
+  Once it is used, an answer may be as long as it is useful: compact text lines, not JSON. After a
+  call, a client that shook hands hears `tools/list_changed` when the user has changed what is allowed.
 * **One writer.** While the window runs it holds the data folder's lock, so the server sends calls
   to it over a localhost socket (port and token in `<data>/.magnetite-mcp`, readable only by the
-  user). `MagnetiteApp::logic` runs them between frames with `bridge::run_in_app`, also while the
+  user). `MagnetiteApp::logic` runs them between frames with `bridge::answer_in_app`, also while the
   window is hidden; the window saves a task or calendar change before answering, and a failed
   save is named in the answer (it stays queued, like any edit). With no window the server takes the lock
   for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
