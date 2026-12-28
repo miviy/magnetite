@@ -4564,7 +4564,7 @@ pub(super) fn show(
     if opened {
         scroll = scroll.vertical_scroll_offset(0.0);
     }
-    let still = super::clicking(ui) && !opened && hold.is_none() && scroll_to.is_none();
+    let still = ed.page.clicked && !opened && hold.is_none() && scroll_to.is_none();
     let mut marked = None;
     if let Some(vim) = &mut ed.vim {
         scroll = scroll.animated(false);
@@ -4624,12 +4624,12 @@ pub(super) fn show(
         // Bring the caret into view after a jump or a move between blocks.
         let view = ui.clip_rect();
         let wanted = match std::mem::take(&mut f.scroll) {
-            Scroll::Selection if f.selection_shows(view.y_range()) => Scroll::None,
+            Scroll::Selection if f.selection_shows(view.translate(moved).y_range()) => Scroll::None,
             Scroll::Selection => Scroll::Reveal,
             other => other,
         };
         if let Some(vim) = &mut ed.vim {
-            f.follow_vim(ui, vim, origin, width, &style.code);
+            f.follow_vim(ui, vim, origin - moved, width, &style.code);
             vim.scrolls |= wanted != Scroll::None;
             if let (Focus::Span(_), Some(at), Some(look)) = (f.sel.focus, vim.at, cx.caret) {
                 f.paint_cursor(ui, at, look, &style);
@@ -4638,8 +4638,8 @@ pub(super) fn show(
         if wanted != Scroll::None {
             f.reveal_in_code(ui.ctx(), &style.code);
             if let Some(rect) = f.spot_rect(f.sel.head(), width) {
-                let rect = rect.translate(origin.to_vec2());
-                ui.scroll_to_rect(rect.translate(-moved), (wanted == Scroll::Center).then_some(Align::Center));
+                let rect = rect.translate(origin.to_vec2() - moved);
+                ui.scroll_to_rect(rect, (wanted == Scroll::Center).then_some(Align::Center));
                 // Asked for while the page is still moving, it stops as far
                 // off as the page moved in this frame: ask until it's there.
                 let seen = view.top() <= rect.top() && rect.bottom() <= view.bottom() || rect.height() >= view.height();

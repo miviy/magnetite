@@ -244,6 +244,8 @@ fn keep_in_place(ui: &egui::Ui, now: f32, y: f32) {
 struct Seen {
     top: f32,
     pass: u64,
+    /// A mouse button goes down or up on the page in this frame.
+    clicked: bool,
 }
 
 impl Seen {
@@ -259,9 +261,9 @@ impl Seen {
     }
 }
 
-/// Whether a mouse button went down or up in this frame.
-fn clicking(ui: &egui::Ui) -> bool {
-    ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released())
+/// Whether a mouse button goes down or up inside `area` in this frame.
+fn clicked_in(ui: &egui::Ui, area: egui::Rect) -> bool {
+    ui.input(|i| (i.pointer.any_pressed() || i.pointer.any_released()) && i.pointer.interact_pos().is_some_and(|p| area.contains(p)))
 }
 
 /// The format painter. What it picked up in one note goes into others too.
@@ -1432,9 +1434,11 @@ pub fn show(
         }
         ed.reset_widget = false;
     }
-    let clicking = clicking(ui);
-    if clicking {
+    let area = ui.available_rect_before_wrap();
+    ed.page.clicked = clicked_in(ui, area);
+    if ed.page.clicked {
         // A picture's size arriving now would move what is clicked.
+        ed.images.hold_frame();
         ui.ctx().request_repaint();
     } else {
         ed.images.begin_frame();
@@ -1445,7 +1449,6 @@ pub fn show(
     }
     // Last frame's typing: the caret it left says where it went.
     ed.marks.follow_near(&note.text, commands::byte_at(&note.text, ed.selection.end));
-    let area = ui.available_rect_before_wrap();
     ed.zoomed.area = Some(area);
     let body_focused = if formatted { ed.focused && !is_reading(ed) } else { ui.memory(|m| m.has_focus(id)) };
     if let Some(vim) = &mut ed.vim {
@@ -1820,7 +1823,7 @@ pub fn show(
     let broken = |dest: &str| links.is_some_and(|l| l.index.broken(dest, &cur_rel));
     scroll.show(ui, |ui| {
         let place = note_look.place(ui.available_width());
-        let still = clicking && !opened && hold.is_none() && scroll_to.or(rescroll).is_none();
+        let still = ed.page.clicked && !opened && hold.is_none() && scroll_to.or(rescroll).is_none();
         // Notebook paper is ruled across the whole page, margins included.
         let ruled = note_look.paper.then_some(ui.max_rect().x_range());
         let width = place.width;
@@ -1829,10 +1832,12 @@ pub fn show(
         let height = (ui.available_height() - 24.0).max(48.0);
         let held = hold.filter(|_| reading).and_then(|y| ed.zoomed.block_at(y));
         let mut column = place.column(ui);
+        // How far from its place a click holds the page in this frame.
+        let mut moved = egui::Vec2::ZERO;
         if !reading {
             let top = ui.cursor().top();
-            let moved = ed.page.top(ui.ctx(), top, still) - top;
-            column.max_rect = column.max_rect.map(|r| r.translate(egui::vec2(0.0, moved)));
+            moved.y = ed.page.top(ui.ctx(), top, still) - top;
+            column.max_rect = column.max_rect.map(|r| r.translate(moved));
         }
         ui.scope_builder(column, |ui| {
             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
@@ -1988,7 +1993,7 @@ pub fn show(
                     });
                 }
                 if let Some(vim) = &mut ed.vim {
-                    vim::shown(ui, id, vim, &r);
+                    vim::shown(ui, id, vim, &r, moved);
                 }
                 if markdown && settings.equation_preview && ed.focused && !ed.composing && ed.links.start().is_none() {
                     if output.changed {
@@ -2003,7 +2008,7 @@ pub fn show(
                     let rect = r
                         .galley
                         .pos_from_cursor(CCursor::new(target))
-                        .translate(r.galley_pos.to_vec2());
+                        .translate(r.galley_pos.to_vec2() - moved);
                     // An undo scrolls only as far as it takes to show it.
                     ui.scroll_to_rect(rect, jump.map(|_| Align::Center));
                 }
