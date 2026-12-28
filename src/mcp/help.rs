@@ -1,0 +1,63 @@
+//! What `help` answers: how to do more with a tool than its description
+//! says. Every chat of a connected assistant carries the descriptions; this
+//! is sent only when it is asked for.
+
+const MANY: &str = "\
+Several at once: items=[...] runs the action for each, up to 100. An item is an id, a name or an object of fields; \
+fields beside items go for every one that doesn't have its own.";
+
+const TASKS: &str = r##"
+  {"action":"add","list":"School","items":["Read ch. 4",{"title":"Essay","due":"fri 5pm"}]}
+  {"action":"update","status":"done","items":[12,15,19]}
+All of them are made, or none.
+
+More fields of add and update:
+- merge=true (update): add to tags, notes and subtasks instead of replacing them. A subtask that is there already is
+  ticked with "[x] name" or unticked with "[ ] name": {"action":"update","id":12,"merge":true,"subtasks":["[x] Outline"]}
+- important: true or false. estimate: minutes, 0 = none.
+- hide_until: a day; the task stays out of Today until then. "" clears it.
+- note: path of the note that belongs to it. "" takes it off.
+- folder: a folder of the task's list, "" = none; list "List/Folder" puts it in both. due "" clears the date.
+update with status done moves a repeating task on to its next date. get shows one task in full.
+list shows open tasks unless show says done or all, and with tags those that have all of them.
+A due time is written into due: "2026-05-04 17:00" or "fri 5pm".
+"##;
+
+const EVENTS: &str = r##"
+  {"action":"add","calendar":"School","items":[{"title":"Physics","start":"2026-09-07 10:00","repeat":"every week"},{"title":"Lab","start":"tue 2pm"}]}
+All of them are made, or none.
+
+More fields of add and update:
+- until: the last day of a repeating event, such as the end of term. "" = no end.
+- alert: minutes before the start; -1 = none.
+- url: a meeting or course link.
+list starts today unless from says another day.
+Repeats: "every day", "every 2 weeks", "every mon and wed", "weekdays", "every month", "every year".
+update with date changes only the occurrence on that day, which becomes an event of its own; without, the whole series.
+"##;
+
+const NOTES: &str = r##"
+  {"action":"read","items":["School/Essay","School/Sources"]}
+  {"action":"edit","path":"Essay","items":[{"find":"teh","replace":"the"},{"find":"1998","replace":"1989"}]}
+Changes are made in order and stop at the first that fails; the answer says which are done.
+
+How notes are written (Markdown):
+- **bold**, *italic*, ~~crossed out~~, ==highlighted==, `code`, # headings, - lists, 1. lists, - [ ] checklists, > quotes, tables
+- [[Note]] or [[Note#Heading]] links to another note; link writes one for you, and move keeps them right
+- $x^2$ is an equation in a line; $$ on lines of their own around one shows it large (LaTeX)
+- ```python starts a code block with colours
+- ![description|300](path) shows a picture 300 wide; |left or |right before the width puts text beside it
+draw makes diagrams: call it without text for how. Pictures are copied from folders the user picked: find_pictures lists them.
+read brings the pictures of a note too; with the path of a picture, only that one. links lists links both ways.
+link writes a link to `to` around find, or at the end; add_picture too goes at the end without find.
+A long note: read with offset and limit (lines), or search with path for the lines that hold a word.
+"##;
+
+pub fn of(tool: &str) -> String {
+    let more = match tool {
+        "tasks" => TASKS,
+        "calendar" => EVENTS,
+        _ => NOTES,
+    };
+    format!("{MANY}{more}")
+}

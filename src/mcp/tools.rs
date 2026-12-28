@@ -68,12 +68,17 @@ struct Described {
     actions: &'static [&'static str],
 }
 
+/// Points to `help` for the fields in [`UNLISTED`], which no schema has.
+const MANY: &str = "help: items for several at once, more fields.";
+#[cfg(test)]
+const UNLISTED: &[&str] = &["merge", "important", "estimate", "hide_until", "note", "until", "alert", "url"];
+
 const DESCRIBED: [Described; 3] = [
     Described {
         name: "tasks",
         title: "Tasks",
         about: "The user's to-dos, homework and deadlines.",
-        notes: &[("list", "list: open ones by default."), ("get", "get: details."), ("update", "Completing a repeat moves it on.")],
+        notes: &[("help", MANY)],
         actions: access::TASK_ACTIONS,
     },
     Described {
@@ -81,17 +86,16 @@ const DESCRIBED: [Described; 3] = [
         title: "Notes",
         about: "The user's notes, by path; Folder/ is a folder.",
         notes: &[
-            ("search", "search: all words, or \"an exact phrase\"."),
-            ("read", "read: with pictures unless pictures=false, or one picture by path. offset and limit are lines."),
-            ("links", "links: both ways."),
+            ("search", "search: all words, or \"a phrase\"."),
+            ("read", "read: offset and limit are lines; pictures=false for none."),
             ("write", "write replaces all and needs version from read."),
             ("edit", "edit: unique find, required replace."),
-            ("link", "link to `to` around find or at the end."),
             ("find_pictures", "find_pictures: files that may be added."),
-            ("add_picture", "add_picture: file into note path after find, or at the end; text describes it."),
+            ("add_picture", "add_picture: file into path, after find; text describes it."),
             ("draw", "draw a diagram into path; without text it says how."),
             ("move", "move to `to`; links follow."),
             ("delete", "delete to trash."),
+            ("help", MANY),
         ],
         actions: access::NOTE_ACTIONS,
     },
@@ -103,10 +107,14 @@ const DESCRIBED: [Described; 3] = [
             ("list", "list: query without days looks at every date."),
             ("update", "update changes a whole repeat unless date is given."),
             ("delete", "delete a repeat with date or series=true."),
+            ("help", MANY),
         ],
         actions: access::EVENT_ACTIONS,
     },
 ];
+
+/// Most items of one call.
+const MAX_ITEMS: usize = 100;
 
 /// The schema of every field a tool takes.
 fn field_schemas(tool: &str) -> Value {
@@ -114,16 +122,17 @@ fn field_schemas(tool: &str) -> Value {
         "tasks" => json!({
             "id": {"type": "integer"},
             "title": {"type": "string"},
-            "due": {"type": "string", "description": "YYYY-MM-DD, with HH:MM, or fri 5pm; \"\" clears. list: day, from..to, overdue, none"},
+            "due": {"type": "string", "description": "YYYY-MM-DD HH:MM or fri 5pm; \"\" clears. list: day, from..to, overdue, none"},
             "status": {"enum": ["todo", "doing", "waiting", "done"]},
             "priority": {"enum": ["none", "low", "medium", "high"]},
             "list": {"type": "string", "description": "List or List/Folder"},
-            "folder": {"type": "string", "description": "\"\" = none"},
-            "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces; list: has all"},
+            "folder": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces"},
             "notes": {"type": "string", "description": "Replaces"},
             "subtasks": {"type": "array", "items": {"type": "string"}, "description": "Replaces; \"[x] \" = done"},
             "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
-            "remind": {"type": "string", "description": "30m (before due), at 4pm, YYYY-MM-DD HH:MM, auto (default), \"\" = none"},
+            "remind": {"type": "string", "description": "30m (before due), at 4pm, a moment, auto (default), \"\" = none"},
+            "items": {"type": "array", "items": {}},
             "query": {"type": "string"},
             "show": {"enum": ["open", "done", "all"]},
             "limit": {"type": "integer"},
@@ -139,6 +148,7 @@ fn field_schemas(tool: &str) -> Value {
             "column": {"type": "integer"},
             "pictures": {"type": "boolean"},
             "file": {"type": "string"},
+            "items": {"type": "array", "items": {}},
             "query": {"type": "string"},
             "offset": {"type": "integer"},
             "limit": {"type": "integer"}
@@ -152,10 +162,11 @@ fn field_schemas(tool: &str) -> Value {
             "location": {"type": "string"},
             "notes": {"type": "string"},
             "repeat": {"type": "string", "description": "every 2 weeks, weekdays…; \"\" stops"},
-            "from": {"type": "string", "description": "list: default today"},
+            "from": {"type": "string"},
             "days": {"type": "integer", "description": "list: 7 (default) to 42"},
             "date": {"type": "string", "description": "update/delete one occurrence"},
             "series": {"type": "boolean"},
+            "items": {"type": "array", "items": {}},
             "query": {"type": "string"}
         }),
     }
@@ -207,7 +218,10 @@ pub fn list(s: &model::McpSettings) -> Value {
         let mut fields = field_schemas(tool.name);
         if let Some(fields) = fields.as_object_mut() {
             fields.retain(|field, _| {
-                on.iter().any(|action| write_fields(tool.name, action).or(read_fields(tool.name, action)).is_some_and(|takes| takes.contains(&field.as_str())))
+                field == "items"
+                    || on.iter().any(|action| {
+                        write_fields(tool.name, action).or(read_fields(tool.name, action)).is_some_and(|takes| takes.contains(&field.as_str()))
+                    })
             });
             fields.insert("action".into(), json!({"enum": on}));
         }
@@ -233,11 +247,14 @@ pub fn list(s: &model::McpSettings) -> Value {
 /// must never silently broaden it (e.g. calendar "from" instead of "date").
 fn write_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
     Some(match (tool, action) {
-        ("tasks", "add") => &["title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind"],
-        ("tasks", "update") => &["id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind"],
+        ("tasks", "add") => &["title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "important", "estimate", "hide_until", "note"],
+        ("tasks", "update") => &[
+            "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "merge", "repeat", "remind", "important", "estimate",
+            "hide_until", "note",
+        ],
         ("tasks", "delete") => &["id"],
-        ("calendar", "add") => &["title", "start", "end", "calendar", "location", "notes", "repeat"],
-        ("calendar", "update") => &["id", "date", "title", "start", "end", "calendar", "location", "notes", "repeat"],
+        ("calendar", "add") => &["title", "start", "end", "calendar", "location", "notes", "repeat", "until", "alert", "url"],
+        ("calendar", "update") => &["id", "date", "title", "start", "end", "calendar", "location", "notes", "repeat", "until", "alert", "url"],
         ("calendar", "delete") => &["id", "date", "series"],
         ("notes", "create" | "append") => &["path", "text"],
         ("notes", "add_picture") => &["path", "file", "find", "text"],
@@ -257,7 +274,7 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
     Some(match (tool, action) {
         ("tasks", "list") => &["query", "show", "status", "priority", "due", "list", "folder", "tags", "limit", "offset"],
         ("tasks", "get") => &["id"],
-        ("tasks", "lists") => &[],
+        ("tasks", "lists") | (_, "help") => &[],
         ("calendar", "list") => &["query", "from", "days", "calendar"],
         ("notes", "list" | "search") => &["path", "query", "limit", "offset"],
         ("notes", "read") => &["path", "offset", "limit", "column", "pictures"],
@@ -270,6 +287,13 @@ fn read_fields(tool: &str, action: &str) -> Option<&'static [&'static str]> {
 /// Validate before saving an open note or taking a rollback snapshot.
 /// Returns whether the call writes.
 pub(super) fn check_write(tool: &str, args: &Value) -> Result<bool, String> {
+    if let Some(items) = items(tool, args)? {
+        let mut writes = false;
+        for (i, item) in items.iter().enumerate() {
+            writes = check_write(tool, item).map_err(|e| format!("Item {}: {e}", i + 1))?;
+        }
+        return Ok(writes);
+    }
     let Some(action) = args.get("action").and_then(Value::as_str) else { return Ok(false) };
     let (fields, writes) = match (write_fields(tool, action), read_fields(tool, action)) {
         (Some(fields), _) => (fields, true),
@@ -298,6 +322,41 @@ pub(super) fn check_write(tool: &str, args: &Value) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The calls that `items` asks for: the call's action for each, with the
+/// fields beside `items` where the item doesn't say otherwise. An item that is
+/// only a number or a text is an id, or what the action names things by.
+pub(super) fn items(tool: &str, args: &Value) -> Result<Option<Vec<Value>>, String> {
+    let Some(map) = args.as_object().filter(|m| m.get("items").is_some_and(|i| !i.is_null())) else { return Ok(None) };
+    let action = map.get("action").and_then(Value::as_str).unwrap_or_default();
+    if tool == "agenda" || write_fields(tool, action).or(read_fields(tool, action)).is_none() {
+        return Ok(None); // Refused for what it is.
+    }
+    let list = map["items"].as_array().ok_or("items must be a list")?;
+    if list.is_empty() || list.len() > MAX_ITEMS {
+        return Err(format!("items must hold 1 to {MAX_ITEMS} things"));
+    }
+    let named = if tool == "notes" { "path" } else if action == "add" { "title" } else { "id" };
+    let mut out = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        let mut call = map.clone();
+        call.remove("items");
+        match item {
+            Value::Object(own) => {
+                if let Some(bad) = ["action", "items"].iter().find(|k| own.contains_key(**k)) {
+                    return Err(format!("Item {}: {bad} belongs beside items, not in one", i + 1));
+                }
+                call.extend(own.clone());
+            }
+            Value::String(_) | Value::Number(_) => {
+                call.insert(named.into(), item.clone());
+            }
+            _ => return Err(format!("Item {} must be an object, an id or a text", i + 1)),
+        }
+        out.push(Value::Object(call));
+    }
+    Ok(Some(out))
+}
+
 /// Run one tool call.
 pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
     let empty = Map::new();
@@ -313,12 +372,12 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
     let writes = check_write(tool, args)?;
     let tasks_before = (writes && tool == "tasks").then(|| cx.store.clone());
     let events_before = (writes && tool == "calendar").then(|| cx.events.clone());
-    let outcome = match tool {
-        "agenda" => Args::new(map, &["days", "offset", "view"]).and_then(|a| agenda(cx, &a)),
-        "tasks" => Args::new(map, TASK_FIELDS).and_then(|a| tasks(cx, &a)),
-        "notes" => Args::new(map, NOTE_FIELDS).and_then(|a| notes(cx, &a)),
-        "calendar" => Args::new(map, EVENT_FIELDS).and_then(|a| calendar(cx, &a)),
-        _ => Err(format!("Unknown tool {tool}")),
+    let outcome = match items(tool, args)? {
+        // The server makes a call of each (`bridge::run_items`), since a
+        // change to a file can't be taken back with the others.
+        Some(_) if tool == "notes" => Err("items isn't known there".into()),
+        Some(items) => all_or_none(cx, tool, &items, writes),
+        None => run(cx, tool, map),
     };
     if outcome.is_err() {
         if let Some(before) = tasks_before {
@@ -331,16 +390,44 @@ pub fn call(cx: &mut Cx, tool: &str, args: &Value) -> Outcome {
     outcome
 }
 
+fn run(cx: &mut Cx, tool: &str, map: &Map<String, Value>) -> Outcome {
+    match tool {
+        "agenda" => Args::new(map, &["days", "offset", "view"]).and_then(|a| agenda(cx, &a)),
+        _ if map.get("action").and_then(Value::as_str) == Some("help") => Ok(super::help::of(tool)),
+        "tasks" => Args::new(map, TASK_FIELDS).and_then(|a| tasks(cx, &a)),
+        "notes" => Args::new(map, NOTE_FIELDS).and_then(|a| notes(cx, &a)),
+        "calendar" => Args::new(map, EVENT_FIELDS).and_then(|a| calendar(cx, &a)),
+        _ => Err(format!("Unknown tool {tool}")),
+    }
+}
+
+/// Every item, or an error: the caller then puts the stores back.
+fn all_or_none(cx: &mut Cx, tool: &str, items: &[Value], writes: bool) -> Outcome {
+    let mut said = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let one = item.as_object().ok_or("items must hold objects")?;
+        let none = if writes { ". Nothing was changed" } else { "" };
+        said.push(run(cx, tool, one).map_err(|e| format!("Item {}: {e}{none}", i + 1))?.trim_end().to_owned());
+    }
+    if !writes || said.len() == 1 {
+        return Ok(said.join("\n\n"));
+    }
+    // The window shows this line to the user.
+    let verb = said[0].split(' ').next().unwrap_or("Changed");
+    let what = if tool == "tasks" { "tasks" } else { "events" };
+    Ok(format!("{verb} {} {what}:\n{}", said.len(), said.join("\n")))
+}
+
 const TASK_FIELDS: &[&str] = &[
-    "action", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
+    "action", "items", "merge", "important", "estimate", "hide_until", "note", "id", "title", "due", "status", "priority", "list", "folder", "tags", "notes", "subtasks", "repeat", "remind", "query", "show",
     "limit", "offset",
 ];
-pub(super) const NOTE_FIELDS: &[&str] = &["action", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", DRAWN];
+pub(super) const NOTE_FIELDS: &[&str] = &["action", "items", "path", "to", "text", "find", "replace", "version", "query", "offset", "limit", "column", "pictures", "file", DRAWN];
 /// The finished picture of a `draw`, in hex: the server puts it in place of
 /// what the assistant wrote (`bridge::drawn`).
 pub(super) const DRAWN: &str = "png";
 const EVENT_FIELDS: &[&str] =
-    &["action", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query"];
+    &["action", "items", "until", "alert", "url", "id", "title", "start", "end", "calendar", "location", "notes", "repeat", "from", "days", "date", "series", "query"];
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -792,10 +879,16 @@ fn apply_task_fields(cx: &Cx, t: &mut Task, a: &Args) -> Result<(), String> {
     if let Some(p) = a.str("priority")? {
         t.priority = read_priority(p)?;
     }
+    let merge = a.bool("merge")?.unwrap_or(false);
+    if merge && ["tags", "notes", "subtasks"].iter().all(|f| a.0.get(*f).is_none_or(Value::is_null)) {
+        return Err("merge goes with tags, notes or subtasks".into());
+    }
     if let Some(tags) = a.strs("tags")? {
-        t.tags.clear();
+        if !merge {
+            t.tags.clear();
+        }
         // Lowercase is what tag_eq compares, so the first spelling wins.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<String> = t.tags.iter().map(|t| t.to_lowercase()).collect();
         for tag in tags {
             if let Some(tag) = model::clean_tag(tag.as_ref()).filter(|t| seen.insert(t.to_lowercase())) {
                 t.tags.push(tag);
@@ -803,21 +896,50 @@ fn apply_task_fields(cx: &Cx, t: &mut Task, a: &Args) -> Result<(), String> {
         }
     }
     if let Some(notes) = a.str("notes")? {
-        t.notes = notes.to_owned();
+        t.notes = if merge && !t.notes.trim().is_empty() { format!("{}\n{notes}", t.notes.trim_end()) } else { notes.to_owned() };
     }
     if let Some(subtasks) = a.strs("subtasks")? {
-        t.subtasks = subtasks
-            .iter()
-            .filter_map(|s| {
-                let s = s.trim();
-                let (done, title) = match s.get(..4) {
-                    Some(p) if p.eq_ignore_ascii_case("[x] ") => (true, &s[4..]),
-                    _ => (false, s.strip_prefix("[ ] ").unwrap_or(s)),
-                };
-                let title = title.trim();
-                (!title.is_empty()).then(|| Subtask { title: title.to_owned(), done })
-            })
-            .collect();
+        if !merge {
+            t.subtasks.clear();
+        }
+        // Among those that were there: two new ones may have the same name.
+        let before = t.subtasks.len();
+        for s in &subtasks {
+            let s = s.trim();
+            let (mark, title) = match s.get(..4) {
+                Some(p) if p.eq_ignore_ascii_case("[x] ") => (Some(true), &s[4..]),
+                Some("[ ] ") => (Some(false), &s[4..]),
+                _ => (None, s),
+            };
+            let title = title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            match t.subtasks[..before].iter_mut().find(|old| old.title.trim().eq_ignore_ascii_case(title)) {
+                Some(old) => old.done = mark.unwrap_or(old.done),
+                None => t.subtasks.push(Subtask { title: title.to_owned(), done: mark.unwrap_or(false) }),
+            }
+        }
+    }
+    if let Some(important) = a.bool("important")? {
+        t.important = important;
+    }
+    if let Some(minutes) = a.int("estimate")? {
+        let most = i64::from(crate::views::detail::MAX_ESTIMATE_MIN);
+        if !(0..=most).contains(&minutes) {
+            return Err(format!("estimate is in minutes, from 0 (none) to {most}"));
+        }
+        t.estimate_min = u32::try_from(minutes).ok().filter(|m| *m > 0);
+    }
+    if let Some(start) = a.str("hide_until")? {
+        t.start = if clears(start) { None } else { Some(when(start, cx)?.0) };
+    }
+    if let Some(note) = a.str("note")? {
+        // Whether a note exists is for those who may read notes.
+        if !cx.settings.mcp.notes_read {
+            return Err("note can't be set: the user turned off reading notes".into());
+        }
+        t.note = if clears(note) { None } else { Some(resolve_note(cx.notes, note)?) };
     }
     if let Some(repeat) = a.str("repeat")? {
         t.recurrence = repeat_rule(repeat, cx)?;
@@ -1068,6 +1190,9 @@ fn task_line(cx: &Cx, t: &Task, with_date: bool) -> String {
     if t.priority != Priority::None {
         part(t.priority.label().to_lowercase());
     }
+    if t.important {
+        part("important".into());
+    }
     if !t.tags.is_empty() {
         part(t.tags.iter().map(|x| format!("#{x}")).collect::<Vec<_>>().join(" "));
     }
@@ -1090,6 +1215,9 @@ fn task_detail(cx: &Cx, t: &Task) -> String {
     if let Some(at) = t.reminder {
         let auto = if t.auto_reminder.is_some() { " (automatic)" } else { "" };
         s.push_str(&format!("remind: {} {}{auto}\n", day(at.date()), hm(at.time())));
+    }
+    if let Some(minutes) = t.estimate_min {
+        s.push_str(&format!("estimate: {minutes} min\n"));
     }
     if let Some(start) = t.start {
         s.push_str(&format!("hidden until: {}\n", day(start)));
@@ -1836,6 +1964,7 @@ fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
             if !all_day {
                 e.alert_min = cx.settings.calendar_alert_min;
             }
+            apply_event_details(cx, &mut e, a)?;
             let id = cx.events.insert(e);
             let e = cx.events.event(id).ok_or("The event vanished")?;
             Ok(format!("Added {}", event_line_on(cx.events, e, e.start, false, true)))
@@ -1887,6 +2016,20 @@ fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
                     ev.normalize();
                 }
             }
+            if let Some(mut e) = cx.events.event(id).cloned() {
+                let before = e.clone();
+                apply_event_details(cx, &mut e, a)?;
+                if e != before {
+                    // As in the app: an alert whose time has passed isn't shown now.
+                    if e.alert_min != before.alert_min {
+                        e.alerted = Some(cx.now);
+                    }
+                    e.normalize();
+                    if let Some(ev) = cx.events.event_mut(id) {
+                        *ev = e;
+                    }
+                }
+            }
             let e = cx.events.event(id).ok_or_else(|| no_event(id))?;
             Ok(format!("Updated {}", event_line_on(cx.events, e, e.start, false, true)))
         }
@@ -1918,6 +2061,34 @@ fn calendar(cx: &mut Cx, a: &Args) -> Outcome {
             }
         }
     }
+}
+
+/// The fields add and update share that need nothing else of the calendar.
+fn apply_event_details(cx: &Cx, e: &mut Event, a: &Args) -> Result<(), String> {
+    if let Some(until) = a.str("until")? {
+        e.repeat_until = if clears(until) {
+            None
+        } else if e.repeat.is_none() {
+            return Err("until is the last day of a repeating event; this one doesn't repeat".into());
+        } else {
+            let last = when(until, cx)?.0;
+            if last < e.start.date() {
+                return Err(format!("until is before the first one on {}", day(e.start.date())));
+            }
+            Some(last)
+        };
+    }
+    if let Some(minutes) = a.int("alert")? {
+        const MOST: i64 = 4 * 7 * 24 * 60;
+        if !(-1..=MOST).contains(&minutes) {
+            return Err(format!("alert is in minutes before the start, from 0 to {MOST}, or -1 for none"));
+        }
+        e.alert_min = u32::try_from(minutes).ok();
+    }
+    if let Some(url) = a.str("url")? {
+        url.trim().clone_into(&mut e.url);
+    }
+    Ok(())
 }
 
 /// The occurrence of a series that `date` names. For a single event the
@@ -2139,6 +2310,12 @@ fn event_line_on(events: &EventStore, e: &Event, start: NaiveDateTime, began_ear
     if let Some(rule) = e.repeat {
         s.push_str(" \u{b7} ");
         s.push_str(&rule.describe().to_lowercase());
+        if let Some(last) = e.repeat_until {
+            s.push_str(&format!(" until {}", day(last)));
+        }
+    }
+    if let Some(minutes) = e.alert_min.filter(|_| with_day) {
+        s.push_str(&format!(" \u{b7} alert {minutes} min before"));
     }
     if !e.notes.trim().is_empty() {
         s.push_str(" \u{b7} notes: ");
@@ -2303,10 +2480,96 @@ mod tests {
     }
 
     #[test]
+    fn several_tasks_and_events_change_in_one_call_or_not_at_all() {
+        let mut w = World::new("items");
+        let said = w.ok("tasks", json!({"action": "add", "tags": ["exam"], "items": ["Read ch. 4", {"title": "Essay", "due": "2026-12-11", "tags": []}]}));
+        assert!(said.starts_with("Added 2 tasks:\nAdded #"), "{said}");
+        assert_eq!(w.task("Read ch. 4").tags, ["exam"]);
+        assert!(w.task("Essay").tags.is_empty() && w.task("Essay").due == Some(d(2026, 12, 11)));
+        let ids = [w.task("Read ch. 4").id, w.task("Essay").id];
+        let before = w.store.tasks.clone();
+        let e = w.call("tasks", json!({"action": "update", "status": "done", "items": [ids[0], 99_999]})).unwrap_err();
+        assert!(e.starts_with("Item 2: ") && e.ends_with("Nothing was changed"), "{e}");
+        assert_eq!(w.store.tasks, before);
+        for (items, says) in [
+            (json!([]), "1 to 100"),
+            (json!("x"), "a list"),
+            (json!([null]), "Item 1"),
+            (json!([{"action": "delete", "id": ids[0]}]), "beside items"),
+            (json!([{"id": ids[0], "from": "x"}]), "Item 1: "),
+            (Value::Array(vec![json!(1); 101]), "1 to 100"),
+        ] {
+            let e = w.call("tasks", json!({"action": "update", "status": "done", "items": items})).unwrap_err();
+            assert!(e.contains(says), "{e}");
+            assert_eq!(w.store.tasks, before);
+        }
+        w.ok("tasks", json!({"action": "update", "status": "done", "items": ids}));
+        assert!(w.task("Essay").is_done() && w.task("Read ch. 4").is_done());
+        assert!(w.ok("tasks", json!({"action": "get", "items": ids})).contains("Essay"));
+
+        w.ok("calendar", json!({"action": "add", "items": [{"title": "Lab", "start": "2026-12-10 14:00"}, {"title": "Quiz", "start": "2026-12-11"}]}));
+        let events = w.events.events.clone();
+        assert_eq!(events.len(), 2);
+        let e = w.call("calendar", json!({"action": "delete", "items": [events[0].id, 77_777]})).unwrap_err();
+        assert!(e.starts_with("Item 2: "), "{e}");
+        assert_eq!(w.events.events, events);
+        w.ok("calendar", json!({"action": "delete", "items": [events[0].id, events[1].id]}));
+        assert!(w.events.events.is_empty());
+    }
+
+    #[test]
+    fn merge_adds_to_a_task_and_ticks_its_subtasks() {
+        let mut w = World::new("merge");
+        w.ok("tasks", json!({"action": "add", "title": "Essay", "tags": ["School"], "notes": "One", "subtasks": ["Outline", "Draft"]}));
+        let id = w.task("Essay").id;
+        w.ok("tasks", json!({"action": "update", "id": id, "merge": true, "tags": ["school", "urgent"], "notes": "Two", "subtasks": ["[x] outline", "Draft", "Sources"]}));
+        let t = w.task("Essay");
+        assert_eq!((t.tags.join(" "), t.notes.as_str()), ("School urgent".to_owned(), "One\nTwo"));
+        assert_eq!(t.subtasks.iter().map(|s| (s.title.as_str(), s.done)).collect::<Vec<_>>(), [("Outline", true), ("Draft", false), ("Sources", false)]);
+        w.ok("tasks", json!({"action": "update", "id": id, "merge": true, "subtasks": ["[ ] Outline"]}));
+        assert!(!w.task("Essay").subtasks[0].done);
+        assert!(w.call("tasks", json!({"action": "update", "id": id, "merge": true, "title": "x"})).is_err());
+        w.ok("tasks", json!({"action": "update", "id": id, "subtasks": ["Only"], "tags": []}));
+        assert!(w.task("Essay").subtasks.len() == 1 && w.task("Essay").tags.is_empty());
+    }
+
+    #[test]
+    fn the_details_of_tasks_and_events_can_be_set_and_cleared() {
+        let mut w = World::new("details");
+        w.ok("notes", json!({"action": "create", "path": "School/Essay", "text": "x"}));
+        w.ok("tasks", json!({"action": "add", "title": "Essay", "important": true, "estimate": 90, "hide_until": "2026-12-20", "note": "Essay"}));
+        let t = w.task("Essay").clone();
+        assert_eq!((t.important, t.estimate_min, t.start), (true, Some(90), Some(d(2026, 12, 20))));
+        assert_eq!(t.note.as_deref(), Some("School/Essay.md"));
+        let got = w.ok("tasks", json!({"action": "get", "id": t.id}));
+        assert!(got.contains("important") && got.contains("estimate: 90 min") && got.contains("hidden until"), "{got}");
+        w.settings.mcp.notes_read = false;
+        assert!(w.call("tasks", json!({"action": "update", "id": t.id, "note": "Essay"})).is_err());
+        w.settings.mcp.notes_read = true;
+        assert!(w.call("tasks", json!({"action": "update", "id": t.id, "estimate": -5})).is_err());
+        w.ok("tasks", json!({"action": "update", "id": t.id, "important": false, "estimate": 0, "hide_until": "", "note": ""}));
+        let t = w.task("Essay");
+        assert!(!t.important && t.estimate_min.is_none() && t.start.is_none() && t.note.is_none());
+
+        for rule in ["every day", "every 2 weeks", "every mon and wed", "weekdays", "every month", "every year"] {
+            w.ok("calendar", json!({"action": "add", "title": rule, "start": "2026-12-14 10:00", "repeat": rule}));
+        }
+        w.ok("calendar", json!({"action": "add", "title": "Physics", "start": "2026-12-14 10:00", "repeat": "every week", "until": "2027-05-01", "alert": 15, "url": "https://example.org"}));
+        let e = w.events.events.iter().find(|e| e.title == "Physics").unwrap().clone();
+        assert_eq!((e.repeat_until, e.alert_min, e.url.as_str()), (Some(d(2027, 5, 1)), Some(15), "https://example.org"));
+        assert!(w.call("calendar", json!({"action": "update", "id": e.id, "until": "2026-01-01"})).is_err());
+        assert!(w.call("calendar", json!({"action": "update", "id": e.id, "alert": 999_999})).is_err());
+        w.ok("calendar", json!({"action": "update", "id": e.id, "until": "", "alert": -1, "url": ""}));
+        let e = w.events.event(e.id).unwrap();
+        assert!(e.repeat_until.is_none() && e.alert_min.is_none() && e.url.is_empty());
+        assert!(w.call("calendar", json!({"action": "add", "title": "Once", "start": "2026-12-14", "until": "2027-01-01"})).unwrap_err().contains("doesn't repeat"));
+    }
+
+    #[test]
     fn mistakes_are_named_so_the_assistant_can_fix_them() {
         let mut w = World::new("mistakes");
         let e = w.call("tasks", json!({"action": "add", "title": "x", "due_date": "fri"})).unwrap_err();
-        assert!(e.starts_with("Unknown field \u{201c}due_date\u{201d}. Fields: action, id"), "{e}");
+        assert!(e.starts_with("Unknown field \u{201c}due_date\u{201d}. Fields: action, "), "{e}");
         let e = w.call("tasks", json!({"action": "complete", "id": 1})).unwrap_err();
         assert!(e.contains("Actions: list, get, add"), "{e}");
         assert!(w.call("tasks", json!({"action": "add", "title": "x", "due": "fri #home"})).unwrap_err().starts_with("Couldn't read the date"));
@@ -3135,10 +3398,13 @@ mod tests {
         for (tool, fields) in [("tasks", TASK_FIELDS), ("notes", NOTE_FIELDS), ("calendar", EVENT_FIELDS)] {
             let schema = &all.as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["inputSchema"]["properties"];
             let mut keys: Vec<String> = schema.as_object().unwrap().keys().cloned().collect();
-            let mut want: Vec<String> = fields.iter().filter(|s| **s != DRAWN).map(|s| s.to_string()).collect();
+            let mut want: Vec<String> = fields.iter().filter(|s| **s != DRAWN && !UNLISTED.contains(s)).map(|s| s.to_string()).collect();
             keys.sort();
             want.sort();
             assert_eq!(keys, want, "{tool}");
+            for field in fields.iter().filter(|f| UNLISTED.contains(f)) {
+                assert!(super::super::help::of(tool).contains(field), "{tool} help says nothing of {field}");
+            }
         }
     }
 
@@ -3147,7 +3413,7 @@ mod tests {
         let mut s = access::recommended();
         let tool = |s: &model::McpSettings, name: &str| list(s).as_array().unwrap().iter().find(|t| t["name"] == name).cloned();
         let calendar = tool(&s, "calendar").unwrap();
-        assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "add"]));
+        assert_eq!(calendar["inputSchema"]["properties"]["action"]["enum"], json!(["list", "add", "help"]));
         assert!(calendar["description"].as_str().unwrap().ends_with("Turned off by the user: update, delete."), "{calendar}");
         assert!(calendar["inputSchema"]["properties"].get("series").is_none() && calendar["inputSchema"]["properties"].get("start").is_some());
         assert_eq!(calendar["annotations"], json!({"openWorldHint": false, "destructiveHint": false}));

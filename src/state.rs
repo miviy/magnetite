@@ -200,8 +200,8 @@ pub struct Toast {
     pub text: String,
     pub kind: ToastKind,
     pub created: Instant,
-    /// A deletion its Undo button brings back from the trash.
-    pub undo: Option<crate::trash::Key>,
+    /// The deletions its Undo button brings back from the trash.
+    pub undo: Vec<crate::trash::Key>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,19 +416,19 @@ impl AppState {
             store.dirty = false;
         }
         for e in [load_err, events_err, plan_err, settings_error, order_err, marks_err].into_iter().flatten() {
-            toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo: None });
+            toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo: Vec::new() });
         }
         if crate::updates::just_updated() {
             let text = format!("Magnetite {} is installed", env!("CARGO_PKG_VERSION"));
-            toasts.push(Toast { text, kind: ToastKind::Success, created: Instant::now(), undo: None });
+            toasts.push(Toast { text, kind: ToastKind::Success, created: Instant::now(), undo: Vec::new() });
         }
         if let Err(e) = crate::archive::prepare(&storage) {
-            toasts.push(Toast { text: format!("Could not prepare the archive: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
+            toasts.push(Toast { text: format!("Could not prepare the archive: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: Vec::new() });
         }
         // Move old completed tasks out of memory into the archive file.
         if tasks_read {
             if let Err(e) = crate::archive::automatic(&storage, &mut store, &plan, settings.auto_archive_days) {
-                toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
+                toasts.push(Toast { text: format!("Tasks stayed active. Archive error: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: Vec::new() });
             }
         }
         let task_history = TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path());
@@ -444,7 +444,7 @@ impl AppState {
                 })
             };
             if let Err(e) = tidied {
-                toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
+                toasts.push(Toast { text: format!("Could not tidy the task history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: Vec::new() });
             }
             if let Ok(Some(trashed)) = trashed {
                 plan.prune(&store, &trashed);
@@ -460,7 +460,7 @@ impl AppState {
                 })
             };
             if let Err(e) = tidied {
-                toasts.push(Toast { text: format!("Could not tidy the event history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: None });
+                toasts.push(Toast { text: format!("Could not tidy the event history: {e}"), kind: ToastKind::Error, created: Instant::now(), undo: Vec::new() });
             }
         }
         st.plan = plan;
@@ -588,16 +588,16 @@ impl AppState {
     // ----- toasts ------------------------------------------------------
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.push_toast(text.into(), ToastKind::Info, None);
+        self.push_toast(text.into(), ToastKind::Info, Vec::new());
     }
     pub fn toast_ok(&mut self, text: impl Into<String>) {
-        self.push_toast(text.into(), ToastKind::Success, None);
+        self.push_toast(text.into(), ToastKind::Success, Vec::new());
     }
     pub fn toast_err(&mut self, text: impl Into<String>) {
-        self.push_toast(text.into(), ToastKind::Error, None);
+        self.push_toast(text.into(), ToastKind::Error, Vec::new());
     }
     /// What an AI assistant just changed, with an undo for a deletion.
-    pub fn assistant_toast(&mut self, text: String, undo: Option<crate::trash::Key>) {
+    pub fn assistant_toast(&mut self, text: String, undo: Vec<crate::trash::Key>) {
         self.push_toast(text, ToastKind::Info, undo);
     }
     /// Say that something was deleted, with an undo for what went to the
@@ -606,13 +606,13 @@ impl AppState {
         let undo = crate::trash::deleted_since(self, before);
         self.push_toast(text, ToastKind::Info, undo);
     }
-    fn push_toast(&mut self, text: String, kind: ToastKind, undo: Option<crate::trash::Key>) {
+    fn push_toast(&mut self, text: String, kind: ToastKind, undo: Vec<crate::trash::Key>) {
         // Keep at most a handful; collapse exact repeats of plain messages.
         // A toast that can undo something is never merged away.
-        self.toasts.retain(|t| undo.is_some() || t.text != text || t.undo.is_some());
+        self.toasts.retain(|t| !undo.is_empty() || t.text != text || !t.undo.is_empty());
         if self.toasts.len() >= 4 {
             // An undo is lost with its toast, so plain messages go first.
-            let plain = self.toasts.iter().position(|t| t.undo.is_none());
+            let plain = self.toasts.iter().position(|t| t.undo.is_empty());
             self.toasts.remove(plain.unwrap_or(0));
         }
         if let Some(log) = self.toast_log.as_mut() {

@@ -752,6 +752,12 @@ call runs.
 * `server.rs` also offers two prompts, `today` and `week`, which run the agenda tool through the
   same call (and permissions) and hand its text to the chat; `INSTRUCTIONS` asks the assistant to
   call the agenda before answering about plans. Prompts cost no context until the user picks one.
+* **`help` and `items`.** `help.rs` is what each tool answers to `help`: the fields that aren't in the
+  tool list (`tools::UNLISTED`, a test keeps the two in step) and how notes are written. `items` runs
+  the call's action once for each entry (`tools::items`), with the fields beside it as defaults.
+  Tasks and events do it inside one call, so one mistake takes back all of it. For notes the server
+  makes a call of each (`bridge::run_items`), since files can't be taken back together: it checks the
+  fields of all first, stops at the first change that fails and says which are done.
 * A tasks or calendar call that
   returns an error restores the task and event stores, so the window never keeps half a change.
   That covers memory only: a note call can leave a folder it made, and a later save can still

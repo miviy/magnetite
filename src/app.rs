@@ -1900,7 +1900,7 @@ impl MagnetiteApp {
                                     let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
                                     ui.painter().circle_filled(rect.center(), 3.5, dot);
                                 }
-                                let can_undo = t.undo.is_some();
+                                let can_undo = !t.undo.is_empty();
                                 // Long messages wrap, with room left for the buttons.
                                 ui.scope(|ui| {
                                     ui.set_max_width((ui.available_width() - if can_undo { 80.0 } else { 26.0 }).max(80.0));
@@ -1920,9 +1920,8 @@ impl MagnetiteApp {
                 }
             });
         if let Some(i) = undo {
-            if let Some(key) = self.st.toasts.remove(i).undo {
-                crate::trash::undo(&mut self.st, key);
-            }
+            let keys = self.st.toasts.remove(i).undo;
+            crate::trash::undo(&mut self.st, &keys);
         } else if let Some(i) = dismiss {
             self.st.toasts.remove(i);
         }
@@ -2115,10 +2114,9 @@ fn finish_fields(ctx: &egui::Context, st: &mut AppState) {
 
 /// Undo the most recent deletion still offered in a toast.
 fn undo_last_delete(st: &mut AppState) {
-    if let Some(pos) = st.toasts.iter().rposition(|t| t.undo.is_some()) {
-        if let Some(key) = st.toasts.remove(pos).undo {
-            crate::trash::undo(st, key);
-        }
+    if let Some(pos) = st.toasts.iter().rposition(|t| !t.undo.is_empty()) {
+        let keys = st.toasts.remove(pos).undo;
+        crate::trash::undo(st, &keys);
     }
 }
 

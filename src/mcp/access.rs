@@ -18,9 +18,9 @@ use crate::model::McpSettings;
 pub const OFF: &str = "Assistant access is turned off in Magnetite (Settings > AI assistants). Nothing was read or changed.";
 
 /// The actions of each tool, as their schemas list them.
-pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists"];
-pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "draw", "move", "delete"];
-pub const EVENT_ACTIONS: &[&str] = &["list", "add", "update", "delete"];
+pub const TASK_ACTIONS: &[&str] = &["list", "get", "add", "update", "delete", "lists", "help"];
+pub const NOTE_ACTIONS: &[&str] = &["list", "search", "read", "links", "create", "write", "append", "edit", "link", "find_pictures", "add_picture", "draw", "move", "delete", "help"];
+pub const EVENT_ACTIONS: &[&str] = &["list", "add", "update", "delete", "help"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -205,15 +205,15 @@ impl Perm {
 pub fn needs(tool: &str, action: &str) -> Option<Perm> {
     use Perm::*;
     Some(match (tool, action) {
-        ("tasks", "list" | "get" | "lists") => TasksRead,
+        ("tasks", "list" | "get" | "lists" | "help") => TasksRead,
         ("tasks", "add") => TasksAdd,
         ("tasks", "update") => TasksChange,
         ("tasks", "delete") => TasksDelete,
-        ("calendar", "list") => CalendarRead,
+        ("calendar", "list" | "help") => CalendarRead,
         ("calendar", "add") => CalendarAdd,
         ("calendar", "update") => CalendarChange,
         ("calendar", "delete") => CalendarDelete,
-        ("notes", "list" | "search" | "read" | "links") => NotesRead,
+        ("notes", "list" | "search" | "read" | "links" | "help") => NotesRead,
         ("notes", "find_pictures") => NotesPictures,
         ("notes", "create" | "append" | "add_picture" | "draw") => NotesAdd,
         ("notes", "write" | "edit" | "link") => NotesChange,
