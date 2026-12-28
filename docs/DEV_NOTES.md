@@ -739,9 +739,16 @@ call runs.
   That covers memory only: a note call can leave a folder it made, and a later save can still
   fail. Note changes go through `NoteStore::rewrite` / `create_file`, which keep versions; a task
   or whole event deleted in the window gets an Undo toast.
-* Unknown fields and actions are errors. Keep `tools::write_fields` aligned with write actions.
+* Unknown fields and actions are errors, and so is a field that does nothing for the action
+  (`tools::write_fields`, `read_fields`): an ignored filter would pass off everything as what was
+  asked for. Nulls are let through in looks, since some clients send every field.
   Disallow misplaced filters before saving the open note. A recurring deletion needs a date or
   explicit `series=true`. Resolve a folder with a trailing slash if a note matches too.
+* Notes `write` needs the `version` of the text it replaces, a short hash that every read gives.
+  The check runs inside `NoteStore::rewrite`, after the open note was saved, so text typed since the
+  read is never written over. `edit` and `append` don't need it.
+* Lists of finished tasks also stream `Archive/` (`Storage::for_each_archived`), only when finished
+  tasks are asked for. Archived rows have no id, since no other action can reach them.
 * Agenda pages keep dates on continuation pages. Each nonzero offset requires the same `view`
   fingerprint of the visible schedule. Both prompts must flag partial results. Note reads use 1-based
   lines and Unicode scalar columns. Edits match the LF read view and keep original bytes outside
