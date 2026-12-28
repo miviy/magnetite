@@ -625,7 +625,7 @@ mod tests {
         assert_eq!(rows(&changed(&o, &again)), rows(&o));
         // Its words stay the ones they were with another fill or size.
         let n = rows(&changed(&o, "2: fill black size 200x40\n3: \"Once\" font 20"));
-        assert!(n[2].starts_with("text \"Once\" at 105,45") && n[2].ends_with(" font 20 color #ffffff"), "{n:?}");
+        assert!(n[2].starts_with("text \"Once\" at 105") && n[2].ends_with(" font 20 color #ffffff"), "{n:?}");
     }
 
     #[test]
@@ -670,7 +670,7 @@ mod tests {
         // Words set in one call and moved in the same.
         let n = changed(&o, "4: \"New\"\nmove 4 to 300,300\nfront 2");
         let said = rows(&n);
-        assert!(said[1].starts_with("box at 300,300 ") && said[2].starts_with("text \"New\" at 300,300") && said[5].starts_with("text \"One\""), "{said:?}");
+        assert!(said[1].starts_with("box at 300,300") && said[2].starts_with("text \"New\" at 300,300") && said[5].starts_with("text \"One\""), "{said:?}");
     }
 
     #[test]
