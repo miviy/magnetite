@@ -37,7 +37,7 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(t
 const MAX_LINE: u64 = 32 * 1024 * 1024;
 
 /// When an updated program took a request and gave no answer.
-const LOST: &str = "The updated Magnetite ended before it answered. If this was a change, check whether it was made before trying again.";
+const LOST: &str = "The updated Magnetite gave no answer. If this was a change, check whether it was made before trying again.";
 
 /// When there is an updated program that doesn't get as far as taking one.
 const NOT_READY: &str = "Magnetite was updated or moved, and what the assistant started isn't there anymore or doesn't start. Ask the user to open Magnetite, \
@@ -133,9 +133,6 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
     std::thread::Builder::new().name("mcp-stdin".into()).spawn(move || read_lines(input, &tx))?;
     let mut queue = VecDeque::new();
     let (mut hello, mut listed): (Option<Map<String, Value>>, Option<Value>) = (None, None);
-    // Whether `listed` came from an updated program, and what `list` said
-    // when that was last announced. The two may differ for good.
-    let (mut theirs, mut announced) = (false, None);
     loop {
         // Without a tool to call, a client finds out only here that the user
         // allowed some again.
@@ -148,10 +145,7 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let now = list();
-                    if now.as_array().is_none_or(Vec::is_empty) {
-                        announced = None;
-                    } else if !theirs || announced.as_ref() != Some(&now) {
-                        announced = Some(now.clone());
+                    if now.as_array().is_some_and(|tools| !tools.is_empty()) {
                         listed = Some(now);
                         write(&mut output, &list_changed())?;
                     }
@@ -180,9 +174,6 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
                 }
                 let here = id.is_none() || matches!(method.as_str(), "initialize" | "ping");
                 let handed = if here { None } else { hand(hello.as_ref(), &msg) };
-                if method == "tools/list" {
-                    theirs = handed.is_some();
-                }
                 let (reply, offered) = match handed {
                     None => {
                         let reply = respond(msg, list, call);
@@ -767,28 +758,6 @@ mod tests {
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["result"]["content"][0]["text"], "line one\nline two");
-    }
-
-    /// The updated program offers nothing where this one would, for good.
-    #[test]
-    fn tools_only_this_version_offers_are_not_announced_again_and_again() {
-        struct Input(io::Cursor<Vec<u8>>, std::cell::Cell<u32>);
-        impl io::Read for Input {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                // Each list request comes after a while of quiet.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                self.1.set(self.1.get() + 1);
-                let end = buf.len().min(80);
-                self.0.read(&mut buf[..end])
-            }
-        }
-        let ask = |id: u32, method: &str| format!("{:<79}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}).to_string());
-        let text = ask(1, "initialize") + &ask(2, "tools/list") + &ask(3, "tools/list") + &ask(4, "tools/list");
-        let input = io::BufReader::new(Input(io::Cursor::new(text.into_bytes()), Default::default()));
-        let hand = |_: Option<&Map<String, Value>>, msg: &Map<String, Value>| Some(Handed { reply: Some(json!({"id": msg["id"], "result": {"tools": []}})), tools: None });
-        let mut out = Vec::new();
-        serve(input, &mut out, &|| json!(["old"]), &|_| {}, &hand, &mut |_, _| only(Ok("done".into()))).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap().matches("list_changed").count(), 1);
     }
 
     #[test]
