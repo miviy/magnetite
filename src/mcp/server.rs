@@ -39,6 +39,10 @@ const MAX_LINE: u64 = 32 * 1024 * 1024;
 /// When an updated program took a request and gave no answer.
 const LOST: &str = "The updated Magnetite ended before it answered. If this was a change, check whether it was made before trying again.";
 
+/// When there is an updated program that doesn't get as far as taking one.
+const NOT_READY: &str = "Magnetite was updated, but its new version doesn't start for the assistant. Ask the user to open Magnetite, \
+then to quit the assistant's app completely and open it again. Nothing was changed.";
+
 /// In every conversation of a connected assistant, also those that have
 /// nothing to do with Magnetite: short, and no reason to look without need.
 const INSTRUCTIONS: &str = "Magnetite is the user's own tasks, calendar and notes. Use it when they ask about or want to change these, \
@@ -199,6 +203,14 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
             write(&mut output, &reply)?;
         }
     }
+}
+
+/// The answer to a request for data that an updated program should have
+/// taken. `None` for the rest, which any version can answer.
+pub fn not_ready(msg: &Map<String, Value>) -> Option<Handed> {
+    let id = request_id(msg)?.clone();
+    let data = matches!(msg.get("method").and_then(Value::as_str), Some("tools/call" | "prompts/get"));
+    data.then(|| Handed { reply: Some(error(id, -32603, NOT_READY)), tools: None })
 }
 
 /// The client's name, where a message gives one: when it shakes hands, or
@@ -746,6 +758,14 @@ mod tests {
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["result"]["content"][0]["text"], "line one\nline two");
+    }
+
+    #[test]
+    fn data_waits_for_an_updated_program_that_does_not_start() {
+        let ask = |method: &str| not_ready(json!({"jsonrpc":"2.0","id":4,"method":method}).as_object().unwrap());
+        assert_eq!(ask("tools/call").unwrap().reply.unwrap()["error"]["message"], NOT_READY);
+        assert!(ask("prompts/get").is_some());
+        assert!(ask("tools/list").is_none());
     }
 
     #[test]
