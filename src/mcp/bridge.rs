@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use super::sections::Target;
 use super::access::{self, Refused};
+use super::handover;
 use super::manage;
 use super::pictures::{Picture, Pictures};
 use super::{redraw, web};
@@ -58,15 +59,30 @@ const BUSY: &str = "Magnetite is open but busy (a dialog may be waiting). Nothin
 const SLOW: &str = "Magnetite took too long to answer; check whether the change was made.";
 /// In an error about a change that was made all the same.
 const DONE: &str = "This is done, so don't repeat it";
-/// Bump when an older executor could interpret an operation differently.
+/// Bump when a window or a server could take something the other sends in a
+/// different sense. A server never sends to a window older than itself.
 /// Older endpoints and requests without this field deserialize as zero.
 const BRIDGE_VERSION: u32 = 7;
-const INCOMPATIBLE: &str = "Magnetite and its MCP server use different versions. Update Magnetite and restart both the app and the assistant. Nothing was changed.";
+/// The oldest server this window still carries out calls for. Raise it to
+/// `BRIDGE_VERSION` when an operation that server knows means something else
+/// now, or it couldn't read the answer; what is merely new doesn't matter.
+const OLDEST_SERVER: u32 = 7;
+const APP: &str = env!("CARGO_PKG_VERSION");
+/// Begins every refusal because of versions.
+const DIFFERENT: &str = "Magnetite and its MCP server are different versions";
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
     #[serde(default)]
     version: u32,
+    /// The window's `OLDEST_SERVER`; without it, only its own version.
+    #[serde(default)]
+    oldest: Option<u32>,
+    /// Which Magnetite the window is, and `copy_id` of its program.
+    #[serde(default)]
+    app: String,
+    #[serde(default)]
+    copy: String,
     port: u16,
     token: String,
 }
@@ -147,7 +163,14 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
     let token = new_token();
     let path = root.join(ENDPOINT_FILE);
     let port = socket.local_addr()?.port();
-    let endpoint = Endpoint { version: BRIDGE_VERSION, port, token: token.clone() };
+    let endpoint = Endpoint {
+        version: BRIDGE_VERSION,
+        oldest: Some(OLDEST_SERVER),
+        app: APP.to_owned(),
+        copy: copy_id(&handover::started().path, &token),
+        port,
+        token: token.clone(),
+    };
     // A file left behind may be readable by others; atomic_write would copy
     // its permissions. Without one, the new file stays readable only by the user.
     match fs::remove_file(&path) {
@@ -189,7 +212,9 @@ fn serve_one(stream: TcpStream, request: Option<Request>, token: &str, tx: &mpsc
     let mut closed = false;
     let refused = |why: String| (Err(why), Pictures::default());
     let (outcome, pictures) = match request {
-        Some(r) if r.version != BRIDGE_VERSION => refused(INCOMPATIBLE.into()),
+        Some(r) if !(OLDEST_SERVER..=BRIDGE_VERSION).contains(&r.version) => refused(format!(
+            "{DIFFERENT}: the open window is {APP}, and the server is another. Ask the user to quit the assistant's app completely and open it again. Nothing was changed."
+        )),
         Some(r) if same(&r.token, token) => {
             let state = Arc::new(AtomicU8::new(PENDING));
             let (reply, answer) = mpsc::channel();
@@ -533,7 +558,10 @@ fn action(args: &Value) -> &str {
 /// Put a call on the list in Settings, while the user keeps one.
 pub fn note_call(root: &Path, who: &str, tool: &str, args: &Value, outcome: &Outcome) {
     if read_settings(&Storage::new(root.to_path_buf())).is_ok_and(|s| s.mcp.enabled && s.mcp.activity) {
-        super::activity::note(root, who, tool, args, outcome);
+        // The rest of that refusal can name where this program is, and the
+        // list is in the data folder.
+        let short = outcome.as_ref().err().and_then(|e| Some(Err(e[..e.find(DIFFERENT)? + DIFFERENT.len()].to_owned())));
+        super::activity::note(root, who, tool, args, short.as_ref().unwrap_or(outcome));
     }
 }
 
@@ -574,7 +602,7 @@ fn run_one(root: &Path, tool: &str, args: &Value, used: usize) -> One {
         Ok(answer) => answer,
         Err(why) => return One { unanswered: true, ..only(Err(why)) },
     };
-    let unanswered = outcome.as_ref().is_err_and(|e| [CLOSING, STOPPED, BUSY, SLOW, INCOMPATIBLE].contains(&e.as_str()));
+    let unanswered = outcome.as_ref().is_err_and(|e| [CLOSING, STOPPED, BUSY, SLOW].contains(&e.as_str()) || e.starts_with(DIFFERENT));
     if pictures.find.is_some() && outcome.is_ok() {
         // The list is the whole answer. It is made here, since looking
         // through folders can take a while.
@@ -806,6 +834,49 @@ fn read_endpoint(root: &Path) -> Option<Endpoint> {
     serde_json::from_slice(&fs::read(root.join(ENDPOINT_FILE)).ok()?).ok()
 }
 
+/// Whether the open window is this very version: then a program put in place
+/// of both by an update waits until the window is restarted.
+pub fn window_is_ours(root: &Path) -> bool {
+    read_endpoint(root).is_some_and(|window| window.version == BRIDGE_VERSION && window.app == APP)
+}
+
+/// Tells one copy of Magnetite from another. Not its path: that names the
+/// user, and the data folder may be synced or shared.
+fn copy_id(program: &Path, token: &str) -> String {
+    let program = fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
+    let hash = crate::fonts::sha256(format!("{token}{}", program.display()).as_bytes());
+    hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Which side is old, and what to do about it. `here` is this program.
+fn mismatch(window: &Endpoint, here: &Path) -> String {
+    let newer = window.version > BRIDGE_VERSION;
+    let app = match window.app.as_str() {
+        "" if newer => "newer",
+        "" => "older",
+        app => app,
+    };
+    let shown = match crate::folder::home_dir().and_then(|home| Some(here.strip_prefix(home).ok()?.to_owned())) {
+        Some(rest) => Path::new("~").join(rest),
+        None => here.to_owned(),
+    };
+    let shown = shown.display();
+    let fix = if !window.copy.is_empty() && window.copy != copy_id(here, &window.token) {
+        format!(
+            "They are two copies of Magnetite: the assistant starts {shown}, and the open one is somewhere else. Ask the user to open Settings > AI assistants \
+             in the open Magnetite, copy the setup from there into the assistant, then quit the assistant's app completely and open it again. Updating the older copy works too."
+        )
+    } else if newer {
+        format!(
+            "The server is the old one. Ask the user to quit the assistant's app completely and open it again. If that doesn't help, the assistant starts \
+             an old copy, {shown}: copy the setup from Settings > AI assistants in the open Magnetite into the assistant."
+        )
+    } else {
+        "The open window is the old one. Ask the user to quit Magnetite and open it again, and to update it if that doesn't help.".to_owned()
+    };
+    format!("{DIFFERENT}: the open window is {app}, and the server is {APP}. {fix} Nothing was changed.")
+}
+
 enum Reach {
     /// Nobody listens there (yet, or anymore): safe to try again.
     NotThere,
@@ -814,8 +885,8 @@ enum Reach {
 }
 
 fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Answer, Reach> {
-    if endpoint.version != BRIDGE_VERSION {
-        return Ok((Err(INCOMPATIBLE.into()), Pictures::default()));
+    if !(endpoint.oldest.unwrap_or(endpoint.version)..=endpoint.version).contains(&BRIDGE_VERSION) {
+        return Ok((Err(mismatch(endpoint, &handover::started().path)), Pictures::default()));
     }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).map_err(|_| Reach::NotThere)?;
@@ -1322,17 +1393,67 @@ mod tests {
         let old = json!({"port":endpoint.port,"token":endpoint.token});
         storage::atomic_write(&root.join(ENDPOINT_FILE), &serde_json::to_vec(&old).unwrap()).unwrap();
         let delete = json!({"action":"delete","id":1});
-        assert_eq!(run(&root, "calendar", &delete).unwrap_err(), INCOMPATIBLE);
-        assert_eq!(run(&root, "tasks", &json!({"action":"get","id":1})).unwrap_err(), INCOMPATIBLE);
+        for args in [&delete, &json!({"action":"get","id":1})] {
+            let e = run(&root, "calendar", args).unwrap_err();
+            assert!(e.contains("the open window is older") && e.contains("The open window is the old one"), "{e}");
+        }
 
         // An already-running older server knows the token but sends no version.
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         writeln!(socket, "{}", json!({"token":endpoint.token,"tool":"calendar","args":delete})).unwrap();
-        let mut expected = serde_json::to_vec(&Reply { ok: false, text: INCOMPATIBLE.into(), pictures: Pictures::default() }).unwrap();
-        expected.push(b'\n');
-        assert_eq!(read_line(&mut BufReader::new(socket)).unwrap().unwrap(), expected);
+        let reply: Reply = serde_json::from_slice(&read_line(&mut BufReader::new(socket)).unwrap().unwrap()).unwrap();
+        assert!(!reply.ok && reply.text.starts_with(DIFFERENT) && reply.text.contains("quit the assistant's app"), "{}", reply.text);
         assert!(listener.jobs.try_recv().is_err());
+        drop(listener);
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_version_refusal_says_which_side_is_old_and_what_to_restart() {
+        let here = Path::new("/apps/Magnetite");
+        let window = |version, app: &str, program: &str| Endpoint {
+            version,
+            oldest: Some(version),
+            app: app.into(),
+            copy: copy_id(Path::new(program), "token"),
+            port: 0,
+            token: "token".into(),
+        };
+        let e = mismatch(&window(BRIDGE_VERSION + 1, "9.0.0", "/apps/Magnetite"), here);
+        assert!(e.contains(&format!("the open window is 9.0.0, and the server is {APP}. The server is the old one. Ask the user to quit the assistant's app")), "{e}");
+        let e = mismatch(&window(BRIDGE_VERSION - 1, "0.1.0", "/apps/Magnetite"), here);
+        assert!(e.contains("The open window is the old one. Ask the user to quit Magnetite"), "{e}");
+        let e = mismatch(&window(BRIDGE_VERSION + 1, "9.0.0", "/other/Magnetite"), here);
+        assert!(e.contains("two copies") && e.contains("the assistant starts /apps/Magnetite,"), "{e}");
+    }
+
+    #[test]
+    fn a_newer_window_takes_calls_from_a_server_it_still_understands() {
+        let root = tmpdir("newer-window");
+        let lock = storage::lock_data_dir(&root).unwrap();
+        let listener = listen(&root, || {}).unwrap();
+        assert!(window_is_ours(&root));
+        let on_disk = fs::read_to_string(root.join(ENDPOINT_FILE)).unwrap();
+        let program = handover::started().path.parent().unwrap().display().to_string();
+        assert!(!on_disk.contains(&program), "the folder may be shared: {on_disk}");
+        let mut newer = read_endpoint(&root).unwrap();
+        newer.version += 1;
+        let put = |endpoint: &Endpoint| storage::atomic_write(&root.join(ENDPOINT_FILE), &serde_json::to_vec(endpoint).unwrap()).unwrap();
+        put(&newer);
+        assert!(!window_is_ours(&root));
+        let caller = std::thread::spawn({
+            let root = root.clone();
+            move || run(&root, "tasks", &json!({"action": "list"}))
+        });
+        let job = listener.jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(job.claim());
+        job.answer((Ok("taken".into()), Pictures::default()));
+        assert_eq!(caller.join().unwrap().unwrap(), "taken");
+        newer.oldest = Some(newer.version);
+        put(&newer);
+        assert!(run(&root, "tasks", &json!({"action": "list"})).unwrap_err().starts_with(DIFFERENT));
         drop(listener);
         drop(lock);
         fs::remove_dir_all(root).unwrap();

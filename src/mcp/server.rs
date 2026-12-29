@@ -13,6 +13,7 @@ use std::sync::mpsc;
 
 use serde_json::{json, Map, Value};
 
+use super::handover::Handed;
 use super::tools::{self, Outcome};
 
 /// What a tool answers, and the content blocks of the pictures it brings.
@@ -34,6 +35,9 @@ const FIXED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 /// A request line longer than this is refused (a note is at most 2 MB).
 const MAX_LINE: u64 = 32 * 1024 * 1024;
+
+/// When an updated program took a request and gave no answer.
+const LOST: &str = "The updated Magnetite ended before it answered. If this was a change, check whether it was made before trying again.";
 
 /// In every conversation of a connected assistant, also those that have
 /// nothing to do with Magnetite: short, and no reason to look without need.
@@ -104,6 +108,10 @@ const PROMPTS: [Prompt; 5] = [
     },
 ];
 
+/// Lets an updated program answer a request in place of this one (see
+/// `handover`). It gets the client's handshake, if there was one, too.
+type Hand<'a> = dyn Fn(Option<&Map<String, Value>>, &Map<String, Value>) -> Option<Handed> + 'a;
+
 /// Serve until stdin closes. `call` runs a tool.
 ///
 /// Calls run one at a time, in order. A thread reads stdin meanwhile, so a
@@ -114,16 +122,17 @@ const PROMPTS: [Prompt; 5] = [
 ///
 /// `list` gives the tools the user allows. When that changes, a client that
 /// shook hands is told, so what was just turned on works in the same chat.
-/// `met` hears what the client calls itself.
-pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list: &dyn Fn() -> Value, met: &dyn Fn(&str), call: &mut dyn FnMut(&str, &Value) -> Answer) -> io::Result<()> {
+/// `met` hears what the client calls itself. `hand` is asked before anything
+/// but a handshake is answered here.
+pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list: &dyn Fn() -> Value, met: &dyn Fn(&str), hand: &Hand, call: &mut dyn FnMut(&str, &Value) -> Answer) -> io::Result<()> {
     let (tx, lines) = mpsc::sync_channel(16);
     std::thread::Builder::new().name("mcp-stdin".into()).spawn(move || read_lines(input, &tx))?;
     let mut queue = VecDeque::new();
-    let (mut shook_hands, mut listed) = (false, None);
+    let (mut hello, mut listed): (Option<Map<String, Value>>, Option<Value>) = (None, None);
     loop {
         // Without a tool to call, a client finds out only here that the user
         // allowed some again.
-        let without = shook_hands && listed.as_ref().and_then(Value::as_array).is_some_and(Vec::is_empty);
+        let without = hello.is_some() && listed.as_ref().and_then(Value::as_array).is_some_and(Vec::is_empty);
         if queue.is_empty() && without {
             match lines.recv_timeout(LOOK_AGAIN) {
                 Ok(line) => {
@@ -156,14 +165,23 @@ pub fn serve(input: impl BufRead + Send + 'static, mut output: impl Write, list:
                 if let Some(name) = client_name(&method, &msg) {
                     met(name);
                 }
-                let reply = respond(msg, list, call);
+                if method == "initialize" {
+                    hello = Some(msg.clone());
+                }
+                let here = id.is_none() || matches!(method.as_str(), "initialize" | "ping");
+                let handed = if here { None } else { hand(hello.as_ref(), &msg) };
+                let (reply, offered) = match handed {
+                    None => {
+                        let reply = respond(msg, list, call);
+                        (reply, (method == "tools/call" && hello.is_some() && listed.is_some()).then(list))
+                    }
+                    Some(Handed { reply, tools }) => (reply.or_else(|| id.clone().map(|id| error(id, -32603, LOST))), tools),
+                };
                 match method.as_str() {
-                    "initialize" => shook_hands = true,
                     "tools/list" => listed = reply.as_ref().map(|r| r["result"]["tools"].clone()),
-                    "tools/call" if shook_hands && listed.is_some() => {
-                        let now = Some(list());
-                        if now != listed {
-                            listed = now;
+                    "tools/call" if hello.is_some() && listed.is_some() => {
+                        if offered.is_some() && offered != listed {
+                            listed = offered;
                             write(&mut output, &list_changed())?;
                         }
                     }
@@ -566,7 +584,7 @@ mod tests {
         };
         let mut out = Vec::new();
         let input = io::BufReader::new(Input(io::Cursor::new((ask(1, "initialize") + &ask(2, "tools/list")).into_bytes()), wait));
-        serve(input, &mut out, &list, &|_| {}, &mut |_, _| only(Ok("done".into()))).unwrap();
+        serve(input, &mut out, &list, &|_| {}, &|_, _| None, &mut |_, _| only(Ok("done".into()))).unwrap();
         assert_eq!(String::from_utf8(out).unwrap().matches("list_changed\"}").count(), 1);
     }
 
@@ -577,7 +595,7 @@ mod tests {
         let on = std::cell::Cell::new(0);
         let mut out = Vec::new();
         // The second call finds other permissions than were listed.
-        serve(io::Cursor::new(input.into_bytes()), &mut out, &|| json!([on.get() > 1]), &|_| {}, &mut |_, _| {
+        serve(io::Cursor::new(input.into_bytes()), &mut out, &|| json!([on.get() > 1]), &|_| {}, &|_, _| None, &mut |_, _| {
             on.set(on.get() + 1);
             only(Ok("done".into()))
         })
@@ -606,7 +624,7 @@ mod tests {
         let input = io::BufReader::new(Script { parts: VecDeque::from([first, second]), gate, read_all, served: 0 });
         let mut ran = Vec::new();
         let mut out = Vec::new();
-        serve(input, &mut out, &every_tool, &|_| {}, &mut |_, args| {
+        serve(input, &mut out, &every_tool, &|_| {}, &|_, _| None, &mut |_, args| {
             if args["action"] == "slow" {
                 // Both cancellations arrive while this runs.
                 started.send(()).unwrap();
@@ -724,9 +742,37 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"notes\",\"arguments\":{}}}"
         );
         let mut out = Vec::new();
-        serve(input.as_bytes(), &mut out, &every_tool, &|_| {}, &mut |_, _| only(Ok("line one\nline two".into()))).unwrap();
+        serve(input.as_bytes(), &mut out, &every_tool, &|_| {}, &|_, _| None, &mut |_, _| only(Ok("line one\nline two".into()))).unwrap();
         let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1]["result"]["content"][0]["text"], "line one\nline two");
+    }
+
+    #[test]
+    fn an_updated_program_answers_and_its_tools_are_announced() {
+        let input = [
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tasks","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tasks","arguments":{}}}),
+        ]
+        .map(|m| m.to_string() + "\n")
+        .concat();
+        let mut out = Vec::new();
+        let hand = |hello: Option<&Map<String, Value>>, msg: &Map<String, Value>| {
+            assert_eq!(hello.unwrap()["method"], "initialize");
+            match msg["id"].as_i64().unwrap() {
+                1 => None,
+                2 => Some(Handed { reply: Some(json!({"jsonrpc":"2.0","id":2,"result":"new"})), tools: Some(json!(["new"])) }),
+                _ => Some(Handed { reply: None, tools: None }),
+            }
+        };
+        serve(io::Cursor::new(input.into_bytes()), &mut out, &|| json!(["old"]), &|_| {}, &hand, &mut |_, _| panic!("not done here as well")).unwrap();
+        let said: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(said.len(), 5, "{said:?}");
+        assert_eq!(said[1]["result"]["tools"], json!(["old"]));
+        assert_eq!(said[2], list_changed());
+        assert_eq!(said[3]["result"], "new");
+        assert_eq!(said[4]["error"]["message"], LOST);
     }
 }
