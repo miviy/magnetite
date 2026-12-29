@@ -743,7 +743,8 @@ call runs.
   process per request), so an update needs no restart. It starts only that path, never one named in
   the data folder, and once the new program has the request it is never run here as well. Nor does the
   old one take over when the new one doesn't start: it may not know today's rules or folder layout.
-  While a window of the old version is open, the old server goes on by itself. What is left, another
+  While a window of the old version is open, the old server goes on by itself, but only through that
+  window: a replaced server never works on the files (`bridge::reach`). What is left, another
   copy or a window that needs a restart, `bridge::mismatch` explains. Don't write the program's path
   to the data folder: it names the user, and the folder may be shared.
 * When the app opens a shared folder, it migrates

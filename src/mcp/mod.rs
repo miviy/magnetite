@@ -37,7 +37,8 @@ pub fn run(root: &Path) -> std::io::Result<()> {
     let stdout = std::io::stdout();
     let client = std::cell::RefCell::new(String::new());
     server::serve(stdin, stdout.lock(), &|| bridge::tool_list(root), &|name| client.replace(name.to_owned()).clear(), &|hello, msg| {
-        // A window of this very version is best served by this program.
+        // A window of this very version is best served by this program, which
+        // then only talks to it (see `bridge::reach`).
         if !program.replaced() || bridge::window_is_ours(root) {
             return None;
         }
