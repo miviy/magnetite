@@ -735,8 +735,17 @@ call runs.
   save is named in the answer (it stays queued, like any edit). With no window the server takes the lock
   for one call and works on the files (`run_on_files`), never moving an unreadable file aside.
   `shell::lock_waiting` retries a busy lock for 3 s for that reason.
-* Window and server must agree on `BRIDGE_VERSION` before dispatch. Bump it for incompatible
-  changes to permissions or tool behavior. When the app opens a shared folder, it migrates
+* **Versions.** A server never sends a call to a window with an older `BRIDGE_VERSION`, and a window
+  takes calls from servers back to `OLDEST_SERVER`. Bump the first for changes to permissions or tool
+  behavior; raise the second to it when a call an older server knows means something else now.
+* **After an update** the assistant's app keeps the old server running. `handover.rs` notices that the
+  file it was started from was replaced, and has the new program there answer each request (one short
+  process per request), so an update needs no restart. It starts only that path, never one named in
+  the data folder, and once the new program has the request it is never run here as well. While the
+  window is still the old version, the old server goes on by itself. What is left, another copy or a
+  window that needs a restart, `bridge::mismatch` explains. The endpoint file holds a salted
+  fingerprint of the program's path, not the path: the folder may be shared.
+* When the app opens a shared folder, it migrates
   `mcp.enabled` to `mcp.enabled_v2` so legacy servers see their default of no access even
   after the window releases the lock. Keep old permission choices during migration.
 * Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:

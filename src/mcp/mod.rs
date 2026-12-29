@@ -14,6 +14,7 @@ pub mod bridge;
 mod draw;
 mod redraw;
 mod focus;
+mod handover;
 mod help;
 mod history;
 mod organize;
@@ -31,10 +32,15 @@ pub fn run(root: &Path) -> std::io::Result<()> {
     // Off in Settings > MCP: don't connect at all. Each call checks again,
     // so turning it off later refuses calls without a restart.
     bridge::may_serve(root).map_err(std::io::Error::other)?;
+    let program = handover::started();
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
     let client = std::cell::RefCell::new(String::new());
-    server::serve(stdin, stdout.lock(), &|| bridge::tool_list(root), &|name| client.replace(name.to_owned()).clear(), &mut |tool, args| {
+    server::serve(stdin, stdout.lock(), &|| bridge::tool_list(root), &|name| client.replace(name.to_owned()).clear(), &|hello, msg| {
+        // A window of this very version is best served by this program.
+        if !program.replaced() || bridge::window_is_ours(root) { return None }
+        program.hand(root, hello, msg)
+    }, &mut |tool, args| {
         let answer = bridge::run_all(root, tool, args);
         bridge::note_call(root, &client.borrow(), tool, args, &answer.0);
         answer

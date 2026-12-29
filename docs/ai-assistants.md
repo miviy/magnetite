@@ -55,7 +55,7 @@ Check with `codex mcp get magnetite`. To pause, set `enabled = false` within the
 
 ## Changing folders or turning off access
 
-After updating Magnetite, reopen each shared folder in the updated app and restart the assistant's MCP connection. Older app and server versions can apply different permission and deletion rules. If Magnetite reports a version mismatch, make sure the client points to the updated executable.
+After updating Magnetite from 0.17.0 or older, fully quit the assistant's app once and open it again (on a Mac with Cmd+Q). Later updates need no restart: a connected assistant switches to the updated Magnetite by itself. If Magnetite still reports different versions, the message says which side is old and what to restart. If you have two copies of Magnetite, copy the setup from Settings > AI assistants in the one you use into the assistant.
 
 **Allow assistants** starts off, including when you start fresh in a new folder. Turning it off stops the listener for this folder, blocks new MCP sessions and refuses data requests in existing sessions. If you switch or copy folders, an existing client entry can still reach the old folder. Turn off access there before switching if you want to stop sharing it. After moving the program or changing folders, update the entry using the new setup. Removing an entry leaves your data intact.
 
