@@ -1681,7 +1681,7 @@ fn notes(cx: &mut Cx, a: &Args) -> Outcome {
                 .notes
                 .notes()
                 .filter(|e| folder.as_deref().is_none_or(|f| in_folder(&e.rel, f)))
-                .filter(|e| query.as_deref().is_none_or(|q| model::contains_ci(&e.rel, q)))
+                .filter(|e| query.as_deref().is_none_or(|q| model::contains_ci(&e.rel, q) || model::contains_ci(&e.name, q)))
                 .collect();
             found.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.rel.cmp(&b.rel)));
             let rows = found.iter().skip(offset).take(limit).map(|e| {
@@ -1825,7 +1825,8 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
     if to.rel == rel && to.under.is_empty() {
         return Err("A note can't link to itself".into());
     }
-    let mut dest = if to.rel == rel { String::new() } else { crate::notes::links::Names::new(&cx.notes.entries, &cx.store.note_aliases).wiki_dest(&to.rel, &rel) };
+    let names = crate::notes::links::Names::new(&cx.notes.entries, &cx.store.note_aliases);
+    let mut dest = if to.rel == rel { String::new() } else { names.wiki_dest(&to.rel, &rel) };
     if !to.under.is_empty() {
         // As the note writes it, and only one that following the link finds.
         let text = read_note(cx.notes, &to.rel)?;
@@ -1845,7 +1846,12 @@ fn link_note(cx: &mut Cx, a: &Args) -> Outcome {
         }
         // The text stays as it was; the link leads to the note.
         Some(f) if f != dest => format!("[[{dest}|{f}]]"),
-        _ => format!("[[{dest}]]"),
+        // As the editor writes it: a file named otherwise shows its title.
+        Some(_) => format!("[[{dest}]]"),
+        None => match names.shown_as(&to.rel).filter(|_| to.rel != rel) {
+            Some(title) => format!("[[{dest}|{}]]", crate::notes::links::label_for(&title, &dest)),
+            None => format!("[[{dest}]]"),
+        },
     };
     let written = link.clone();
     change_part(cx, &from, |old| {
@@ -2147,7 +2153,7 @@ pub fn resolve_note(notes: &NoteStore, path: &str) -> Result<String, String> {
         // Those with all of its words in their name, or its name in them.
         let name = format::label(want).to_lowercase();
         let near = |rel: &str| {
-            let label = format::label(rel).to_lowercase();
+            let label = notes.label(rel).to_lowercase();
             (label.chars().count() > 3 && name.contains(&label)) || name.split_whitespace().all(|w| label.contains(w))
         };
         let near: Vec<&str> = notes.notes().map(|e| e.rel.as_str()).filter(|r| !name.trim().is_empty() && near(r)).take(5).collect();
@@ -2169,6 +2175,9 @@ pub(super) fn find_note(notes: &NoteStore, want: &str) -> Result<Option<String>,
     }
     if matches.is_empty() && !want.contains('/') {
         matches = all.iter().copied().filter(|r| same(format::label(r), want) || same(format::stem(r), want)).collect();
+        if matches.is_empty() {
+            matches = all.iter().copied().filter(|r| same(&notes.label(r), want) || same(notes.title(r), want)).collect();
+        }
     }
     match matches.as_slice() {
         [one] => Ok(Some((*one).to_owned())),
@@ -2270,13 +2279,22 @@ fn create_note(cx: &mut Cx, path: &str, text: &str) -> Result<String, String> {
     if folders.len() >= MAX_DEPTH {
         return Err("Folders are nested too deeply".into());
     }
-    let parent = folders.join("/");
     let (title, ext) = match format::split_ext(file) {
         Some((stem, ext)) if Format::from_ext(ext).is_some() => (stem, ext.to_owned()),
         _ => (file, cx.settings.note_kind().note_format().ext().to_owned()),
     };
     if sanitize_component(title).is_none() {
         return Err("path needs a note name, like Folder/Name".into());
+    }
+    // Each folder by the name it has, or gets, on disk.
+    let mut parent = String::new();
+    for folder in folders {
+        let path = cx.notes.folder_now(&if parent.is_empty() { folder.clone() } else { format!("{parent}/{folder}") });
+        parent = if cx.notes.naming.formats(true) && !cx.notes.exists(&path) {
+            cx.notes.create_dir(&parent, &folder).map_err(|e| format!("Couldn't make the folder {folder}: {e}"))?
+        } else {
+            path
+        };
     }
     cx.notes.create_file(&parent, title, &ext, text).map_err(|e| format!("Couldn't create the note: {e}"))
 }

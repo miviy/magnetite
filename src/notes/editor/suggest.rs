@@ -51,7 +51,20 @@ pub(super) struct LinkPopup {
 pub(super) struct Pick {
     pub start: usize,
     pub insert: String,
+    /// What the link says, when that isn't its destination.
+    pub shown: Option<String>,
     pub create: bool,
+}
+
+impl Pick {
+    /// What goes between the brackets (in a `cell` of a table, where a bar
+    /// needs a backslash).
+    pub fn markup(&self, cell: bool) -> String {
+        match &self.shown {
+            Some(label) => format!("{}{}{label}", self.insert, if cell { "\\|" } else { "|" }),
+            None => self.insert.clone(),
+        }
+    }
 }
 
 impl LinkPopup {
@@ -100,7 +113,7 @@ impl LinkPopup {
     fn pick(&mut self, i: usize) -> Option<Pick> {
         let start = self.start?;
         let item = self.items.get(i)?;
-        let pick = Pick { start, insert: item.insert.clone(), create: item.kind == SuggestKind::Create };
+        let pick = Pick { start, insert: item.insert.clone(), shown: item.shown.clone(), create: item.kind == SuggestKind::Create };
         self.close();
         self.dismissed = None;
         Some(pick)
@@ -372,6 +385,8 @@ pub(super) fn insert_link(text: &mut String, start: usize, caret: usize, dest: &
         (None, Some(cl)) => cl,
         (None, None) => 0,
     };
+    // A label already there stays instead of the one that comes with it.
+    let dest = if pipe.is_some_and(|p| close.is_none_or(|cl| p < cl)) { dest.split('|').next().unwrap_or(dest).trim_end_matches('\\') } else { dest };
     let mut insert = dest.to_owned();
     if pipe.is_none() && close.is_none() {
         insert.push_str("]]");

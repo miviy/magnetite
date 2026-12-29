@@ -114,7 +114,8 @@ pub(crate) fn print_open_note(st: &mut AppState) {
     let Some(note) = st.open_note.as_ref() else { return };
     let format = note.format().editing(st.settings.markdown_in_text);
     let (text, rel, root) = (note.text.clone(), note.rel.clone(), st.notes.root.clone());
-    print_text(st, &text, &rel, format, &root, st.note_look().lists);
+    let named = [note.title().to_owned(), st.notes.label(&note.rel).into_owned()];
+    print_text(st, &text, &rel, named, format, &root, st.note_look().lists);
 }
 
 /// Print the document open from another folder: its pictures are found
@@ -124,20 +125,20 @@ pub(crate) fn print_outside(st: &mut AppState) {
     let format = doc.format().editing(st.settings.markdown_in_text);
     let (text, name, dir) = (doc.note.text.clone(), doc.name.clone(), doc.dir.clone());
     let lists = st.settings.note_look(Default::default()).lists;
-    print_text(st, &text, &name, format, &dir, lists);
+    let named = [format::stem(&name).to_owned(), format::label(&name).to_owned()];
+    print_text(st, &text, &name, named, format, &dir, lists);
 }
 
 /// Print `text`, a document at `rel` under `root` (which its picture links
-/// are relative to), or say why it can't be printed.
+/// are relative to), called `title` (`label` in lists), or say why it can't be printed.
 #[cfg_attr(test, allow(unreachable_code, unused_variables))]
-fn print_text(st: &mut AppState, text: &str, rel: &str, format: Format, root: &Path, lists: ListLook) {
+fn print_text(st: &mut AppState, text: &str, rel: &str, [title, label]: [String; 2], format: Format, root: &Path, lists: ListLook) {
     #[cfg(test)]
     return PRINTED.with_borrow_mut(|printed| printed.push(text.to_owned()));
-    let title = format::label(rel).to_owned();
     let (margins, colour, columns) = (st.settings.paper_margins, st.settings.code_blocks.highlight, st.settings.editor_align_columns);
     let beside = st.settings.image_beside;
-    let html = |medium| page(text, rel, format, root, Paper { medium, margins, lists, colour, columns, beside });
-    let native = cfg!(target_os = "macos") && print_natively(&html(Medium::TextView), &title, margins).is_ok();
+    let html = |medium| page_named(text, rel, [&title, &label], format, root, Paper { medium, margins, lists, colour, columns, beside });
+    let native = cfg!(target_os = "macos") && print_natively(&html(Medium::TextView), &label, margins).is_ok();
     if native {
         return;
     }
@@ -159,10 +160,17 @@ fn print_natively(_html: &str, _title: &str, _margins: PaperMargins) -> Result<(
 }
 
 /// The whole page for the document at `rel` (under `root`), written as `text`
-/// and read as `format` (Markdown, LaTeX, plain text or code).
+/// and read as `format` (Markdown, LaTeX, plain text or code), named as its
+/// file is.
+#[cfg(test)]
 pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Paper) -> String {
+    page_named(text, rel, [format::stem(rel), format::label(rel)], format, root, paper)
+}
+
+/// The whole page for the document at `rel`, with its title and what lists
+/// call it.
+fn page_named(text: &str, rel: &str, [title, label]: [&str; 2], format: Format, root: &Path, paper: Paper) -> String {
     let medium = paper.medium;
-    let label = format::label(rel);
     let mut budget = MAX_PAGE_IMAGE_BYTES;
     // Only a page with equations needs their fonts.
     let mut printer = None;
@@ -170,7 +178,7 @@ pub(crate) fn page(text: &str, rel: &str, format: Format, root: &Path, paper: Pa
     let mut markdown_page = |source: &str, content: &mut String| {
         if !starts_with_heading(source) {
             content.push_str("<h1 class=\"title\">");
-            content.push_str(&html::escape(format::stem(rel)));
+            content.push_str(&html::escape(title));
             content.push_str("</h1>\n");
         }
         content.push_str(&html::body(source, paper.lists, paper.colour, paper.columns, &mut |wanted| match wanted {

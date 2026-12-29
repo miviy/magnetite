@@ -20,7 +20,7 @@ Settings > Layout can hide the sidebar's Home row, and Settings > Shortcuts can 
 
 ## New notes
 
-A new note opens with the cursor in the body. Start typing and its first line becomes the filename. Rename it to keep a fixed name.
+A new note opens with the cursor in the body. Start typing and its first line becomes the title and the file's name. Rename it to keep a fixed name. To have files named in one style, such as `week_1_intro.md`, see [File names](data.md#file-names).
 
 To write on ruled lines, turn on Settings > Notes > Notebook paper. The lines follow the text in both writing and reading view, and they change only how notes look, never the files.
 
@@ -28,7 +28,7 @@ To write on ruled lines, turn on Settings > Notes > Notebook paper. The lines fo
 
 Link notes by typing `[[`. A list of notes appears as you type. Notes that already link to this one, notes nearby and recently edited notes come first. Type `#` after a name to pick one of its headings. Choose with the arrow keys and Enter, or click.
 
-Notes that share a name show their folder, and the link includes the folder only when it has to. When nothing matches, the last row creates the note. The link is plain text in the Markdown file, such as `[[Vectors#Dot product]]`, so other editors can read it.
+Notes that share a name show their folder, and the link includes the folder only when it has to. When nothing matches, the last row creates the note. The link is plain text in the Markdown file, such as `[[Vectors#Dot product]]`, so other editors can read it. If the note's file name differs from its title, the link has both: `[[week_1_intro|Week 1 Intro]]` shows as "Week 1 Intro".
 
 ## Backlinks
 

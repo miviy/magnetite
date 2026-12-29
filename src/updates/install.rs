@@ -73,7 +73,7 @@ pub fn just_updated() -> bool {
 /// What the update replaces.
 pub(super) struct Target {
     /// The program, or on macOS the `.app` folder.
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// What was at `path` when the update began.
     stamp: Option<Stamp>,
 }
@@ -358,7 +358,7 @@ fn program_in(app: &Path) -> PathBuf {
 }
 
 /// The `.app` folder holding `exe` (`X.app/Contents/MacOS/<exe>`).
-fn bundle_of(exe: &Path) -> Option<PathBuf> {
+pub(super) fn bundle_of(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
     let app = contents.parent()?;

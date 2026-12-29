@@ -225,6 +225,11 @@ impl MagnetiteApp {
         self.st.folder_request.take()
     }
 
+    /// Rename everything, asked for in Settings.
+    pub fn take_rename_request(&mut self) -> Option<crate::notes::restyle::Request> {
+        self.st.rename_request.take()
+    }
+
     /// A message for the user: `ok` says it went well, otherwise it's a problem.
     pub fn toast(&mut self, ok: bool, text: String) {
         if ok { self.st.toast_ok(text) } else { self.st.toast_err(text) }
@@ -622,7 +627,7 @@ impl MagnetiteApp {
         }
         let now = Instant::now();
         let interval = Duration::from_secs_f32(self.st.settings.autosave_secs);
-        if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty || self.st.notes.order.dirty || self.st.notes.marks.dirty {
+        if self.st.store.dirty || self.st.events.dirty || self.st.plan.dirty || self.st.settings_dirty || self.st.notes.order.dirty || self.st.notes.marks.dirty || self.st.notes.titles.dirty {
             let wait = if self.st.settings_dirty { interval.min(SETTINGS_SAVE) } else { interval };
             let since = *self.unsaved_since.get_or_insert(now);
             let due = self.save_retry.unwrap_or(since + wait);
@@ -674,7 +679,7 @@ impl MagnetiteApp {
         // A note's file has moved (saving it above can rename it): what is
         // kept by its path follows now, so a crash can't part the two. Only
         // that is saved early, and a failure is tried again with the rest.
-        if std::mem::take(&mut self.st.notes.moved) && (self.st.notes.order.dirty || self.st.notes.marks.dirty) {
+        if std::mem::take(&mut self.st.notes.moved) && (self.st.notes.order.dirty || self.st.notes.marks.dirty || self.st.notes.titles.dirty) {
             if self.st.save_note_places() {
                 ctx.request_repaint();
             } else {
@@ -2174,7 +2179,7 @@ fn search_button(ui: &mut egui::Ui, width: f32, compact: bool, sections: (bool, 
 fn save_indicator(ui: &mut egui::Ui, st: &AppState) {
     let note = st.open_note.as_ref().filter(|_| st.section == Section::Notes);
     let outside = st.outside.as_ref().filter(|_| st.section == Section::Notes);
-    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.notes.order.dirty || st.notes.marks.dirty || st.open_note.iter().chain(st.note_beside()).any(|n| n.last_edit.is_some())
+    let unsaved = st.store.dirty || st.events.dirty || st.plan.dirty || st.settings_dirty || st.notes.order.dirty || st.notes.marks.dirty || st.notes.titles.dirty || st.open_note.iter().chain(st.note_beside()).any(|n| n.last_edit.is_some())
         || st.outside.as_deref().into_iter().chain(st.outside_beside()).any(|d| d.is_dirty());
     // Edits that wait for the user aren't "Saving…".
     let held = st.outside.as_deref().into_iter().chain(st.outside_beside()).find_map(|d| d.held());

@@ -11,7 +11,7 @@ use super::controls::{bullet_menu, button, choice, menu, own_row, percent, rows_
 use super::SettingsTab;
 use crate::icons::{self, Icon};
 use crate::model::{Id, ListOwn, Settings, SortBy, ViewMode, NOTE_FONT_SIZE, NOTE_WIDTH};
-use crate::notes::format::{self, Format};
+use crate::notes::format::Format;
 use crate::notes::marks::NoteOwn;
 use crate::notes::page::ZOOM;
 use crate::state::AppState;
@@ -46,7 +46,7 @@ pub fn show_item(ctx: &egui::Context, st: &mut AppState) {
             let mut own = before;
             let format = Format::of(rel).unwrap_or_default().editing(st.settings.markdown_in_text);
             let settings = &st.settings;
-            let mut asked = dialog(ctx, "Note settings", format::label(rel), "note", !before.is_empty(), |ui| note_rows(ui, &mut own, settings, format));
+            let mut asked = dialog(ctx, "Note settings", &st.notes.label(rel), "note", !before.is_empty(), |ui| note_rows(ui, &mut own, settings, format));
             if asked.clear {
                 own = NoteOwn::default();
             }

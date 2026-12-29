@@ -305,10 +305,10 @@ pub(super) fn image_links_after(st: &mut AppState, moved: &[(String, String)], d
         st.notes.scan();
     }
     if failed > 0 {
-        st.toast_err(format!("Could not update the image links in {} that show pictures from \u{201c}{}\u{201d}", count(failed, "other note"), display_name(done)));
+        st.toast_err(format!("Could not update the image links in {} that show pictures from \u{201c}{}\u{201d}", count(failed, "other note"), st.notes.label(done)));
     }
     if versions_failed > 0 {
-        st.toast_err(format!("Could not update the image links in {} of other notes that show pictures from \u{201c}{}\u{201d}", count(versions_failed, "earlier version"), display_name(done)));
+        st.toast_err(format!("Could not update the image links in {} of other notes that show pictures from \u{201c}{}\u{201d}", count(versions_failed, "earlier version"), st.notes.label(done)));
     }
 }
 
@@ -464,7 +464,7 @@ pub(super) fn create_linked(st: &mut AppState, dest: &str) {
                 st.store.dirty = true;
             }
             links_after(st, &[], std::slice::from_ref(&rel));
-            st.toast_ok(format!("Created \u{201c}{}\u{201d}", display_name(&rel)));
+            st.toast_ok(format!("Created \u{201c}{}\u{201d}", st.notes.label(&rel)));
         }
         Err(e) => st.toast_err(format!("Could not create \u{201c}{name}\u{201d}: {e}")),
     }
@@ -491,8 +491,8 @@ pub(super) fn refresh_linked_from(st: &mut AppState) {
         let folder = parent_rel(src);
         rows.push(Backlink {
             rel: src.clone(),
-            name: crate::notes::store::display_name(display_name(src)).into_owned(),
-            folder: crate::notes::store::display_name(folder).into_owned(),
+            name: crate::notes::store::display_name(&st.notes.label(src)).into_owned(),
+            folder: crate::notes::store::display_name(&st.notes.titles.folder_path(folder)).into_owned(),
             snippet,
             at,
         });
@@ -510,6 +510,21 @@ fn snippet(text: &str, at: usize) -> String {
     let line = text[start..end].trim();
     let line = line.trim_start_matches(['#', '>', '-', '*', '+', ' ', '\t']);
     let line = line.strip_prefix("[ ] ").or_else(|| line.strip_prefix("[x] ")).unwrap_or(line);
+    let mut out = links_as_text(line);
+    if out.len() > 300 {
+        let mut cut = 300;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// A line with its wiki links as the words they show: their label, or the
+/// note's name and heading.
+pub(super) fn links_as_text(line: &str) -> String {
     let mut out = String::with_capacity(line.len().min(200));
     let mut rest = line;
     while let Some(open) = rest.find("[[") {
@@ -532,19 +547,8 @@ fn snippet(text: &str, at: usize) -> String {
             }
         }
         rest = &after[close + 2..];
-        if out.len() > 300 {
-            break;
-        }
     }
     out.push_str(rest);
-    if out.len() > 300 {
-        let mut cut = 300;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        out.push('\u{2026}');
-    }
     out
 }
 
@@ -672,7 +676,7 @@ pub(super) fn problems_banner(ui: &mut egui::Ui, st: &AppState, pal: &Palette, a
             for p in problems.iter().take(4) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let name = display_name(&p.note);
+                    let name = st.notes.label(&p.note);
                     if ui.link(RichText::new(name).strong()).on_hover_text("Open this note").clicked() {
                         actions.push(Action::Open(p.note.clone()));
                     }
@@ -1175,6 +1179,7 @@ mod tests {
             to: to.into(),
             goal: format!("{to}.md"),
             folder: false,
+            shown: None,
         };
         let failed = |fixes| LinkProblem { note: "Lab.md".into(), reason: "denied".into(), fixes, lost: Vec::new() };
         let lost = |dest: &str| LinkProblem { note: "Lab.md".into(), reason: String::new(), fixes: Vec::new(), lost: vec![dest.into()] };
@@ -1196,6 +1201,7 @@ mod tests {
         let at = text.find("[[Math").unwrap();
         assert_eq!(snippet(text, at), "Read Calculus \u{203a} Limits and the other today");
         assert_eq!(snippet("## See [[A", 7), "See [[A");
+        assert!(links_as_text(&format!("{} [[one|One]] [[two|Two]]", "é".repeat(200))).ends_with("é One Two"));
         let long = format!("[[A]] {}", "é".repeat(400));
         let s = snippet(&long, 0);
         assert!(s.ends_with('\u{2026}') && s.len() <= 304);

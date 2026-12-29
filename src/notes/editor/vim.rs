@@ -1091,6 +1091,12 @@ impl Surface for Source<'_> {
                     let end = self.put(self.pos(at), t);
                     at = self.char(end);
                 }
+                Typed::Link(link) => {
+                    let cell = crate::notes::images::links::in_cell(self.text, commands::byte_at(self.text, at));
+                    let link = if cell { Cow::Owned(link.replacen('|', "\\|", 1)) } else { Cow::Borrowed(link.as_str()) };
+                    let end = self.put(self.pos(at), &link);
+                    at = self.char(end);
+                }
                 Typed::Enter => at = self.enter(at),
                 Typed::Tab | Typed::Untab => {
                     let action = match (typed, self.format) {

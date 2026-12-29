@@ -30,7 +30,7 @@ Its pages are grouped as Personalize (General, Appearance, Fonts, Layout), Apps 
 
 Each setting has a short explanation under its name, and every choice is a menu on the right. A small undo arrow appears beside a changed setting to restore its default; the sidebar and toolbar lists have a Restore button of their own instead.
 
-Most pages end with **Restore defaults…**, which restores that page alone. Shortcuts and AI assistants have their own restore buttons, and Data & storage has none because its settings move your data. Settings that can slow Magnetite down say so while they are set that way. Data & storage shows the Magnetite folder, where you can move it or run the welcome again.
+Most pages end with **Restore defaults…**, which restores that page alone. Shortcuts and AI assistants have their own restore buttons, and Data & storage has none because its settings move your data. Settings that can slow Magnetite down say so while they are set that way. Data & storage shows the Magnetite folder, where you can move it or run the welcome again, and how files are named (see [File names](data.md#file-names)).
 
 ## General and Tasks
 

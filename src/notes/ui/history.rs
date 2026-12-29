@@ -608,7 +608,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, act: Act) {
         },
         Act::Clear => {
             let n = view.versions.len();
-            let name = super::display_name(&view.rel).to_string();
+            let name = st.notes.label(&view.rel).into_owned();
             st.confirm = Some(Confirm {
                 title: "Delete earlier versions?".into(),
                 message: format!(

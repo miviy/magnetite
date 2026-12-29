@@ -1955,8 +1955,12 @@ impl Formatted {
             end += 2;
         }
         let marks = c.attr.get(start).map_or(0, |a| a.marks & !rich::CODE);
-        let attr = Attr::new_link(marks, Link::Wiki(None));
-        let change = rich::edit(&self.doc, key, start..end, &pick.insert, &attr);
+        let (link, text) = match &pick.shown {
+            Some(label) => (Link::Wiki(Some(pick.insert.clone())), label),
+            None => (Link::Wiki(None), &pick.insert),
+        };
+        let attr = Attr::new_link(marks, link);
+        let change = rich::edit(&self.doc, key, start..end, text, &attr);
         self.apply_typed(cx, change.text, key, start, end);
         if pick.create {
             cx.output.create_note = Some(pick.insert);
@@ -4408,7 +4412,7 @@ pub(super) fn show(
     // A suggestion clicked last frame (the click took focus from the text).
     if let Some(pick) = ed.links.take_click() {
         if let Some(vim) = &mut ed.vim {
-            vim.picked(&pick.insert);
+            vim.picked(&pick.markup(false));
         }
         f.insert_pick(&mut cx, pick);
         f.want_focus = true;
@@ -4503,7 +4507,7 @@ pub(super) fn show(
                 ui.input_mut(|i| i.events.insert(at.min(i.events.len()), event));
                 if let Some(pick) = ed.links.keys(ui) {
                     if let Some(vim) = &mut ed.vim {
-                        vim.picked(&pick.insert);
+                        vim.picked(&pick.markup(false));
                     }
                     f.insert_pick(&mut cx, pick);
                 }
@@ -4761,6 +4765,7 @@ mod tests {
                 ctx,
                 note: OpenNote {
                     rel: "Biology/Week 3.md".into(),
+                    title: None,
                     text: text.into(),
                     saved_hash: hash_str(text),
                     last_edit: None,

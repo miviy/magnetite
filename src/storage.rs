@@ -23,6 +23,8 @@
 //!     recent-files.json documents last opened from other folders
 //!     note-order.json   the order of notes and folders in the sidebar (`notes::order`)
 //!     note-marks.json   the pinned and starred notes (`notes::marks`)
+//!     renaming.json     while every file is being renamed (`notes::restyle`)
+//!     note-titles.json  titles that differ from the file's name (`notes::names`)
 //!   Archive/            Tasks, Lists, Calendars, Events and Notes
 //!   Exports/            exported tasks (Markdown) and calendars (.ics)
 //!   .magnetite-folder   marks the folder as Magnetite's (`folder::MARKER`)
@@ -40,6 +42,7 @@ use std::path::{Path, PathBuf};
 use crate::events::EventStore;
 use crate::model::{Settings, Task, TaskStore};
 use crate::notes::marks::NoteMarks;
+use crate::notes::names::NoteTitles;
 use crate::notes::order::NoteOrder;
 use crate::notes::page;
 use crate::plan::Plan;
@@ -53,6 +56,7 @@ pub const SETTINGS_FILE: &str = "settings.json";
 pub const RECENT_FILES_FILE: &str = "recent-files.json";
 pub const NOTE_ORDER_FILE: &str = "note-order.json";
 pub const NOTE_MARKS_FILE: &str = "note-marks.json";
+pub const NOTE_TITLES_FILE: &str = "note-titles.json";
 /// A drawing that isn't in its note yet (see `notes::drawing::session`).
 pub const DRAWING_FILE: &str = "drawing-draft.json";
 /// The notes: New note, and everything Notes keeps, goes here.
@@ -362,7 +366,7 @@ fn windows_move(src: &Path, dst: &Path, flags: windows_sys::Win32::Storage::File
 }
 
 /// [`rename_no_replace`] without flushing the folders.
-fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
@@ -641,6 +645,7 @@ pub struct Storage {
     plan_file_unreadable: std::cell::Cell<bool>,
     note_order_unreadable: std::cell::Cell<bool>,
     note_marks_unreadable: std::cell::Cell<bool>,
+    note_titles_unreadable: std::cell::Cell<bool>,
 }
 
 impl Storage {
@@ -653,6 +658,7 @@ impl Storage {
             plan_file_unreadable: false.into(),
             note_order_unreadable: false.into(),
             note_marks_unreadable: false.into(),
+            note_titles_unreadable: false.into(),
         }
     }
 
@@ -686,6 +692,14 @@ impl Storage {
     /// The notes the user pinned and starred.
     pub fn note_marks_path(&self) -> PathBuf {
         self.root.join(SETTINGS_DIR).join(NOTE_MARKS_FILE)
+    }
+    /// The titles of notes whose files are named differently.
+    pub fn note_titles_path(&self) -> PathBuf {
+        self.root.join(SETTINGS_DIR).join(NOTE_TITLES_FILE)
+    }
+    /// Renaming every file, until it is finished (`notes::restyle`).
+    pub fn renaming_path(&self) -> PathBuf {
+        self.root.join(SETTINGS_DIR).join("renaming.json")
     }
     pub fn drawing_path(&self) -> PathBuf {
         self.root.join(SETTINGS_DIR).join(DRAWING_FILE)
@@ -909,6 +923,20 @@ impl Storage {
         (marks.bounded(), error)
     }
 
+    /// Load the titles of notes whose files are named differently, as
+    /// [`Self::load_note_order`] does the order. Without them those notes
+    /// show the names of their files.
+    pub fn load_note_titles(&self) -> (NoteTitles, Option<String>) {
+        let (titles, error) = self.read_about_notes::<NoteTitles>(&self.note_titles_path(), &self.note_titles_unreadable, "the titles of your notes", true);
+        (titles.bounded(), error)
+    }
+
+    /// The same, changing nothing (see [`Self::peek_note_order`]).
+    pub fn peek_note_titles(&self) -> (NoteTitles, Option<String>) {
+        let (titles, error) = self.read_about_notes::<NoteTitles>(&self.note_titles_path(), &self.note_titles_unreadable, "the titles of your notes", false);
+        (titles.bounded(), error)
+    }
+
     /// Read a file that says something (`what`) about the notes. Without it
     /// they are all still there, so a problem is only told.
     fn read_about_notes<T: Default + serde::de::DeserializeOwned>(
@@ -957,6 +985,18 @@ impl Storage {
         let bytes = serde_json::to_vec(&*marks).map_err(io::Error::other)?;
         save_after_load(&self.note_marks_path(), &bytes, &self.note_marks_unreadable)?;
         marks.dirty = false;
+        Ok(())
+    }
+
+    /// Save the notes' titles if they changed; clears the dirty flag on
+    /// success.
+    pub fn save_note_titles(&self, titles: &mut NoteTitles) -> io::Result<()> {
+        if !titles.dirty {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&*titles).map_err(io::Error::other)?;
+        save_after_load(&self.note_titles_path(), &bytes, &self.note_titles_unreadable)?;
+        titles.dirty = false;
         Ok(())
     }
 

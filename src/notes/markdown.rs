@@ -1421,6 +1421,8 @@ pub(crate) struct LinkSpan<'a> {
     pub dest: &'a str,
     pub range: Range<usize>,
     pub kind: LinkKind,
+    /// The byte range of a wiki link's own label (`[[destination|label]]`).
+    pub label: Option<Range<usize>>,
 }
 
 /// Every link in `text`, in order, by the same rules the editor and the
@@ -1447,7 +1449,12 @@ pub(crate) fn for_each_link<'a>(text: &'a str, mut found: impl FnMut(LinkSpan<'a
             } else {
                 LinkKind::Url
             };
-            found(LinkSpan { dest, range: start + at..start + at + dest.len(), kind });
+            let end = start + at + dest.len();
+            let label = (kind == LinkKind::Wiki && span.text.as_ptr() != dest.as_ptr()).then(|| {
+                let at = start + span.text.as_ptr() as usize - body.as_ptr() as usize;
+                at..at + span.text.len()
+            });
+            found(LinkSpan { dest, range: start + at..end, kind, label });
         });
     }
 }

@@ -780,7 +780,7 @@ fn keep_both(st: &mut AppState) {
             }
             st.editor.on_note_reloaded();
             st.notes_ui.outline.stale = true;
-            st.toast_ok(format!("Your version is now the note \u{201c}{}\u{201d}", display_name(&rel)));
+            st.toast_ok(format!("Your version is now the note \u{201c}{}\u{201d}", st.notes.label(&rel)));
         }
         Err(e) => st.toast_err(format!("Could not save your version as a note: {e}")),
     }
@@ -830,16 +830,16 @@ fn copy_into_notes(st: &mut AppState) {
     }
     match rel {
         Some(rel) if opened && unfinished => {
-            st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}, with your changes. The original file may still be incomplete.", display_name(&rel)));
+            st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}, with your changes. The original file may still be incomplete.", st.notes.label(&rel)));
         }
         Some(rel) if opened && kept_here && !saved => {
-            st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}, with your changes. The original file wasn\u{2019}t changed.", display_name(&rel)));
+            st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}, with your changes. The original file wasn\u{2019}t changed.", st.notes.label(&rel)));
         }
         Some(rel) if opened && edited && saved => {
-            st.toast_ok(format!("Saved your changes to the original file and copied it into your notes as \u{201c}{}\u{201d}.", display_name(&rel)));
+            st.toast_ok(format!("Saved your changes to the original file and copied it into your notes as \u{201c}{}\u{201d}.", st.notes.label(&rel)));
         }
-        Some(rel) if opened => st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}. The original file is unchanged.", display_name(&rel))),
-        Some(rel) => st.toast_err(format!("Copied into your notes as \u{201c}{}\u{201d}, but it couldn\u{2019}t be opened. This document is still open.", display_name(&rel))),
+        Some(rel) if opened => st.toast_ok(format!("Copied into your notes as \u{201c}{}\u{201d}. The original file is unchanged.", st.notes.label(&rel))),
+        Some(rel) => st.toast_err(format!("Copied into your notes as \u{201c}{}\u{201d}, but it couldn\u{2019}t be opened. This document is still open.", st.notes.label(&rel))),
         // Not copied (new_file said why).
         None => {}
     }

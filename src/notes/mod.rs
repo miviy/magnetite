@@ -14,6 +14,8 @@ mod lines;
 pub(crate) mod math;
 pub mod links;
 pub mod marks;
+pub mod names;
+pub(crate) mod restyle;
 pub mod order;
 pub mod outside;
 pub mod markdown;
@@ -61,7 +63,7 @@ pub(super) fn path_key(path: &str) -> std::borrow::Cow<'_, str> {
 
 /// Notebook links match caselessly: canonical normalization plus case
 /// folding, so every sigma form (Σ, σ, ς) matches the others.
-fn link_name_eq(a: &str, b: &str) -> bool {
+pub(crate) fn link_name_eq(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() {
         return a.eq_ignore_ascii_case(b);
     }

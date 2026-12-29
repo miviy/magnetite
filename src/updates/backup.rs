@@ -135,6 +135,20 @@ pub(super) fn make(plan: &Plan, app: &Path, progress: &Progress) -> Result<PathB
     make_at(plan, app, progress, chrono::Local::now().naive_local())
 }
 
+/// [`make`] for something other than an update.
+pub(crate) fn make_now(plan: &Plan, progress: &Progress) -> Result<PathBuf, Failure> {
+    let app = match super::install::Target::current() {
+        Ok(target) => target.path,
+        // One that can't update itself can still be kept.
+        Err(_) => {
+            let exe = std::env::current_exe().map_err(|e| Failure::Failed(format!("Couldn't find Magnetite's own file: {e}")))?;
+            // The whole app, which is what can be put back.
+            super::install::bundle_of(&exe).filter(|_| cfg!(target_os = "macos")).unwrap_or(exe)
+        }
+    };
+    make(plan, &app, progress)
+}
+
 fn make_at(plan: &Plan, app: &Path, progress: &Progress, now: NaiveDateTime) -> Result<PathBuf, Failure> {
     let failed = |text: String| Err(Failure::Failed(text));
     let dir = location(&plan.chosen, &plan.data);
@@ -145,7 +159,7 @@ fn make_at(plan: &Plan, app: &Path, progress: &Progress, now: NaiveDateTime) -> 
     // for one.
     for name in [storage::NOTES_DIR, storage::TASKS_DIR, storage::CALENDAR_DIR, storage::SETTINGS_DIR] {
         if fs::symlink_metadata(plan.data.join(name)).is_ok_and(|m| m.is_symlink()) {
-            return failed(format!("{name} is a link to another folder, which a backup would leave out. Back that folder up yourself, then install without a backup."));
+            return failed(format!("{name} is a link to another folder, which a backup would leave out. Back that folder up yourself, then go on without a backup."));
         }
     }
     if !dir.is_dir() {

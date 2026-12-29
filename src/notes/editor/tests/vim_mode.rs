@@ -568,7 +568,7 @@ fn a_put_waits_a_frame_for_the_clipboard() {
     assert_eq!((h.note.text.as_str(), message(&h)), ("ne two", None));
     // An answer isn't for a note opened since.
     h.frame(events("p").concat(), Modifiers::NONE);
-    h.note = OpenNote { rel: "b.md".into(), text: "b".into(), saved_hash: hash_str("b"), last_edit: None, disk_mtime: None, checkpoint: None };
+    h.note = OpenNote { rel: "b.md".into(), title: None, text: "b".into(), saved_hash: hash_str("b"), last_edit: None, disk_mtime: None, checkpoint: None };
     h.editor.on_note_opened();
     focus_body(&mut h.editor);
     h.frame(vec![Event::Paste("six".into())], Modifiers::NONE);
@@ -647,7 +647,7 @@ fn another_note_starts_in_normal_mode_or_as_settings_ask() {
     let mut h = Harness::vim("a.md", "|one two");
     h.keys("ywix");
     let open = |h: &mut Harness| {
-        h.note = OpenNote { rel: "b.md".into(), text: "b".into(), saved_hash: hash_str("b"), last_edit: None, disk_mtime: None, checkpoint: None };
+        h.note = OpenNote { rel: "b.md".into(), title: None, text: "b".into(), saved_hash: hash_str("b"), last_edit: None, disk_mtime: None, checkpoint: None };
         h.editor.on_note_opened();
         focus_body(&mut h.editor);
         h.settle();

@@ -818,7 +818,8 @@ impl Surface for Page<'_, '_> {
         self.place(at);
         for typed in typed {
             match typed {
-                Typed::Text(text) => self.type_text(text),
+                // The table takes care of the bar in a link.
+                Typed::Text(text) | Typed::Link(text) => self.type_text(text),
                 Typed::Paste(text) => self.f.paste(self.cx, text, self.cx.settings.editor_paste_plain),
                 Typed::Enter => self.press(Key::Enter, Modifiers::NONE),
                 Typed::Tab => self.press(Key::Tab, Modifiers::NONE),

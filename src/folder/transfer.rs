@@ -121,7 +121,7 @@ impl Progress {
     /// Go on to putting the copy in place, unless a stop was asked for
     /// first: after this, `stop` is refused.
     #[allow(deprecated)]
-    pub(super) fn commit(&self) -> bool {
+    pub(crate) fn commit(&self) -> bool {
         self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| (s & STOP == 0).then_some(Phase::Finishing as u8))
             .is_ok()

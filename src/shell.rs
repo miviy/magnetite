@@ -11,6 +11,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use crate::app::MagnetiteApp;
 use crate::folder::transfer::{self, Copied, Failure, Mode, Phase, Plan, Progress, Source};
 use crate::folder::{self, Action, Chosen, Config, Request, Startup, Target};
 use crate::model::Settings;
+use crate::notes::restyle;
 use crate::storage::{self, Storage};
 use crate::welcome::{self, shown, FolderChange, Look, Wizard};
 
@@ -53,7 +55,7 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
         shell.stage = match stage {
             First::Open(root, chosen, lock, recovery) => {
                 let mut app = MagnetiteApp::new(&cc.egui_ctx, root.clone(), integrated, chosen);
-                for done in recovery { app.toast(true, done); }
+                for (ok, text) in recovery { app.toast(ok, text); }
                 app.sync_assistants(&cc.egui_ctx);
                 if let Some(note) = note {
                     app.toast(true, note);
@@ -74,7 +76,7 @@ pub fn run(start: Startup, config: Option<Config>, desktop_launch: bool, options
 }
 
 enum First {
-    Open(PathBuf, Chosen, File, Vec<String>),
+    Open(PathBuf, Chosen, File, Vec<Said>),
     Problem(Problem),
     Welcome,
 }
@@ -87,7 +89,7 @@ struct OpenError {
 
 /// Lock and prepare the folder chosen at startup. `want`: what must still
 /// be there (a folder chosen with Find it, or one a move put there).
-fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(File, bool, Vec<String>), OpenError> {
+fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(File, bool, Vec<Said>), OpenError> {
     let cant = |message: String| OpenError { title: "Magnetite can't open its folder", message };
     if chosen != Chosen::Saved {
         // --data-dir and the environment may name a folder to make.
@@ -103,13 +105,24 @@ fn open_at_start(root: &Path, chosen: Chosen, want: Option<&Want>) -> Result<(Fi
         let_go(lock, root, made);
         return Err(cant(changed(root)));
     }
-    match folder::prepare_locked(root, chosen != Chosen::Saved, made) {
-        Ok(prepared) => Ok((lock, prepared == folder::Prepared::Converted, storage::recovery::recover(root))),
+    match folder::prepare_locked(root, chosen != Chosen::Saved, made).and_then(|prepared| Ok((prepared, recover(root)?))) {
+        Ok((prepared, recovery)) => Ok((lock, prepared == folder::Prepared::Converted, recovery)),
         Err(e) => {
             let_go(lock, root, made);
             Err(cant(e))
         }
     }
+}
+
+/// Something to tell the person, and whether it is good news.
+type Said = (bool, String);
+
+/// Finish what a crash interrupted in the folder at `root`, whose lock is
+/// held. An error: it can't be used until that is done.
+fn recover(root: &Path) -> Result<Vec<Said>, String> {
+    let mut said: Vec<Said> = storage::recovery::recover(root).into_iter().map(|done| (true, done)).collect();
+    said.extend(restyle::finish(root)?);
+    Ok(said)
 }
 
 /// What a folder chosen before must still be, to open it again.
@@ -196,6 +209,18 @@ enum Stage {
     Problem(Problem),
     Running(Box<Running>),
     Working(Box<Working>),
+    Renaming(Box<Renaming>),
+}
+
+/// Renaming every file on a helper thread (`notes::restyle`), after a backup.
+struct Renaming {
+    progress: Arc<Progress>,
+    /// The backup is made: files are being renamed, which can't be stopped.
+    begun: Arc<AtomicBool>,
+    backup: bool,
+    done: Receiver<Result<restyle::Renamed, restyle::Failure>>,
+    /// The app that was open, as it was, still holding the folder.
+    from: Box<Running>,
 }
 
 struct Running {
@@ -292,6 +317,7 @@ impl eframe::App for Shell {
         let running = match &mut self.stage {
             Stage::Running(running) => Some(running),
             Stage::Working(working) => working.from.as_mut(),
+            Stage::Renaming(renaming) => Some(&mut renaming.from),
             _ => None,
         };
         if let Some(running) = running {
@@ -314,6 +340,8 @@ impl eframe::App for Shell {
                 running.app.ui(ui, frame);
                 if let Some(change) = running.app.take_folder_request() {
                     next = Some(Next::Change(change));
+                } else if let Some(request) = running.app.take_rename_request() {
+                    next = Some(Next::Rename(request));
                 }
             }
             Stage::Welcome(wizard) => {
@@ -333,13 +361,12 @@ impl eframe::App for Shell {
             Stage::Working(working) => {
                 bar(ui, self.integrated);
                 working_screen(ui, working);
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    // Closing now would stop the copy part way: close after.
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.quit_when_done = true;
-                    answer_quit(&ctx, false);
-                }
-                ctx.request_repaint_after(Duration::from_millis(100));
+                self.quit_when_done |= close_later(&ctx);
+            }
+            Stage::Renaming(renaming) => {
+                bar(ui, self.integrated);
+                renaming_screen(ui, renaming);
+                self.quit_when_done |= close_later(&ctx);
             }
             Stage::Empty => {}
         }
@@ -389,6 +416,8 @@ enum Next {
     FirstRun(Look, Request),
     /// Settings (or the welcome run again) asked for another folder.
     Change(FolderChange),
+    /// Settings asked to rename every file.
+    Rename(restyle::Request),
     /// Open a folder again (Try again), giving it a look if one is still
     /// owed.
     Open(PathBuf, Chosen, Option<Look>),
@@ -433,6 +462,7 @@ impl Shell {
                 let carry = matches!(request.action, Action::Fresh).then(|| running.app.settings().clone());
                 self.start(ctx, request, Some(running), wizard, look, carry);
             }
+            Next::Rename(request) => self.rename(ctx, request),
             Next::Open(root, Chosen::Saved, look) => {
                 // Try again on the saved folder: a move that stopped part way
                 // may have put it elsewhere, on a drive connected since.
@@ -489,7 +519,7 @@ impl Shell {
                     }
                     ctx.data_mut(|d| d.clear());
                     let mut app = MagnetiteApp::new(ctx, root.clone(), self.integrated, chosen);
-                    for done in recovery { app.toast(true, done); }
+                    for (ok, text) in recovery { app.toast(ok, text); }
                     app.sync_assistants(ctx);
                     if converted {
                         app.toast(true, format!("Magnetite sorted {} into its folders.", shown(&root)));
@@ -614,8 +644,100 @@ impl Shell {
         self.stage = Stage::Working(Box::new(working));
     }
 
+    /// Rename every file in the folder in use, with the app that has it open
+    /// put aside.
+    fn rename(&mut self, ctx: &egui::Context, request: restyle::Request) {
+        let Stage::Running(mut running) = std::mem::replace(&mut self.stage, Stage::Empty) else { return };
+        let ready = match &self.cleanup {
+            Some(cleanup) => Err(format!("Magnetite is still removing the old copy in {}. Try again once it's done.", shown(&cleanup.old))),
+            None => running.app.leave(ctx),
+        };
+        if let Err(e) = ready {
+            running.app.resume(ctx, e, None);
+            self.stage = Stage::Running(running);
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        let begun = Arc::new(AtomicBool::new(false));
+        let (tx, done) = mpsc::channel();
+        let backup = request.backup.then(|| crate::updates::backup::Plan { data: running.folder.clone(), chosen: running.app.settings().backup_folder.clone() });
+        let renaming = Renaming { progress: progress.clone(), begun: begun.clone(), backup: request.backup, done, from: running };
+        let root = renaming.from.folder.clone();
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new().name("magnetite-rename".into()).spawn(move || {
+            let ready = || {
+                if let Some(plan) = &backup {
+                    crate::updates::backup::make_now(plan, &progress).map_err(|e| match e {
+                        Failure::Stopped => restyle::Failure::Stopped,
+                        Failure::Failed(why) => restyle::Failure::Unchanged(format!("Nothing was renamed, because the backup couldn't be made. {why}")),
+                    })?;
+                } else if !progress.commit() {
+                    return Err(restyle::Failure::Stopped);
+                }
+                begun.store(true, Ordering::Release);
+                Ok(())
+            };
+            let _ = tx.send(restyle::run(&root, request.to, ready));
+            repaint.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.stage = Stage::Renaming(Box::new(renaming)),
+            Err(e) => self.renamed(ctx, renaming, Err(restyle::Failure::Unchanged(format!("Couldn't start: {e}")))),
+        }
+    }
+
+    /// Open the app again on what the renaming left.
+    fn renamed(&mut self, ctx: &egui::Context, renaming: Renaming, result: Result<restyle::Renamed, restyle::Failure>) {
+        let Renaming { mut from, backup, .. } = renaming;
+        let (root, chosen) = (from.folder.clone(), from.app.folder_chosen());
+        match result {
+            Ok(done) => {
+                // The old app goes without saving: it saved before, and knows
+                // the files by names they no longer have.
+                let lock = from.lock.take();
+                drop(from);
+                ctx.data_mut(|d| d.clear());
+                let mut app = MagnetiteApp::new(ctx, root.clone(), self.integrated, chosen);
+                app.sync_assistants(ctx);
+                let kept = if backup { " The backup is listed in Settings > Updates." } else { "" };
+                app.toast(done.whole(), format!("{}{kept}", done.message()));
+                self.stage = Stage::Running(Box::new(Running { app, lock, folder: root }));
+            }
+            Err(restyle::Failure::Unfinished(why)) => {
+                drop(from);
+                self.problem(Problem::new("Magnetite couldn't finish renaming your files", why, Some(root), chosen));
+            }
+            Err(failure) => {
+                let why = match failure {
+                    restyle::Failure::Unchanged(why) => why,
+                    _ => "Stopped. Nothing was renamed.".to_owned(),
+                };
+                from.app.resume(ctx, why, None);
+                self.stage = Stage::Running(from);
+            }
+        }
+    }
+
     /// Take in the results of work on helper threads.
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Stage::Renaming(renaming) = &self.stage {
+            let result = match renaming.done.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                // The thread ended without an answer: opening looks at what
+                // it left.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(restyle::Failure::Unfinished("Something went wrong while your files were being renamed. Try again to go on. Nothing is lost.".into())))
+                }
+            };
+            if let Some(result) = result {
+                let Stage::Renaming(renaming) = std::mem::replace(&mut self.stage, Stage::Empty) else { return };
+                self.renamed(ctx, *renaming, result);
+                if std::mem::take(&mut self.quit_when_done) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
         if let Stage::Working(working) = &self.stage {
             if let Ok(result) = working.done.try_recv() {
                 let Stage::Working(working) = std::mem::replace(&mut self.stage, Stage::Empty) else { return };
@@ -838,14 +960,14 @@ impl Shell {
             return Err(changed(folder));
         }
         folder::prepare(folder, false)?;
-        let recovery = storage::recovery::recover(folder);
+        let recovery = recover(folder)?;
         let unread = give_settings(folder, look, carry)?;
         // Saved even if the drive doesn't confirm it (`Ok(false)`): what
         // opens next is this folder, so this window opens it too.
         let saved = config.save(folder).map_err(|e| format!("Couldn't save where the folder is: {e}"))?;
         ctx.data_mut(|d| d.clear());
         let mut app = MagnetiteApp::new(ctx, folder.to_path_buf(), self.integrated, Chosen::Saved);
-        for done in recovery { app.toast(true, done); }
+        for (ok, text) in recovery { app.toast(ok, text); }
         app.sync_assistants(ctx);
         if let Some(note) = unread {
             app.toast(false, note);
@@ -950,6 +1072,18 @@ fn answer_quit(ctx: &egui::Context, allow: bool) {
         #[cfg(not(target_os = "macos"))]
         let _ = allow;
     }
+}
+
+/// Whether the window was asked to close while work goes on, which closing
+/// would stop part way: it closes after. Keeps the progress shown fresh.
+fn close_later(ctx: &egui::Context) -> bool {
+    let asked = ctx.input(|i| i.viewport().close_requested());
+    if asked {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        answer_quit(ctx, false);
+    }
+    ctx.request_repaint_after(Duration::from_millis(100));
+    asked
 }
 
 /// A title bar for screens shown before the app, when the window draws its own.
@@ -1100,6 +1234,43 @@ fn working_screen(ui: &mut egui::Ui, working: &mut Working) {
     });
 }
 
+fn renaming_screen(ui: &mut egui::Ui, renaming: &Renaming) {
+    let progress = &renaming.progress;
+    let begun = renaming.begun.load(Ordering::Acquire);
+    card(ui, 480.0, |ui| {
+        ui.heading("Renaming your files");
+        ui.add_space(14.0);
+        let (files, total_files, bytes, total_bytes) = progress.counts();
+        let status = match progress.phase() {
+            _ if begun => "Renaming files and updating the links between them\u{2026}".to_owned(),
+            Phase::Copying => format!(
+                "Backing up: {files} of {total_files} files ({} of {})",
+                transfer::size_label(bytes),
+                transfer::size_label(total_bytes)
+            ),
+            Phase::Counting => "Looking at your notes\u{2026}".to_owned(),
+            _ => "Finishing the backup\u{2026}".to_owned(),
+        };
+        let fraction = if begun { 1.0 } else if total_bytes > 0 { bytes as f32 / total_bytes as f32 } else { 0.0 };
+        ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).animate(true));
+        ui.add_space(6.0);
+        ui.label(status);
+        ui.add_space(10.0);
+        let what = if renaming.backup {
+            "Nothing is renamed until the backup is complete and checked. If this is interrupted, Magnetite finishes it the next time it opens."
+        } else {
+            "If this is interrupted, Magnetite finishes it the next time it opens."
+        };
+        ui.add(egui::Label::new(RichText::new(what).small().color(ui.visuals().weak_text_color())).wrap());
+        ui.add_space(10.0);
+        let stopping = progress.stopping();
+        if !begun && progress.can_stop() && ui.add_enabled(!stopping, egui::Button::new(if stopping { "Stopping\u{2026}" } else { "Stop" })).clicked() {
+            // Turned down as the backup is put in place: it goes on.
+            let _ = progress.stop();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,7 +1384,7 @@ mod tests {
     /// Run the shell until the work on its helper threads is done.
     fn settle(window: &mut Shell, ctx: &egui::Context) {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while (matches!(window.stage, Stage::Working(_)) || window.cleanup.is_some()) && Instant::now() < deadline {
+        while (matches!(window.stage, Stage::Working(_) | Stage::Renaming(_)) || window.cleanup.is_some()) && Instant::now() < deadline {
             window.poll(ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1290,6 +1461,53 @@ mod tests {
         assert_eq!(frame(&mut window, vec![button(true), button(false)]), [button(true)]);
         window.stage = Stage::Empty;
         assert_eq!(frame(&mut window, Vec::new()), [button(false)]);
+        std::fs::remove_dir_all(place).unwrap();
+    }
+    #[test]
+    fn renaming_everything_backs_up_first_and_opens_the_folder_again() {
+        use crate::notes::names::{FileNames, Letters, Spaces};
+        let Some(place) = lasting("rename") else { return };
+        let config = Config::at(place.join("config"));
+        let root = place.join("Magnetite");
+        let ctx = egui::Context::default();
+        let mut window = shell(config);
+        std::fs::create_dir(&root).unwrap();
+        window.open(&ctx, root.clone(), Chosen::Saved, None, None);
+        let notes = root.join(storage::NOTES_DIR);
+        std::fs::create_dir(notes.join("CS 101")).unwrap();
+        std::fs::write(notes.join("CS 101/Week 1.md"), "one\n").unwrap();
+        std::fs::write(notes.join("Index.md"), "[[Week 1]]\n").unwrap();
+        let to = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, ..Default::default() };
+        window.go(&ctx, Next::Rename(restyle::Request { to, backup: true }));
+        assert!(matches!(window.stage, Stage::Renaming(_)));
+        settle(&mut window, &ctx);
+        let Stage::Running(running) = &window.stage else { panic!("the folder opened again") };
+        assert!(running.lock.is_some() && running.app.settings().file_names == to);
+        assert_eq!(std::fs::read_to_string(notes.join("index.md")).unwrap(), "[[week_1|Week 1]]\n");
+        let backups: Vec<_> = std::fs::read_dir(place.join("Magnetite Backups")).unwrap().flatten().collect();
+        let [backup] = &backups[..] else { panic!("{backups:?}") };
+        assert_eq!(std::fs::read_to_string(backup.path().join("Data").join(storage::NOTES_DIR).join("CS 101/Week 1.md")).unwrap(), "one\n");
+        // No backup, no renaming: the backups folder can't be made.
+        std::fs::remove_dir_all(place.join("Magnetite Backups")).unwrap();
+        std::fs::write(place.join("Magnetite Backups"), "a file").unwrap();
+        window.go(&ctx, Next::Rename(restyle::Request { to: FileNames::default(), backup: true }));
+        settle(&mut window, &ctx);
+        assert!(matches!(window.stage, Stage::Running(_)) && notes.join("cs_101/week_1.md").exists());
+        // Unless none is asked for.
+        window.go(&ctx, Next::Rename(restyle::Request { to: FileNames::default(), backup: false }));
+        settle(&mut window, &ctx);
+        assert!(matches!(window.stage, Stage::Running(_)) && notes.join("CS 101/Week 1.md").exists());
+        // The one screen drawn meanwhile.
+        let Stage::Running(running) = std::mem::replace(&mut window.stage, Stage::Empty) else { unreachable!() };
+        let renaming = Renaming { progress: Default::default(), begun: Default::default(), backup: true, done: mpsc::channel().1, from: running };
+        let _ = ctx.run_ui(Default::default(), |ui| renaming_screen(ui, &renaming));
+        // Its helper thread is gone without a word: nothing opens until
+        // it is known what it left.
+        window.renamed(&ctx, renaming, Err(restyle::Failure::Unfinished("why".into())));
+        assert!(matches!(&window.stage, Stage::Problem(p) if p.message == "why" && p.folder.as_ref() == Some(&root)));
+        window.go(&ctx, Next::Open(root.clone(), Chosen::Saved, None));
+        assert!(matches!(window.stage, Stage::Running(_)));
+        window.stage = Stage::Empty;
         std::fs::remove_dir_all(place).unwrap();
     }
 }
