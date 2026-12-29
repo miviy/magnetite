@@ -23,6 +23,9 @@ use serde_json::{json, Map, Value};
 const START: Duration = Duration::from_secs(15);
 /// How long one that didn't is left alone, unless it is replaced again.
 const REST: Duration = Duration::from_secs(60);
+/// How long it may take over a request: well past what a call waits for the
+/// window, with several items and pictures from the web in one.
+const ANSWER: Duration = Duration::from_secs(600);
 const READY: &str = "magnetite-ready";
 const TOOLS: &str = "magnetite-tools";
 
@@ -88,9 +91,10 @@ fn as_named(name: &Path, exe: &Path, search: Option<OsString>) -> Option<PathBuf
 }
 
 impl Program {
-    /// Whether another file is there now.
+    /// Whether another file is there now, or none: a new version can also be
+    /// put elsewhere and the old one deleted.
     pub fn replaced(&self) -> bool {
-        self.stamp.is_some() && Stamp::of(&self.path).is_some_and(|now| Some(now) != self.stamp)
+        self.stamp.is_some() && Stamp::of(&self.path) != self.stamp
     }
 
     /// Let the program that is there now answer `msg` for the data folder at
@@ -101,7 +105,7 @@ impl Program {
         if SILENT.with_borrow(|s| s.as_ref().is_some_and(|(which, when)| *which == now && when.elapsed() < REST)) {
             return Err(NotReady::Silent);
         }
-        let handed = ask(&self.path, &["mcp".into(), "--data-dir".into(), root.into()], START, hello, msg);
+        let handed = ask(&self.path, &["mcp".into(), "--data-dir".into(), root.into()], (START, ANSWER), hello, msg);
         if matches!(handed, Err(NotReady::Silent)) {
             SILENT.set(Some((now, Instant::now())));
         }
@@ -109,7 +113,7 @@ impl Program {
     }
 }
 
-fn ask(program: &Path, args: &[OsString], start: Duration, hello: Option<&Map<String, Value>>, msg: &Map<String, Value>) -> Result<Handed, NotReady> {
+fn ask(program: &Path, args: &[OsString], (start, answer_within): (Duration, Duration), hello: Option<&Map<String, Value>>, msg: &Map<String, Value>) -> Result<Handed, NotReady> {
     use NotReady::{Ended, Silent};
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -120,7 +124,7 @@ fn ask(program: &Path, args: &[OsString], start: Duration, hello: Option<&Map<St
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = Running(command.spawn().map_err(|_| Ended)?);
-    let (mut stdin, stdout) = (child.0.stdin.take().ok_or(Ended)?, child.0.stdout.take().ok_or(Ended)?);
+    let (stdin, stdout) = (child.0.stdin.take().ok_or(Ended)?, child.0.stdout.take().ok_or(Ended)?);
     let (tx, answers) = mpsc::channel();
     std::thread::Builder::new()
         .name("mcp-handover".into())
@@ -134,15 +138,26 @@ fn ask(program: &Path, args: &[OsString], start: Duration, hello: Option<&Map<St
             }
         })
         .map_err(|_| Ended)?;
-    let mut send = |msg: &Value| {
-        let mut line = msg.to_string();
-        line.push('\n');
-        stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush())
-    };
+    // Writing can wait for as long as the program doesn't read, so that has
+    // a thread too. Its end closes the program's stdin.
+    let (to_send, lines) = mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("mcp-handover".into())
+        .spawn(move || {
+            let mut stdin = stdin;
+            for line in lines {
+                if stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                    return;
+                }
+            }
+        })
+        .map_err(|_| Ended)?;
+    // An error means that it reads no more: then no answer comes either.
+    let send = |msg: &Value| drop(to_send.send(format!("{msg}\n")));
     if let Some(hello) = hello {
-        send(&Value::Object(hello.clone())).map_err(|_| Ended)?;
+        send(&Value::Object(hello.clone()));
     }
-    send(&json!({"jsonrpc": "2.0", "id": READY, "method": "ping"})).map_err(|_| Ended)?;
+    send(&json!({"jsonrpc": "2.0", "id": READY, "method": "ping"}));
     let deadline = Instant::now() + start;
     loop {
         let answer = answers.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|e| if e == mpsc::RecvTimeoutError::Timeout { Silent } else { Ended })?;
@@ -152,25 +167,27 @@ fn ask(program: &Path, args: &[OsString], start: Duration, hello: Option<&Map<St
         }
     }
     // From here the request may be carried out, so nobody else may do it.
-    let sent = send(&Value::Object(msg.clone()));
-    if sent.is_ok() && hello.is_some() {
-        let _ = send(&json!({"jsonrpc": "2.0", "id": TOOLS, "method": "tools/list"}));
+    send(&Value::Object(msg.clone()));
+    if hello.is_some() {
+        send(&json!({"jsonrpc": "2.0", "id": TOOLS, "method": "tools/list"}));
     }
-    // It ends once it has answered what it was sent.
-    drop(stdin);
     let mut handed = Handed { reply: None, tools: None };
-    for mut answer in answers {
+    let mut deadline = Instant::now() + answer_within;
+    while handed.reply.is_none() || (hello.is_some() && handed.tools.is_none()) {
+        let Ok(mut answer) = answers.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
         if answer["id"] == TOOLS {
-            handed.tools = answer.pointer_mut("/result/tools").map(Value::take);
+            handed.tools = Some(answer.pointer_mut("/result/tools").map_or(Value::Null, Value::take));
         } else if answer.get("id").is_some() && answer.get("id") == msg.get("id") {
             handed.reply = Some(answer);
+            deadline = Instant::now() + start;
         }
     }
-    let _ = child.0.wait();
+    handed.tools = handed.tools.filter(|tools| !tools.is_null());
     Ok(handed)
 }
 
-/// Stops the program, if it still runs, when nobody waits for it anymore.
+/// Stops the program, if it still runs, when nobody waits for it anymore. It
+/// has saved and noted what it did before it answers.
 struct Running(Child);
 
 impl Drop for Running {
@@ -198,9 +215,9 @@ mod tests {
         std::fs::write(dir.join("new"), "newer").unwrap();
         std::fs::rename(dir.join("new"), &path).unwrap();
         assert!(program.replaced());
-        // Nothing there: nothing to hand over to.
+        // Deleted: this version is over, and nothing takes the request.
         std::fs::remove_file(&path).unwrap();
-        assert!(!program.replaced());
+        assert!(program.replaced());
         assert_eq!(program.hand(&dir, None, &Map::new()).unwrap_err(), NotReady::Ended);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -233,12 +250,23 @@ mod tests {
     fn a_request_goes_to_the_new_program_once() {
         let request = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call"});
         let hello = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize"});
-        let ask = |script: &str| ask(Path::new("/bin/sh"), &["-c".into(), script.into()], Duration::from_secs(2), hello.as_object(), request.as_object().unwrap());
+        let ask = |script: &str| ask(Path::new("/bin/sh"), &["-c".into(), script.into()], (Duration::from_secs(2), Duration::from_secs(2)), hello.as_object(), request.as_object().unwrap());
         let ready = r#"read a; echo '{"id":0,"result":{}}'; read b; echo '{"id":"magnetite-ready","result":{}}'; read c; "#;
         let said = ask(&format!(r#"{ready} read d; echo '{{"method":"note"}}'; echo '{{"id":7,"result":"done"}}'; echo '{{"id":"magnetite-tools","result":{{"tools":[1]}}}}'"#)).unwrap();
         assert_eq!((said.reply.unwrap()["result"].clone(), said.tools), (json!("done"), Some(json!([1]))));
         // It ended with the request: that isn't done again here.
         assert!(ask(ready).unwrap().reply.is_none());
+        // It answered, but doesn't end.
+        let started = Instant::now();
+        assert!(ask(&format!(r#"{ready} read d; echo '{{"id":7,"result":1}}'; echo '{{"id":"magnetite-tools","result":{{"tools":[]}}}}'; exec sleep 30"#)).unwrap().reply.is_some());
+        // It took it and hangs.
+        assert!(ask(&format!("{ready} exec sleep 30")).unwrap().reply.is_none());
+        // It reads nothing, not even a handshake too large for the pipe.
+        let large = json!({"id": 0, "params": "x".repeat(1 << 20)});
+        let times = (Duration::from_secs(1), Duration::from_secs(1));
+        let hangs = super::ask(Path::new("/bin/sh"), &["-c".into(), "exec sleep 30".into()], times, large.as_object(), request.as_object().unwrap());
+        assert_eq!(hangs.unwrap_err(), NotReady::Silent);
+        assert!(started.elapsed() < Duration::from_secs(20));
         // It never took it.
         assert_eq!(ask("exit 1").unwrap_err(), NotReady::Ended);
         assert_eq!(ask("exec sleep 30").unwrap_err(), NotReady::Silent);

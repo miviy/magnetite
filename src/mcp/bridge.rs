@@ -57,6 +57,7 @@ const CLOSING: &str = "Magnetite is closing; try again in a moment.";
 const STOPPED: &str = "Magnetite stopped taking assistant calls. Nothing was changed.";
 const BUSY: &str = "Magnetite is open but busy (a dialog may be waiting). Nothing was changed; try again.";
 const SLOW: &str = "Magnetite took too long to answer; check whether the change was made.";
+const UPDATED: &str = "Magnetite was just updated. Nothing was changed; try again.";
 /// In an error about a change that was made all the same.
 const DONE: &str = "This is done, so don't repeat it";
 /// Bump when a window or a server could take something the other sends in a
@@ -599,7 +600,7 @@ fn run_one(root: &Path, tool: &str, args: &Value, used: usize) -> One {
         Ok(answer) => answer,
         Err(why) => return One { unanswered: true, ..only(Err(why)) },
     };
-    let unanswered = outcome.as_ref().is_err_and(|e| [CLOSING, STOPPED, BUSY, SLOW].contains(&e.as_str()) || e.starts_with(DIFFERENT));
+    let unanswered = outcome.as_ref().is_err_and(|e| [CLOSING, STOPPED, BUSY, SLOW, UPDATED].contains(&e.as_str()) || e.starts_with(DIFFERENT));
     if pictures.find.is_some() && outcome.is_ok() {
         // The list is the whole answer. It is made here, since looking
         // through folders can take a while.
@@ -797,6 +798,13 @@ fn reach(root: &Path, tool: &str, args: &Value) -> Result<Answer, String> {
     loop {
         match storage::lock_data_dir(root) {
             Ok(lock) => {
+                // Updated while its window was closing: from now on the files
+                // are the new version's, which the next call goes to.
+                if handover::started().replaced() {
+                    drop(lock);
+                    may_serve(root)?;
+                    return Err(UPDATED.into());
+                }
                 let mut pictures = Pictures::default();
                 let mut outcome = on_files(root, tool, args, &mut pictures);
                 add_warnings(&mut outcome, &storage::take_warnings());
