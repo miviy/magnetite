@@ -52,10 +52,38 @@ Magnetite/
     drawing-draft.json        a drawing you haven't inserted yet, gone once you do
     note-order.json           the order you dragged notes and folders into (names only)
     note-marks.json           which notes you pinned and starred (paths only)
+    note-titles.json          titles that differ from their file names
+    renaming.json             while Rename everything runs, how to finish it
   Exports/                    calendar and task exports
   .magnetite-mcp              while Magnetite is open: how its MCP server reaches the window
   .magnetite-mcp-activity.jsonl  what AI assistants did, for Settings
 ```
+
+## File names
+
+Magnetite always shows the title you typed. By default the file has the same name, with only what a file name can't hold changed: "Essay: why?" is saved as `Essay- why-.md` and still shows as "Essay: why?".
+
+**Settings > Data & storage > File names** can format the names for you instead. It is off (**As typed**) until you choose a style:
+
+| Style | "Week 1 Intro" is saved as |
+| --- | --- |
+| As typed | `Week 1 Intro.md` |
+| week_1_intro | `week_1_intro.md` |
+| week-1-intro | `week-1-intro.md` |
+| Week_1_Intro | `Week_1_Intro.md` |
+| Custom | your choice of letters and what goes between words |
+
+**Format note names** and **Format folder names** choose what the style is for. Code and data files keep their names, as other files may use them. When a name is taken, the next one gets a number, such as `week_1_intro_2.md`.
+
+Before anything changes, a preview shows your own notes with their names before and after. Then choose:
+
+- **Rename everything** renames the notes and folders you have and updates the links between them. It makes a backup first, unless you untick that, and lists it in Settings > Updates.
+- **Only new notes** leaves the files you have alone.
+- **Cancel** changes nothing.
+
+To go back, choose **As typed** and **Rename everything**: the files get their normal names again. If Magnetite or the computer stops part way, Magnetite finishes the renaming the next time it opens the folder. If a file can't be renamed, or another app makes one with the same name meanwhile, all of them get their old names back.
+
+Notes stay plain files that other apps can open. A link to a note whose title differs from its file name is written with both, such as `[[week_1_intro|Week 1 Intro]]`, which apps such as Obsidian read too. The titles are kept in `Settings/note-titles.json`, not in the notes. A file you rename in another app shows its new file name as its title.
 
 ## Back up or move to another computer
 
@@ -71,7 +99,7 @@ Notes keep their own format and line endings. Settings, tasks and calendar data 
 
 Keep backups private, especially if calendars contain subscription links. Files you explicitly linked in place, outside documents, custom font files and system dictionaries depend on the other computer having them too.
 
-If an older workspace links its entire Notes database to another folder, back up that folder separately. Magnetite allows edits there but skips automatic recovery through the link.
+If an older workspace links its entire Notes database to another folder, back up that folder separately. Magnetite allows edits there but skips automatic recovery and **Rename everything** through the link.
 
 ## Trash
 

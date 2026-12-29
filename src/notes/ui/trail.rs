@@ -85,10 +85,10 @@ impl Place {
     }
 
     /// "Back to …": the place in words.
-    fn describe(&self) -> String {
+    fn describe(&self, titles: &crate::notes::names::NoteTitles) -> String {
         match self {
             Place::Home(folder) if folder.is_empty() => "Notes home".to_owned(),
-            Place::Home(rel) | Place::Note(rel) => format!("\u{201c}{}\u{201d}", shorten(display_name(rel), 40)),
+            Place::Home(rel) | Place::Note(rel) => format!("\u{201c}{}\u{201d}", shorten(&titles.label(rel), 40)),
             Place::Outside(path) => format!("\u{201c}{}\u{201d}", shorten(&crate::notes::outside::file_name(path), 40)),
             Place::Graph { .. } => "the graph".to_owned(),
         }
@@ -273,7 +273,7 @@ pub(super) fn buttons(ui: &mut egui::Ui, st: &AppState, order: [bool; 2], action
             if back { (Icon::Back, "Back", Shortcut::GoBack) } else { (Icon::Forward, "Forward", Shortcut::GoForward) };
         let next = trail.next(back);
         let tip = match next {
-            Some(place) => st.keymap.tip(&format!("{word} to {}", place.describe()), shortcut),
+            Some(place) => st.keymap.tip(&format!("{word} to {}", place.describe(&st.notes.titles)), shortcut),
             None => st.keymap.tip(word, shortcut),
         };
         let r = ui.add_enabled_ui(next.is_some(), |ui| icons::button(ui, icon, false, &tip)).inner;
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(t.here, Some(all));
         t.observe(Now::Note("B.md"));
         assert_eq!(t.back.len(), 2);
-        assert_eq!(t.next(true).map(Place::describe).as_deref(), Some("the graph"));
+        assert_eq!(t.next(true).map(|p| p.describe(&Default::default())).as_deref(), Some("the graph"));
 
         t.forward.push(note("C.md"));
         t.observe(Now::Home(""));

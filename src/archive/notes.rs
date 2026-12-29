@@ -19,7 +19,7 @@ pub(super) fn browse(st: &AppState, archived: bool, rows: &mut Vec<Row>) -> io::
         let key = if archived { format!(".archive/{}", note.rel) } else { note.rel.clone() };
         let created = st.store.note_created.get(crate::notes::path_key(&key).as_ref()).copied()
             .or_else(|| meta.created().ok().map(|time| chrono::DateTime::<chrono::Local>::from(time).date_naive()));
-        rows.push(Row::new(Key::Note(note.rel.clone(), file_identity(&meta)), &note.label(), note.rel.clone(), created));
+        rows.push(Row::new(Key::Note(note.rel.clone(), file_identity(&meta)), &st.notes.label(&key), note.rel.clone(), created));
     }
     Ok(())
 }
@@ -35,7 +35,7 @@ pub(super) fn move_notes(st: &mut AppState, keys: &[&Key], restore: bool, report
         Err(e) => { report.warn(format!("Notes: {e}")); return; }
     };
     let archive = NoteStore::new(root);
-    let mut moved = std::collections::HashSet::new();
+    let mut moved = Vec::new();
     for key in keys {
         let Key::Note(rel, identity) = key else { continue };
         let source = if restore { &archive } else { &st.notes };
@@ -53,7 +53,12 @@ pub(super) fn move_notes(st: &mut AppState, keys: &[&Key], restore: bool, report
             continue;
         }
         let (from, to) = if restore { (&archive, &st.notes) } else { (&st.notes, &archive) };
-        if let Err(e) = transfer(from, to, rel) {
+        // Its folders may have been renamed since it was archived.
+        let new_rel = match rel.rsplit_once('/') {
+            Some((dir, file)) if restore => format!("{}/{file}", st.notes.folder_now(dir)),
+            _ => rel.clone(),
+        };
+        if let Err(e) = transfer(from, to, rel, &new_rel) {
             report.warn(format!("{rel}: {e}"));
             continue;
         }
@@ -64,7 +69,7 @@ pub(super) fn move_notes(st: &mut AppState, keys: &[&Key], restore: bool, report
             }
             true
         });
-        moved.insert(rel.clone());
+        moved.push((rel.clone(), new_rel));
         report.moved += 1;
     }
     ui::archive_names(st, moved, restore);
@@ -72,25 +77,25 @@ pub(super) fn move_notes(st: &mut AppState, keys: &[&Key], restore: bool, report
     if let Err(e) = st.save_tasks() { report.warn(format!("Could not save note aliases: {e}")); }
 }
 
-fn transfer(from: &NoteStore, to: &NoteStore, rel: &str) -> io::Result<()> {
+fn transfer(from: &NoteStore, to: &NoteStore, rel: &str, new_rel: &str) -> io::Result<()> {
     if rel.split('/').any(|p| p.is_empty() || p.starts_with('.')) || Format::of(rel).is_none() {
         return Err(io::Error::other("Invalid document path"));
     }
     check_root(&from.root)?;
     check_root(&to.root)?;
     let src = from.abs(rel)?;
-    let dest = to.abs(rel)?;
+    let dest = to.abs(new_rel)?;
     if !fs::symlink_metadata(&src)?.is_file() { return Err(super::stale()); }
     let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (side, images) in [(history_rel(rel), false), (assets_rel(rel), true)] {
-        let Some(side) = side else { continue };
+    for (side, new_side, images) in [(history_rel(rel), history_rel(new_rel), false), (assets_rel(rel), assets_rel(new_rel), true)] {
+        let Some((side, new_side)) = side.zip(new_side) else { continue };
         let dir = from.abs(&side)?;
         if !dir.try_exists()? { continue; }
         if !dir.is_dir() || (images && files_only(&dir).is_none()) { continue; }
         if fs::read_dir(&dir)?.any(|e| !e.and_then(|e| e.file_type()).is_ok_and(|ft| ft.is_file())) {
             return Err(io::Error::other("Check the linked files or subfolders in this note’s history or images."));
         }
-        moves.push((dir, to.abs(&side)?));
+        moves.push((dir, to.abs(&new_side)?));
     }
     moves.push((src, dest));
     for (_, path) in &moves {

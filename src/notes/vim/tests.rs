@@ -212,7 +212,7 @@ impl Surface for Plain {
         let mut at = at;
         for t in typed {
             at = match t {
-                Typed::Text(t) | Typed::Paste(t) => self.splice(at, at, t),
+                Typed::Text(t) | Typed::Paste(t) | Typed::Link(t) => self.splice(at, at, t),
                 Typed::Enter => self.splice(at, at, "\n"),
                 Typed::Tab => self.splice(at, at, "\t"),
                 Typed::Untab => at,

@@ -128,7 +128,7 @@ fn existing_folder<'a>(st: &'a AppState, dest: &str, name: &str) -> Result<Optio
     type Entry = crate::notes::store::NoteEntry;
     let lower = name.to_lowercase();
     let on_disk = |e: &Entry| e.rel.rsplit('/').next() == Some(name);
-    let here: Vec<&Entry> = st.notes.entries.iter().filter(|e| e.is_dir && parent_rel(&e.rel) == dest && (on_disk(e) || e.name.to_lowercase() == lower)).collect();
+    let here: Vec<&Entry> = st.notes.entries.iter().filter(|e| e.is_dir && parent_rel(&e.rel) == dest && (on_disk(e) || crate::notes::link_name_eq(e.stem(), name) || e.name.to_lowercase() == lower)).collect();
     let shown = |e: &Entry| e.name == name;
     let any = |_: &Entry| true;
     for matches in [&on_disk as &dyn Fn(&Entry) -> bool, &shown, &any] {
@@ -171,7 +171,12 @@ fn find_folders(st: &AppState, folder: &str) -> Result<(String, Vec<Missing>), S
             Some(e) => e.rel.rsplit('/').next().unwrap_or(&e.rel).to_owned(),
             None => clean,
         };
-        let path = if dest.is_empty() { part.clone() } else { format!("{dest}/{part}") };
+        // As it will be named on disk.
+        let file = match existing {
+            Some(_) => part.clone(),
+            None => st.notes.naming.name(&part, true).unwrap_or_else(|| part.clone()),
+        };
+        let path = if dest.is_empty() { file } else { format!("{dest}/{file}") };
         if existing.is_none() {
             // A file the sidebar doesn't list can hold the name.
             if st.notes.exists(&path) {
@@ -303,6 +308,7 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     if depth + height >= MAX_DEPTH {
         return Err("Folders would be nested too deeply".into());
     }
+    let shown = if folder_item { st.notes.titles.folder_label(&rel) } else { st.notes.title(&rel) }.to_owned();
     let ext = crate::notes::format::split_ext(&rel).map(|(_, ext)| ext).filter(|_| !folder_item);
     let moves = parent_rel(&rel) != dest;
     let renames = clean != current;
@@ -315,13 +321,15 @@ fn move_item(st: &mut AppState, a: &Args) -> Outcome {
     };
     // Something else there already (this item in another case is itself).
     let taken = |st: &AppState, path: &str| path.to_lowercase() != rel.to_lowercase() && st.notes.exists(path);
+    // Or something else shown by that title.
+    let titled = |st: &AppState, folder: &str, title: &str| st.notes.title_in_use(folder, title, ext, Some(&rel));
     let target = at(&dest, &clean);
-    if taken(st, &target) {
+    if taken(st, &target) || titled(st, &dest, &clean) {
         return Err(format!("Something named {target} is already there; pick another name"));
     }
     // Moved, then renamed: unless its old name is taken where it goes.
-    let move_first = !(moves && renames && taken(st, &at(&dest, &current)));
-    if !move_first && taken(st, &at(parent_rel(&rel), &clean)) {
+    let move_first = !(moves && renames && (taken(st, &at(&dest, &current)) || titled(st, &dest, &shown)));
+    if !move_first && (taken(st, &at(parent_rel(&rel), &clean)) || titled(st, parent_rel(&rel), &clean)) {
         return Err(format!("Something named {} is already there; pick another name", at(&dest, &current)));
     }
     make_folders(st, missing, None, true)?;

@@ -32,6 +32,7 @@ use crate::widgets;
 mod apps;
 mod archive_ui;
 mod controls;
+mod file_names;
 mod fonts;
 mod general;
 mod item;
@@ -47,6 +48,7 @@ pub use updates::ask as ask_about_backups;
 #[cfg(test)]
 mod tests_window;
 
+pub use file_names::State as FileNamesState;
 pub use item::{show_item, Item};
 pub use shortcuts::capture as capture_shortcut;
 
@@ -131,6 +133,8 @@ struct Pending {
     /// Run the welcome again.
     welcome: bool,
     export: bool,
+    /// Rename every file in the style chosen.
+    rename: Option<crate::notes::restyle::Request>,
     test_notification: bool,
     open_archive: bool,
     open_trash: bool,
@@ -164,6 +168,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     };
     let progress = ctx.animate_bool_with_time(id, st.show_settings, duration);
     if !st.show_settings && progress == 0.0 {
+        st.file_names_ui = Default::default();
         forget_temp_state(ctx);
         return;
     }
@@ -213,7 +218,11 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                             st.toast_err(why);
                         }
                     }
-                    SettingsTab::Advanced => data_section(ui, st, &mut s, &defaults, &mut pending),
+                    SettingsTab::Advanced => {
+                        let mut names = std::mem::take(&mut st.file_names_ui);
+                        data_section(ui, st, &mut names, &mut s, &defaults, &mut pending);
+                        st.file_names_ui = names;
+                    }
                     SettingsTab::Archive => archive_ui::page(ui, st),
                     SettingsTab::Updates => {
                         let data = updates::Data { folder: &st.storage.root, locked: st.folder_chosen.locked_reason() };
@@ -579,7 +588,7 @@ fn parse_days(s: &str) -> Option<f64> {
 
 /// Settings > Data & storage: autosave, the Magnetite folder and what is
 /// saved where in it, exports and the archive.
-fn data_section(ui: &mut egui::Ui, st: &AppState, s: &mut Settings, d: &Settings, pending: &mut Pending) {
+fn data_section(ui: &mut egui::Ui, st: &AppState, names: &mut FileNamesState, s: &mut Settings, d: &Settings, pending: &mut Pending) {
     controls::group(ui, "Autosave", |ui| {
         let help = "Changes are saved this long after you make them; notes wait for a pause in typing. Everything also saves when you switch apps or quit.";
         controls::row(ui, "Autosave interval", Some(help), &mut s.autosave_secs, d.autosave_secs, |ui, v| {
@@ -647,6 +656,8 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, s: &mut Settings, d: &Settings
     if let Some(why) = &locked {
         controls::warning(ui, why);
     }
+
+    pending.rename = file_names::group(ui, names, &st.notes, s);
 
     controls::group(ui, "Saved files", |ui| {
         let storage = &st.storage;
@@ -740,6 +751,10 @@ fn run_pending(ctx: &egui::Context, st: &mut AppState, p: Pending) {
     if p.welcome {
         let wizard = crate::welcome::Wizard::again(&st.settings, st.storage.root.clone(), st.folder_chosen.locked_reason());
         st.welcome = Some(Box::new(wizard));
+        st.show_settings = false;
+    }
+    if p.rename.is_some() {
+        st.rename_request = p.rename;
         st.show_settings = false;
     }
     if p.export {

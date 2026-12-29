@@ -838,6 +838,51 @@ fn margins_come_from_a_preset_or_a_typed_length() {
 }
 
 #[test]
+fn a_style_for_file_names_waits_until_what_it_is_for_is_chosen() {
+    use crate::notes::{format::Format, names::{FileNames, Letters, Spaces}};
+    let mut window = Window::new("file-names", egui::vec2(1180.0, 900.0));
+    window.st.notes.create_note("", "Week 1 Intro", Format::Markdown, "").unwrap();
+    let before = window.st.settings.file_names;
+    window.open_page(SettingsTab::Advanced);
+    window.scroll_until("Name files", -240.0);
+    window.finish_transition();
+    assert!(!window.visible("Rename everything") && !window.visible("Format note names"));
+    let pick = |window: &mut Window, from: &str, to: &str| {
+        window.click_row("Name files", from);
+        window.click_last(to);
+    };
+    pick(&mut window, "As typed", "week_1_intro");
+    window.scroll_until("Rename everything", -240.0);
+    window.finish_transition();
+    assert!(window.visible("Week 1 Intro.md") && window.visible("week_1_intro.md"), "{:?}", window.labels);
+    assert_eq!(window.st.settings.file_names, before, "only a draft");
+    window.click_label("Cancel");
+    assert!(!window.visible("Rename everything"), "{:?}", window.labels);
+    assert_eq!(window.st.settings.file_names, before);
+    // Only new notes: what there is keeps its name, and can follow later.
+    pick(&mut window, "As typed", "week_1_intro");
+    window.scroll_until("Only new notes", -240.0);
+    window.finish_transition();
+    window.click_label("Only new notes");
+    let style = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, ..before };
+    assert_eq!(window.st.settings.file_names, style);
+    assert!(window.st.rename_request.is_none() && window.st.notes.exists("Week 1 Intro.md"));
+    assert!(!window.visible("Only new notes") && window.visible("Rename everything"));
+    // Custom starts from the style in use.
+    pick(&mut window, "week_1_intro", "Custom");
+    window.click_row("Between words", "Underscore ( _ )");
+    window.click_last("Hyphen ( - )");
+    window.scroll_until("Rename everything", -240.0);
+    window.finish_transition();
+    assert!(window.visible("week-1-intro.md"), "{:?}", window.labels);
+    window.click_label("Rename everything");
+    let to = FileNames { spaces: Spaces::Hyphen, ..style };
+    assert_eq!(window.st.rename_request, Some(crate::notes::restyle::Request { to, backup: true }));
+    assert!(!window.st.show_settings);
+    let _ = std::fs::remove_dir_all(&window.st.storage.root);
+}
+
+#[test]
 fn search_finds_every_setting_that_the_pages_show() {
     use crate::{caret::{Shape, Tint}, model::{DueStart, ImageStorage}};
     let mut window = Window::new("index", egui::vec2(1180.0, 760.0));
@@ -852,6 +897,7 @@ fn search_finds_every_setting_that_the_pages_show() {
             window.st.settings.fonts.per_area = per_area;
             window.st.settings.image_storage = if per_area { ImageStorage::SharedFolder } else { ImageStorage::default() };
             window.st.settings.vim_mode = per_area;
+            window.st.settings.file_names.letters = if per_area { crate::notes::names::Letters::Lowercase } else { Default::default() };
             window.st.settings.update_frequency = if per_area { "weekly" } else { "launch" }.to_owned();
             window.st.settings.due_start = if per_area { DueStart::SetTime } else { DueStart::FromNow }.id().to_owned();
             window.st.settings.caret.color = if per_area { Tint::Custom } else { Tint::Accent }.id().to_owned();

@@ -179,6 +179,14 @@ impl Resume {
         self.section() == section && self.selection() == selection && self.task == task && self.event == event && self.day == day && self.note.as_deref() == note
     }
 
+    /// The notes are elsewhere now: each path becomes what `to` says.
+    pub(crate) fn notes_moved(&mut self, to: &dyn Fn(&str) -> String) {
+        self.note = self.note.as_deref().map(to);
+        if let Some(beside) = &mut self.beside {
+            beside.notes_moved(to);
+        }
+    }
+
     /// What the task area showed (home is saved apart).
     fn selection(&self) -> &Selection {
         if self.home { &Selection::Home } else { &self.selection }
@@ -369,6 +377,10 @@ pub struct AppState {
     pub folder_chosen: crate::folder::Chosen,
     /// A change of folder asked for, for the window to carry out.
     pub folder_request: Option<crate::welcome::FolderChange>,
+    /// Rename everything was asked for, for the window to carry out.
+    pub rename_request: Option<crate::notes::restyle::Request>,
+    /// The style for file names being chosen in Settings.
+    pub file_names_ui: crate::settings_ui::FileNamesState,
     /// The welcome, run again from Settings.
     pub welcome: Option<Box<crate::welcome::Wizard>>,
     /// The dialog that moves or changes the folder (Settings > Data & storage).
@@ -380,6 +392,14 @@ pub struct AppState {
     /// The second pane of a split screen. The fields above that say what is
     /// shown are the active pane's (`split::Pane` lists them).
     pub split: crate::split::Split,
+}
+
+/// What Magnetite keeps about notes by their paths.
+#[derive(Default)]
+pub struct NotePlaces {
+    pub order: crate::notes::order::NoteOrder,
+    pub marks: crate::notes::marks::NoteMarks,
+    pub titles: crate::notes::names::NoteTitles,
 }
 
 impl AppState {
@@ -407,6 +427,7 @@ impl AppState {
         // aside (and said), and the tree lists them by name.
         let (note_order, order_err) = storage.load_note_order();
         let (note_marks, marks_err) = storage.load_note_marks();
+        let (note_titles, titles_err) = storage.load_note_titles();
         let mut toasts = Vec::new();
         let settings_dirty = settings_error.is_some() && matches!(storage.settings_path().try_exists(), Ok(false));
         let tasks_read = tasks_file && load_err.is_none() && !crate::storage::recovery::waiting(&storage.root, crate::storage::TASKS_DIR);
@@ -415,7 +436,7 @@ impl AppState {
             // on the next restart. Persist them only after an actual edit.
             store.dirty = false;
         }
-        for e in [load_err, events_err, plan_err, settings_error, order_err, marks_err].into_iter().flatten() {
+        for e in [load_err, events_err, plan_err, settings_error, order_err, marks_err, titles_err].into_iter().flatten() {
             toasts.push(Toast { text: e, kind: ToastKind::Error, created: Instant::now(), undo: Vec::new() });
         }
         if crate::updates::just_updated() {
@@ -450,7 +471,7 @@ impl AppState {
                 plan.prune(&store, &trashed);
             }
         }
-        let mut st = Self::from_parts(storage, settings, store, events, task_history, note_order, note_marks);
+        let mut st = Self::from_parts(storage, settings, store, events, task_history, NotePlaces { order: note_order, marks: note_marks, titles: note_titles });
         if events_read {
             let known = st.storage.trash_records(crate::trash::Bin::Calendar, |_| {});
             let tidied = if let Ok(false) = known { Ok(()) } else {
@@ -490,8 +511,7 @@ impl AppState {
         store: TaskStore,
         events: EventStore,
         task_history: TaskHistory,
-        note_order: crate::notes::order::NoteOrder,
-        note_marks: crate::notes::marks::NoteMarks,
+        places: NotePlaces,
     ) -> Self {
         let first_section = Section::at_start(&settings);
         let keymap = crate::shortcuts::Keymap::new(&settings.shortcuts);
@@ -500,8 +520,10 @@ impl AppState {
         if let Some(folder) = crate::notes::images::attach::clean_folder(&settings.image_folder) {
             notes.image_folder = folder;
         }
-        notes.order = note_order;
-        notes.marks = note_marks;
+        notes.naming = settings.file_names;
+        notes.order = places.order;
+        notes.marks = places.marks;
+        notes.titles = places.titles;
         notes.scan();
         let event_history = EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path());
         Self {
@@ -561,6 +583,8 @@ impl AppState {
             picture_folder_pick: None,
             folder_chosen: crate::folder::Chosen::Saved,
             folder_request: None,
+            rename_request: None,
+            file_names_ui: Default::default(),
             welcome: None,
             folder_dialog: None,
             outside: None,
@@ -1258,17 +1282,21 @@ impl AppState {
         }
     }
 
-    /// Save what is kept by a note's path: the order, pins, stars and notes'
-    /// own settings. Says what couldn't be saved, and returns whether all was.
+    /// Save what is kept by a note's path: the order, pins, stars, notes'
+    /// own settings and titles. Says what couldn't be saved, and returns whether all was.
     pub fn save_note_places(&mut self) -> bool {
         let order = self.storage.save_note_order(&mut self.notes.order);
         let marks = self.storage.save_note_marks(&mut self.notes.marks);
-        let saved = order.is_ok() && marks.is_ok();
+        let titles = self.storage.save_note_titles(&mut self.notes.titles);
+        let saved = order.is_ok() && marks.is_ok() && titles.is_ok();
         if let Err(e) = order {
             self.toast_err(format!("Could not save the order of your notes: {e}"));
         }
         if let Err(e) = marks {
             self.toast_err(format!("Could not save your notes' pins, stars and settings: {e}"));
+        }
+        if let Err(e) = titles {
+            self.toast_err(format!("Could not save your notes' titles: {e}"));
         }
         saved
     }

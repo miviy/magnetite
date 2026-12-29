@@ -20,6 +20,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::SystemTime;
 
+use super::images::links::Edit;
 use super::markdown::{for_each_link, LinkKind};
 use super::format::{self, stem as file_stem, Format, Kind};
 use super::store::{display_name as nfc, parent_rel, sanitize_component, NoteEntry, NoteStore, TRASH_DIR};
@@ -286,13 +287,14 @@ pub(crate) enum Target {
 /// Resolution order (also used when following a link): a note at the link's
 /// path (relative to the linking note, then from the top; exact, then
 /// caseless); an old name at that path; a note with the link's name anywhere
-/// (preferring the linking note's notebook, then the ones that is in); an
+/// (preferring the linking note's notebook, then the ones that is in); a note
+/// with that title, when its file is named otherwise (see `notes::names`); an
 /// old name anywhere.
 #[derive(Debug, Default)]
 pub(crate) struct Names {
     /// Notes in tree order.
     notes: Vec<String>,
-    /// Display name, its folded form and the folded path, per note.
+    /// Title, its folded form and the folded path, per note.
     names: Vec<String>,
     name_keys: Vec<String>,
     path_keys: Vec<String>,
@@ -301,6 +303,8 @@ pub(crate) struct Names {
     by_key: HashMap<String, u32>,
     by_rel_fold: HashMap<String, u32>,
     by_name: HashMap<String, Vec<u32>>,
+    /// Notes whose files are named otherwise than their titles, by title.
+    by_title: HashMap<String, Vec<u32>>,
     /// Folded path without its extension, per document: an extensionless
     /// link path (`[[B/List]]`) reaches `B/List.txt` too.
     by_stem_path: HashMap<String, Vec<u32>>,
@@ -310,6 +314,10 @@ pub(crate) struct Names {
     dir_notebooks: Vec<usize>,
     dir_rel: HashMap<String, u32>,
     dir_fold: HashMap<String, u32>,
+    /// Each folder's title, and the folders whose path as the app shows it
+    /// (folded) isn't the one on disk.
+    dir_titles: Vec<String>,
+    dir_shown: HashMap<String, u32>,
     aliases: BTreeMap<String, String>,
     alias_fold: HashMap<String, String>,
     alias_names: HashMap<String, Vec<String>>,
@@ -322,6 +330,7 @@ fn names_key(entries: &[NoteEntry], aliases: &BTreeMap<String, String>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for e in entries {
         e.rel.hash(&mut h);
+        e.name.hash(&mut h);
         e.is_dir.hash(&mut h);
         e.notebook_len.hash(&mut h);
     }
@@ -377,6 +386,7 @@ impl Names {
                 first_index(&mut n.dir_rel, e.rel.clone(), i);
                 first_by_name(&mut n.dir_fold, fold(&e.rel), i, &n.dirs, &e.rel);
                 n.dirs.push(e.rel.clone());
+                n.dir_titles.push(e.name.clone());
                 n.dir_notebooks.push(e.notebook_len);
                 continue;
             }
@@ -386,7 +396,11 @@ impl Names {
             let path_key = fold(&e.rel);
             first_by_name(&mut n.by_rel_fold, path_key.clone(), i, &n.notes, &e.rel);
             let name_key = fold(&e.name);
-            n.by_name.entry(name_key.clone()).or_default().push(i);
+            let stem_key = fold(e.stem());
+            if stem_key != name_key {
+                n.by_title.entry(name_key.clone()).or_default().push(i);
+            }
+            n.by_name.entry(stem_key).or_default().push(i);
             let stem_path = format::ext_of(&e.rel).map_or(e.rel.as_str(), |ext| &e.rel[..e.rel.len() - ext.len() - 1]);
             n.by_stem_path.entry(fold(stem_path)).or_default().push(i);
             n.notes.push(e.rel.clone());
@@ -394,6 +408,12 @@ impl Names {
             n.name_keys.push(name_key);
             n.path_keys.push(path_key);
             n.modified.push(e.modified);
+        }
+        for i in 0..n.dirs.len() {
+            let shown = n.shown_folder(&n.dirs[i]);
+            if let std::borrow::Cow::Owned(shown) = shown {
+                first_by_name(&mut n.dir_shown, fold(&shown), i as u32, &n.dirs, &n.dirs[i]);
+            }
         }
         for old in aliases.keys() {
             n.alias_fold.entry(fold(old)).or_insert_with(|| old.clone());
@@ -415,6 +435,24 @@ impl Names {
 
     pub(crate) fn is_folder(&self, rel: &str) -> bool {
         self.dir_rel.contains_key(rel)
+    }
+
+    /// The title of the note (or `folder`) at `rel`.
+    fn title_of(&self, rel: &str, folder: bool) -> Option<&str> {
+        let (index, titles) = if folder { (&self.dir_rel, &self.dir_titles) } else { (&self.by_rel, &self.names) };
+        index.get(rel).map(|&i| titles[i as usize].as_str())
+    }
+
+    /// The path of the folder at `rel` as the app shows it: borrowed when
+    /// it is the one on disk.
+    fn shown_folder<'a>(&self, rel: &'a str) -> std::borrow::Cow<'a, str> {
+        let ends = || rel.match_indices('/').map(|(i, _)| i).chain((!rel.is_empty()).then_some(rel.len()));
+        let part = |end: usize| rel[..end].rsplit('/').next().unwrap_or("");
+        let title = |end: usize| self.title_of(&rel[..end], true).unwrap_or_else(|| part(end));
+        if ends().all(|end| title(end) == nfc(part(end))) {
+            return rel.into();
+        }
+        ends().map(title).collect::<Vec<_>>().join("/").into()
     }
 
     /// The nearest notebook the note at `rel` is in, "" outside notebooks.
@@ -483,6 +521,22 @@ impl Names {
             .min_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| name_order(a, b)))
     }
 
+    /// A note with the link's name as its title, whose file is named
+    /// otherwise: one in a folder the link's path names first, then as
+    /// [`Self::by_name`] chooses.
+    fn by_title(&self, t: &LinkTarget, cur_rel: &str) -> Option<&String> {
+        let stem = link_stem(&t.path);
+        if self.by_title.is_empty() || stem.is_empty() {
+            return None;
+        }
+        let dirs = Self::candidates(t, cur_rel, parent_rel(&t.path)).map(|d| d.map(|d| fold(&d)).unwrap_or_default());
+        let written = t.path.contains('/');
+        let named = |rel: &str| written && [fold(parent_rel(rel)), fold(&self.shown_folder(parent_rel(rel)))].iter().any(|d| dirs.contains(d));
+        let rank = |rel: &str| (!named(rel), std::cmp::Reverse(self.shared_notebooks(cur_rel, rel)), format_rank(rel));
+        let found = self.by_title.get(&fold(stem))?.iter().map(|&i| &self.notes[i as usize]);
+        found.filter(|rel| ext_allows(&t.path, rel)).min_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| name_order(a, b)))
+    }
+
     /// The note an old name leads to, following later renames. With
     /// `by_name` the old name may match anywhere (preferring the current
     /// notebook); otherwise only the link's own path matches. Archived and
@@ -538,17 +592,31 @@ impl Names {
             .cloned()
             .or_else(|| self.alias(t, cur_rel, false))
             .or_else(|| self.by_name(t, cur_rel).cloned())
+            .or_else(|| self.by_title(t, cur_rel).cloned())
             .or_else(|| self.alias(t, cur_rel, true))
     }
 
-    /// The note a link names without the help of old names.
+    /// The note a link names without the help of old names or titles: the
+    /// one any app finds.
     fn resolve_direct(&self, t: &LinkTarget, cur_rel: &str) -> Option<&String> {
         self.by_path(t, cur_rel).or_else(|| self.by_name(t, cur_rel))
     }
 
     /// A folder at the link's path: relative to the current note's folder,
-    /// then from the root; exact, then caseless.
+    /// then from the root; exact, then caseless, then as the app shows it.
     pub(crate) fn folder(&self, t: &LinkTarget, cur_rel: &str) -> Option<&String> {
+        self.folder_on_disk(t, cur_rel).or_else(|| {
+            if self.dir_shown.is_empty() {
+                return None;
+            }
+            let path = t.path.trim_end_matches('/');
+            let here = if t.root || path.is_empty() { None } else { join_rel(&self.shown_folder(parent_rel(cur_rel)), path) };
+            let found = [here, join_rel("", path)].iter().flatten().find_map(|c| self.dir_shown.get(&fold(c)).copied());
+            found.map(|i| &self.dirs[i as usize])
+        })
+    }
+
+    fn folder_on_disk(&self, t: &LinkTarget, cur_rel: &str) -> Option<&String> {
         let path = t.path.trim_end_matches('/');
         if path.is_empty() {
             return None;
@@ -603,6 +671,13 @@ impl Names {
             .unwrap_or_else(|| encode_wiki(&vault))
     }
 
+    /// The label a link to the note at `rel` needs to show its title: `None`
+    /// when its file is named by it.
+    pub(crate) fn shown_as(&self, rel: &str) -> Option<String> {
+        let title = self.title_of(rel, false)?;
+        (nfc(file_stem(rel)) != title).then(|| label_for(title, ""))
+    }
+
     /// `dest`, written in `cur_rel`, opens the note at `rel` (with or without
     /// the help of old names). A note named like a web address, such as
     /// `www.example.com`, isn't reached by that name: following it opens
@@ -620,7 +695,7 @@ impl Names {
             return false;
         }
         let t = parse_link(dest);
-        self.resolve(&t, cur_rel).is_none() && self.folder(&t, cur_rel).is_some_and(|d| d == dir)
+        self.resolve(&t, cur_rel).is_none() && self.folder_on_disk(&t, cur_rel).is_some_and(|d| d == dir)
     }
 }
 
@@ -789,6 +864,58 @@ pub(crate) struct Fix {
     /// fix that has to wait can be written for wherever it is by then.
     pub goal: String,
     pub folder: bool,
+    /// What the link should say, for a wiki link to something with a title.
+    pub shown: Option<Shown>,
+}
+
+/// The words a wiki link shows, where a file is named otherwise than its
+/// title: `[[week_1|Week 1]]`. Other apps show them too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    /// The title a link was given as its label before, which follows a new
+    /// one. Words a person chose stay.
+    pub was: Option<String>,
+    pub title: String,
+    /// The file is named otherwise than the title, so a link without a
+    /// label gets one.
+    pub needed: bool,
+}
+
+impl Shown {
+    /// The label for the goal at `rel`, titled `title`, that was at
+    /// `before` titled `was`. `None` when both are named by their files.
+    fn new((before, was): (&str, &str), (rel, title): (&str, &str), folder: bool) -> Option<Self> {
+        let named = |rel: &str, title: &str| nfc(if folder { rel.rsplit('/').next().unwrap_or(rel) } else { file_stem(rel) }) == title;
+        let was = (!named(before, was)).then(|| was.to_owned());
+        let needed = !named(rel, title);
+        (needed || was.is_some()).then(|| Self { was, title: title.to_owned(), needed })
+    }
+
+    /// The label to write in place of `label` when the link's destination
+    /// goes from `from` to `to`: `None` to leave it, `Some("")` for none.
+    fn label(&self, label: Option<&str>, from: &str, to: &str) -> Option<String> {
+        let new = label_for(&self.title, to);
+        // The destination may say it already (`[[Essay: why?]]`).
+        let needed = self.needed && parse_link(to).path != self.title;
+        match label {
+            Some(l) if self.was.as_deref().is_some_and(|was| label_for(was, from) == l.trim()) => {
+                Some(if needed { new } else { String::new() })
+            }
+            None if needed => Some(new),
+            _ => None,
+        }
+    }
+}
+
+/// The label a link to `dest` gets, for a note titled `title`: with the
+/// heading it leads to, if it names one.
+pub(crate) fn label_for(title: &str, dest: &str) -> String {
+    let text = match parse_link(dest).anchor {
+        Some(anchor) => format!("{title} \u{203a} {anchor}"),
+        None => title.to_owned(),
+    };
+    // What would end the link, or its cell in a table.
+    text.replace('[', "(").replace(']', ")").replace('|', "-")
 }
 
 /// A fix that had to wait, brought up to date with the notes as they are.
@@ -822,7 +949,14 @@ pub(crate) fn retarget(names: &Names, src: &str, fix: &Fix) -> Retarget {
         return Retarget::Fix(fix.clone());
     }
     match rewrite_dest(names, fix.kind, &fix.from, src, goal) {
-        Some(to) => Retarget::Fix(Fix { to: anchor_as_in(&to, &fix.to), ..fix.clone() }),
+        Some(to) => {
+            let mut fix = Fix { to: anchor_as_in(&to, &fix.to), ..fix.clone() };
+            if let Some((shown, title)) = fix.shown.as_mut().zip(names.title_of(&fix.goal, fix.folder)) {
+                let now = Shown::new((&fix.goal, title), (&fix.goal, title), fix.folder);
+                *shown = Shown { was: shown.was.take(), title: title.to_owned(), needed: now.is_some() };
+            }
+            Retarget::Fix(fix)
+        }
         None => Retarget::Unnamed,
     }
 }
@@ -915,6 +1049,7 @@ fn retitle_link(plan: &mut Plan, src: &str, kind: LinkKind, dest: &str, goal: &s
             to: with_anchor(kind, dest, &anchor),
             goal: goal.to_owned(),
             folder: false,
+            shown: None,
         }),
     }
 }
@@ -926,24 +1061,33 @@ fn retitle_link(plan: &mut Plan, src: &str, kind: LinkKind, dest: &str, goal: &s
 pub(crate) type Edits = Vec<(Range<usize>, usize)>;
 
 pub(crate) fn apply_fixes(text: &str, fixes: &[Fix]) -> Option<(String, Edits)> {
-    let mut edits: Vec<(Range<usize>, &str)> = Vec::new();
+    let edits = fix_edits(text, fixes);
+    (!edits.is_empty()).then(|| (super::images::links::apply(text, &edits), edits.into_iter().map(|e| (e.range, e.text.len())).collect()))
+}
+
+/// The replacements [`apply_fixes`] makes.
+pub(crate) fn fix_edits(text: &str, fixes: &[Fix]) -> Vec<Edit> {
+    let mut edits = Vec::new();
     for_each_link(text, |span| {
-        if let Some(fix) = fixes.iter().find(|f| f.kind == span.kind && f.from == span.dest) {
-            edits.push((span.range, fix.to.as_str()));
+        let Some(fix) = fixes.iter().find(|f| f.kind == span.kind && f.from == span.dest) else { return };
+        let old = span.label.clone().map(|r| &text[r]);
+        let label = fix.shown.as_ref().filter(|_| span.kind == LinkKind::Wiki).and_then(|s| s.label(old, &fix.from, &fix.to));
+        match label.filter(|l| old.map_or(!l.is_empty(), |old| old != l)) {
+            Some(label) => {
+                let bar = match &span.label {
+                    _ if label.is_empty() => "",
+                    Some(l) => &text[span.range.end..l.start],
+                    None if super::images::links::in_cell(text, span.range.start) => "\\|",
+                    None => "|",
+                };
+                let end = span.label.map_or(span.range.end, |l| l.end);
+                edits.push(Edit { range: span.range.start..end, text: format!("{}{bar}{label}", fix.to) });
+            }
+            None if fix.from != fix.to => edits.push(Edit { range: span.range, text: fix.to.clone() }),
+            None => {}
         }
     });
-    if edits.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut at = 0;
-    for (range, to) in &edits {
-        out.push_str(&text[at..range.start]);
-        out.push_str(to);
-        at = range.end;
-    }
-    out.push_str(&text[at..]);
-    Some((out, edits.into_iter().map(|(r, to)| (r, to.len())).collect()))
+    edits
 }
 
 /// Where the character at `index` of `old` is after `edits` (from
@@ -1045,6 +1189,8 @@ pub(crate) struct Suggestion {
     pub detail: String,
     /// The link destination to write.
     pub insert: String,
+    /// What the link says, when that isn't its destination.
+    pub shown: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1278,20 +1424,39 @@ impl LinkIndex {
     /// `new` holds the names as they are now; the index still describes the
     /// notes as they were. Links that led nowhere are left alone: a note
     /// created or restored under their name is what they asked for.
+    ///
+    /// A link into something whose file isn't named by its title shows the
+    /// title (see [`Shown`]), and one that names a created note by its title
+    /// gets the name of its file, so that other apps can follow it.
     pub(crate) fn plan(&self, new: &Names, moves: &[(String, String)], created: &[String]) -> Plan {
         let mapped = |rel: &str| moved(moves, rel);
         let touched = |rel: &str| moves.iter().any(|(old, _)| rel == old || is_within(rel, old));
+        let named = self.renamed(new, moves, created);
+        self.plan_links(new, &mapped, &touched, &named, created)
+    }
+
+    /// [`Self::plan`] when everything may have moved: `moves` has each path,
+    /// folders and what is in them too, that did.
+    pub(crate) fn plan_all(&self, new: &Names, moves: &HashMap<String, String>) -> Plan {
+        self.plan_links(new, &|rel| moves.get(rel).map_or(rel, String::as_str).to_owned(), &|_| true, &|_| true, &[])
+    }
+
+    /// Whether a link may name something that `moves` or `created` changed,
+    /// where it was or where it is.
+    fn renamed(&self, new: &Names, moves: &[(String, String)], created: &[String]) -> impl Fn(&str) -> bool {
         // Names that could now win a link written as a name.
         let mut stems: HashSet<String> = HashSet::new();
         for (old, to) in moves {
             for (rel, key) in self.names.notes.iter().zip(&self.names.name_keys) {
                 if rel == old || is_within(rel, old) {
                     stems.insert(key.clone());
+                    stems.insert(fold(file_stem(rel)));
                 }
             }
             for (rel, key) in new.notes.iter().zip(&new.name_keys) {
                 if rel == to || is_within(rel, to) {
                     stems.insert(key.clone());
+                    stems.insert(fold(file_stem(rel)));
                 }
             }
             // Folder links name folders: a folder arriving nearer to a link
@@ -1305,14 +1470,25 @@ impl LinkIndex {
         }
         for rel in created {
             stems.insert(fold(nfc(file_stem(rel)).as_ref()));
+            stems.extend(new.title_of(rel, false).map(fold));
         }
-        let named = |dest: &str| {
+        move |dest: &str| {
             let t = parse_link(dest);
             // A folder link may end in `/` (`[[Topics/]]`).
             let stem = link_stem(t.path.trim_end_matches('/'));
             !stem.is_empty()
                 && (stems.contains(&fold(stem)) || sanitize_component(stem).is_some_and(|s| stems.contains(&fold(&s))))
-        };
+        }
+    }
+
+    fn plan_links(
+        &self,
+        new: &Names,
+        mapped: &dyn Fn(&str) -> String,
+        touched: &dyn Fn(&str) -> bool,
+        named: &dyn Fn(&str) -> bool,
+        created: &[String],
+    ) -> Plan {
         let mut plan = Plan::default();
         let mut sources: Vec<&String> = self.files.keys().collect();
         sources.sort();
@@ -1339,14 +1515,23 @@ impl LinkIndex {
                 }
                 let t = parse_link(&l.dest);
                 let goal_rel;
+                let mut leads = false;
+                let mut before: Option<&str> = None;
                 let goal = match &l.to {
-                    To::Nothing => continue,
+                    To::Nothing if created.is_empty() => continue,
+                    To::Nothing => match new.by_title(&t, &src) {
+                        // Only its title is what the link asked for.
+                        Some(rel) if created.contains(rel) && new.resolve(&t, &src).as_ref() == Some(rel) => {
+                            goal_rel = rel.clone();
+                            Goal::Note(&goal_rel)
+                        }
+                        _ => continue,
+                    },
                     To::Note(was) => {
                         goal_rel = mapped(was);
+                        before = Some(was);
                         if new.is_note(&goal_rel) {
-                            if new.leads_to_note(&l.dest, &src, &goal_rel) {
-                                continue;
-                            }
+                            leads = new.leads_to_note(&l.dest, &src, &goal_rel);
                             Goal::Note(&goal_rel)
                         } else {
                             // Trashed: fine while the link leads nowhere (it
@@ -1364,20 +1549,32 @@ impl LinkIndex {
                     }
                     To::Folder(was) => {
                         goal_rel = mapped(was);
-                        if !new.is_folder(&goal_rel) || new.leads_to_folder(&l.dest, &src, &goal_rel) {
+                        before = Some(was);
+                        if !new.is_folder(&goal_rel) {
                             continue;
                         }
+                        leads = new.leads_to_folder(&l.dest, &src, &goal_rel);
                         Goal::Folder(&goal_rel)
                     }
                 };
-                match rewrite_dest(new, l.kind, &l.dest, &src, goal) {
-                    Some(to) if to != *l.dest => {
+                let folder = matches!(goal, Goal::Folder(_));
+                let title = new.title_of(&goal_rel, folder).unwrap_or_default();
+                let was = before.and_then(|b| Some((b, self.names.title_of(b, folder)?))).unwrap_or((&goal_rel, title));
+                let shown = if l.kind == LinkKind::Wiki { Shown::new(was, (&goal_rel, title), folder) } else { None };
+                // It still leads there, and says what it should.
+                if leads && (shown.is_none() || was.1 == title && file_stem(was.0) == file_stem(&goal_rel)) {
+                    continue;
+                }
+                let to = if leads { Some(l.dest.to_string()) } else { rewrite_dest(new, l.kind, &l.dest, &src, goal) };
+                match to {
+                    Some(to) if to != *l.dest || shown.is_some() => {
                         let fix = Fix {
                             kind: l.kind,
                             from: l.dest.to_string(),
                             to,
                             goal: goal_rel.clone(),
-                            folder: matches!(goal, Goal::Folder(_)),
+                            folder,
+                            shown,
                         };
                         plan.fixes.entry(src.clone()).or_default().push(fix);
                     }
@@ -1491,8 +1688,9 @@ impl LinkIndex {
             out.push(Suggestion {
                 kind: SuggestKind::Note,
                 label: self.names.names[i].clone(),
-                detail: nfc(dir).into_owned(),
+                detail: nfc(&notes.titles.folder_path(dir)).into_owned(),
                 insert: self.names.wiki_dest(rel, cur_rel),
+                shown: self.names.shown_as(rel),
             });
         }
         if !typed.is_empty() && !exists && !typed.contains(['[', ']', '|']) && !opens_elsewhere(typed) {
@@ -1503,10 +1701,11 @@ impl LinkIndex {
                     kind: SuggestKind::Create,
                     label: format!("Create \u{201c}{name}\u{201d}"),
                     detail: match folder.as_deref() {
-                        Some(f) => format!("in {}", nfc(f)),
+                        Some(f) => format!("in {}", nfc(&notes.titles.folder_path(f))),
                         None => "new note".into(),
                     },
                     insert: typed.to_owned(),
+                    shown: None,
                 });
             }
         }
@@ -1523,6 +1722,9 @@ impl LinkIndex {
         limit: usize,
         out: &mut Vec<Suggestion>,
     ) {
+        // A note named by its title is linked by its file's name.
+        let mut dest = note.trim_end().to_owned();
+        let mut shown = None;
         let (headings, label): (Headings, String) = if note.trim().is_empty() {
             (headings_of(open_text), String::new())
         } else {
@@ -1540,7 +1742,11 @@ impl LinkIndex {
                         // note too large to index is never read here.
                         Rc::from(Vec::new())
                     };
-                    (list, nfc(file_stem(&rel)).into_owned())
+                    shown = self.names.shown_as(&rel);
+                    if shown.is_some() {
+                        dest = self.names.wiki_dest(&rel, cur_rel);
+                    }
+                    (list, self.names.title_of(&rel, false).unwrap_or_default().to_owned())
                 }
                 _ => return,
             }
@@ -1577,7 +1783,8 @@ impl LinkIndex {
                 kind: SuggestKind::Heading(level.saturating_sub(min) + 1),
                 label: title.clone(),
                 detail: label.clone(),
-                insert: format!("{}#{anchor}", note.trim_end()),
+                insert: format!("{dest}#{anchor}"),
+                shown: shown.as_deref().map(|name| label_for(name, &format!("#{anchor}"))),
             });
         }
     }
@@ -1856,7 +2063,7 @@ mod tests {
     #[test]
     fn waiting_fixes_keep_their_new_anchor() {
         let n = names(&["Bio", "Bio/Cell biology.md", "Bio/Lab.md"]);
-        let fix = |kind, from: &str, to: &str| Fix { kind, from: from.into(), to: to.into(), goal: "Bio/Cell biology.md".into(), folder: false };
+        let fix = |kind, from: &str, to: &str| Fix { kind, from: from.into(), to: to.into(), goal: "Bio/Cell biology.md".into(), folder: false, shown: None };
         let wiki = fix(LinkKind::Wiki, "Cells#Cells", "Cell biology#Cell biology");
         assert_eq!(retarget(&n, "Bio/Lab.md", &wiki), Retarget::Fix(wiki.clone()));
         let own = fix(LinkKind::Markdown, "#cells", "#cell-biology");
@@ -1867,8 +2074,8 @@ mod tests {
     fn applying_fixes_moves_the_caret_with_the_text() {
         let text = "See [[Old]] and [x](Old.md) but `[[Old]]` and [[Old|label]]";
         let fixes = [
-            Fix { kind: LinkKind::Wiki, from: "Old".into(), to: "Newer name".into(), goal: "Newer name.md".into(), folder: false },
-            Fix { kind: LinkKind::Markdown, from: "Old.md".into(), to: "Newer%20name.md".into(), goal: "Newer name.md".into(), folder: false },
+            Fix { kind: LinkKind::Wiki, from: "Old".into(), to: "Newer name".into(), goal: "Newer name.md".into(), folder: false, shown: None },
+            Fix { kind: LinkKind::Markdown, from: "Old.md".into(), to: "Newer%20name.md".into(), goal: "Newer name.md".into(), folder: false, shown: None },
         ];
         let (out, edits) = apply_fixes(text, &fixes).unwrap();
         assert_eq!(out, "See [[Newer name]] and [x](Newer%20name.md) but `[[Old]]` and [[Newer name|label]]");
@@ -2103,5 +2310,87 @@ mod tests {
         assert_eq!(from(&unit, "School/Math/Unit 1/Sets.md"), "School/Math/Syllabus.md");
         // The index notices a change of kind alone.
         assert_ne!(old.key, unit.key);
+    }
+
+    fn titled(rel: &str, title: &str) -> NoteEntry {
+        NoteEntry { name: title.to_owned(), ..note(rel) }
+    }
+
+    fn index(entries: &[NoteEntry], files: &[(&str, &str)]) -> LinkIndex {
+        let names = Names::new(entries, &BTreeMap::new());
+        let mut index = LinkIndex { built: true, names, ..Default::default() };
+        for (rel, text) in files {
+            index.update(rel, text, None);
+        }
+        index
+    }
+
+    /// What `text`, in `Log.md`, becomes when `before` turns into `after`.
+    fn followed(before: &[NoteEntry], after: &[NoteEntry], moves: &[(&str, &str)], created: &[&str], text: &str) -> String {
+        let moves: Vec<_> = moves.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect();
+        let created: Vec<_> = created.iter().map(|c| (*c).to_owned()).collect();
+        let plan = index(before, &[("Log.md", text)]).plan(&Names::new(after, &BTreeMap::new()), &moves, &created);
+        assert!(plan.lost.is_empty(), "{:?}", plan.lost);
+        plan.fixes.get("Log.md").and_then(|f| apply_fixes(text, f)).map_or_else(|| text.to_owned(), |(new, _)| new)
+    }
+
+    #[test]
+    fn a_title_is_found_after_a_files_name() {
+        let folder = NoteEntry { name: "CS 101".into(), ..dir("cs_101") };
+        let n = Names::new(&[note("Log.md"), folder, titled("cs_101/week_1.md", "Week 1"), note("cs_101/Week 2.md"), titled("week-2.md", "Week 2")], &BTreeMap::new());
+        let to = |d: &str| n.resolve(&parse_link(d), "Log.md");
+        assert_eq!(to("Week 1").as_deref(), Some("cs_101/week_1.md"));
+        assert_eq!(to("week_1").as_deref(), Some("cs_101/week_1.md"));
+        assert_eq!(to("CS 101/Week 1").as_deref(), Some("cs_101/week_1.md"));
+        assert_eq!(to("Week 2").as_deref(), Some("cs_101/Week 2.md"), "the file with that name comes first");
+        assert_eq!(n.folder(&parse_link("CS 101"), "Log.md").map(String::as_str), Some("cs_101"));
+        assert_eq!(n.wiki_dest("cs_101/week_1.md", "Log.md"), "week_1");
+        assert_eq!((n.shown_as("cs_101/week_1.md").as_deref(), n.shown_as("cs_101/Week 2.md")), (Some("Week 1"), None));
+    }
+
+    #[test]
+    fn links_to_a_file_named_in_a_style_show_its_title() {
+        let (plain, styled) = ([note("Log.md"), note("Week 1.md")], [note("Log.md"), titled("week_1.md", "Week 1")]);
+        let there = [("Week 1.md", "week_1.md")];
+        let to = |text: &str| followed(&plain, &styled, &there, &[], text);
+        assert_eq!(to("[[Week 1]] and [[Week 1|that one]]"), "[[week_1|Week 1]] and [[week_1|that one]]");
+        assert_eq!(to("[[Week 1#Key ideas]]"), "[[week_1#Key ideas|Week 1 \u{203a} Key ideas]]");
+        assert_eq!(to("| [[Week 1]] | [[Week 1\\|x]] |"), "| [[week_1\\|Week 1]] | [[week_1\\|x]] |");
+        assert_eq!(to("[Week 1](Week%201.md)"), "[Week 1](week_1.md)");
+        // And back: a label that was only the title goes, chosen words stay.
+        let back = |text: &str| followed(&styled, &plain, &[("week_1.md", "Week 1.md")], &[], text);
+        for text in ["[[Week 1]] and [[Week 1|that one]]", "[[Week 1#Key ideas]]", "| [[Week 1]] | [[Week 1\\|x]] |", "[Week 1](Week%201.md)"] {
+            assert_eq!(back(&to(text)), text);
+        }
+    }
+
+    #[test]
+    fn a_label_that_is_the_title_follows_it() {
+        let one = |title: &str| [note("Log.md"), titled("week_1.md", title)];
+        let moved = [note("Log.md"), titled("week_2.md", "Week 2")];
+        assert_eq!(followed(&one("Week 1"), &moved, &[("week_1.md", "week_2.md")], &[], "[[week_1|Week 1]] [[week_1|this]]"), "[[week_2|Week 2]] [[week_2|this]]");
+        // Only the title changed.
+        assert_eq!(followed(&one("Week 1"), &one("week 1!"), &[("week_1.md", "week_1.md")], &[], "[[week_1|Week 1]] [[week_1|this]]"), "[[week_1|week 1!]] [[week_1|this]]");
+    }
+
+    #[test]
+    fn a_link_to_a_note_made_for_it_names_its_file() {
+        let (before, after) = ([note("Log.md")], [note("Log.md"), titled("week_1_intro.md", "Week 1 Intro")]);
+        assert_eq!(followed(&before, &after, &[], &["week_1_intro.md"], "[[Week 1 Intro]] [[Other]]"), "[[week_1_intro|Week 1 Intro]] [[Other]]");
+        // Other apps don't find a name that no file can have.
+        let safe = [note("Log.md"), titled("Essay- why-.md", "Essay: why?")];
+        assert_eq!(followed(&before, &safe, &[], &["Essay- why-.md"], "[[Essay: why?]]"), "[[Essay- why-|Essay: why?]]");
+    }
+
+    #[test]
+    fn suggestions_write_the_file_and_show_the_title() {
+        let ix = index(&[note("Log.md"), titled("week_1.md", "Week 1")], &[("week_1.md", "# Key ideas")]);
+        let store = NoteStore::new(std::path::PathBuf::from("/nowhere"));
+        let mut out = Vec::new();
+        ix.suggest(&store, "week 1", "Log.md", "", 5, &mut out);
+        assert_eq!((out[0].label.as_str(), out[0].insert.as_str(), out[0].shown.as_deref()), ("Week 1", "week_1", Some("Week 1")));
+        assert_eq!(out.len(), 1, "nothing to create");
+        ix.suggest(&store, "Week 1#", "Log.md", "", 5, &mut out);
+        assert_eq!((out[0].insert.as_str(), out[0].shown.as_deref()), ("week_1#Key ideas", Some("Week 1 \u{203a} Key ideas")));
     }
 }

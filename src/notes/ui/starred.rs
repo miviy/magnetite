@@ -22,7 +22,7 @@ pub(super) struct Section {
 pub(super) fn pin(st: &mut AppState, rel: &str, on: bool) {
     if st.notes.set_pinned(rel, on) {
         st.notes_ui.scroll_to = Some(rel.to_owned());
-        st.toast(format!("{} \u{201c}{}\u{201d}", if on { "Pinned" } else { "Unpinned" }, display_name(rel)));
+        st.toast(format!("{} \u{201c}{}\u{201d}", if on { "Pinned" } else { "Unpinned" }, st.notes.label(rel)));
     }
 }
 
@@ -30,7 +30,7 @@ pub(super) fn star(st: &mut AppState, rel: &str, on: bool) {
     if st.notes.set_starred(rel, on) {
         let hidden = on && !st.settings.note_sidebar.shown::<NoteNav>().contains(&NoteNav::Starred);
         let hint = if hidden { ". The Starred section is hidden; show it in Settings > Layout" } else { "" };
-        st.toast(format!("{} \u{201c}{}\u{201d}{hint}", if on { "Starred" } else { "Unstarred" }, display_name(rel)));
+        st.toast(format!("{} \u{201c}{}\u{201d}{hint}", if on { "Starred" } else { "Unstarred" }, st.notes.label(rel)));
     }
 }
 
@@ -75,6 +75,7 @@ pub(super) fn section(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette, actio
         let rc = RowCtx {
             entries: &st.notes.entries,
             marks: &st.notes.marks,
+            titles: &st.notes.titles,
             root: &st.notes.root,
             expanded: &nui.expanded,
             current: None,
@@ -156,7 +157,7 @@ fn row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rels: &[&str], rename: &mu
         if is_open || (resp.hovered() && !rc.dragging) {
             crate::widgets::paint_item_bg(ui, rect, is_open, true);
         }
-        paint_row(ui, rect, e, is_open, rc.pal);
+        paint_row(ui, rect, e, is_open, rc);
     }
     if resp.clicked() {
         actions.push(Action::Open(e.rel.clone()));
@@ -171,7 +172,8 @@ fn row(ui: &mut egui::Ui, e: &NoteEntry, rc: &RowCtx, rels: &[&str], rename: &mu
 }
 
 /// The note's icon and name, and the folder it is in at the right if both fit.
-fn paint_row(ui: &egui::Ui, rect: Rect, e: &NoteEntry, is_open: bool, pal: &Palette) {
+fn paint_row(ui: &egui::Ui, rect: Rect, e: &NoteEntry, is_open: bool, rc: &RowCtx) {
+    let pal = rc.pal;
     let (painter, cy) = (ui.painter(), rect.center().y);
     let origin = rect.left_center() + vec2(INDENT, 0.0);
     tree_mark(painter, origin, None, entry_icon(e), if is_open { pal.accent } else { pal.muted });
@@ -182,7 +184,7 @@ fn paint_row(ui: &egui::Ui, rect: Rect, e: &NoteEntry, is_open: bool, pal: &Pale
     let folder = parent_rel(&e.rel);
     if !folder.is_empty() {
         let name_w = painter.layout_no_wrap(e.label().into_owned(), font.clone(), color).size().x;
-        let folder = painter.layout_no_wrap(last_component(folder).to_owned(), FontId::proportional(12.0), pal.muted);
+        let folder = painter.layout_no_wrap(rc.titles.folder_label(folder).to_owned(), FontId::proportional(12.0), pal.muted);
         if name_w + 12.0 + folder.size().x <= room {
             painter.galley(pos2(rect.right() - 9.0 - folder.size().x, cy - folder.size().y / 2.0), folder, pal.muted);
         }
@@ -318,7 +320,7 @@ mod tests {
         assert!(st.notes.moved, "so its marks are saved at once");
         assert_eq!(starred(&st), "Design/Gamma.md, CS/Alpha.md");
         star(&mut st, "CS/Alpha.md", false);
-        archive_names(&mut st, HashSet::from(["Design/Bravo.md".to_owned()]), true);
+        archive_names(&mut st, vec![("Design/Bravo.md".to_owned(), "Design/Bravo.md".to_owned())], true);
         assert!(st.notes.marks.is_pinned("Design/Bravo.md") && st.notes.marks.is_starred("Design/Bravo.md"));
         assert_eq!(st.notes.marks.own("Design/Bravo.md"), own);
         // Saved, and read back by the next launch.

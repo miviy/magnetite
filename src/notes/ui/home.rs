@@ -295,6 +295,9 @@ fn snippet_of(text: &str, title: &str, markdown: bool) -> String {
                 shown.remove(image.markup.start);
             }
         }
+        if shown.contains("[[") {
+            shown = super::linking::links_as_text(&shown).into();
+        }
         let plain = shown
             .trim()
             .trim_start_matches(['#', '>', '-', '*', '+'])
@@ -312,7 +315,16 @@ fn snippet_of(text: &str, title: &str, markdown: bool) -> String {
             }
             out.push(' ');
         }
-        out.extend(plain.chars().filter(|c| !matches!(c, '*' | '_' | '`' | '[' | ']')));
+        let mut before = ' ';
+        let mut chars = plain.chars().peekable();
+        while let Some(c) = chars.next() {
+            // An underscore inside a word, such as a file's name, is no mark.
+            let inside = c == '_' && before.is_alphanumeric() && chars.peek().is_some_and(|n| n.is_alphanumeric());
+            if inside || !matches!(c, '*' | '_' | '`' | '[' | ']') {
+                out.push(c);
+            }
+            before = c;
+        }
         if out.chars().count() >= SNIPPET_CHARS {
             break;
         }
@@ -425,12 +437,12 @@ fn header(ui: &mut egui::Ui, st: &AppState, folder: &str, count: usize, pal: &Pa
                 if ui.available_width() < 60.0 {
                     break;
                 }
-                crumb(ui, last_component(&folder[..end]), &folder[..end]);
+                crumb(ui, st.notes.titles.folder_label(&folder[..end]), &folder[..end]);
             }
         });
     }
     let name = |ui: &mut egui::Ui| {
-        let title = if folder.is_empty() { "Notes" } else { last_component(folder) };
+        let title = if folder.is_empty() { "Notes" } else { st.notes.titles.folder_label(folder) };
         let title = RichText::new(title).size(20.0).color(ui.visuals().strong_text_color());
         // Leaves the count its room beside a long name.
         ui.scope(|ui| {
@@ -443,7 +455,7 @@ fn header(ui: &mut egui::Ui, st: &AppState, folder: &str, count: usize, pal: &Pa
     };
     let buttons = |ui: &mut egui::Ui, actions: &mut Vec<Action>| {
         let (target, place) = if folder.is_empty() { (None, target_folder(st)) } else { (Some(folder.to_owned()), folder.to_owned()) };
-        let tip = if place.is_empty() { "A new note outside your notebooks".to_owned() } else { format!("A new note in \u{201c}{place}\u{201d}") };
+        let tip = if place.is_empty() { "A new note outside your notebooks".to_owned() } else { format!("A new note in \u{201c}{}\u{201d}", st.notes.titles.folder_path(&place)) };
         if ui.add(crate::widgets::primary(ui, "New note")).on_hover_text(st.keymap.tip(&tip, Shortcut::NewNote)).clicked() {
             actions.push(Action::NewNote(target));
         }
@@ -454,7 +466,8 @@ fn header(ui: &mut egui::Ui, st: &AppState, folder: &str, count: usize, pal: &Pa
         let keys = [st.keymap.hint(Shortcut::NewNote), st.keymap.hint(Shortcut::OpenFile)];
         egui::Popup::menu(&more).show(|ui| {
             let default = st.settings.note_kind().note_format();
-            actions_menu(ui, |ui| new_menu(ui, [&keys[0], &keys[1]], default, &target_folder(st), &st.settings.daily_notebook(), actions));
+            let target = target_folder(st);
+            actions_menu(ui, |ui| new_menu(ui, [&keys[0], &keys[1]], default, &target, &st.settings.daily_notebook(), &st.notes.titles.folder_path(&target), actions));
         });
     };
     // The buttons first: a long name is cut short beside them.
@@ -535,7 +548,7 @@ fn note_card(ui: &mut egui::Ui, st: &AppState, rect: Rect, e: &NoteEntry, words:
     let mut job = LayoutJob::single_section(words.of(&st.notes, e).to_owned(), format);
     job.wrap = TextWrapping { max_width: inner.width(), max_rows: 2, break_anywhere: false, overflow_character: Some('\u{2026}') };
     painter.galley(inner.left_top() + vec2(0.0, 23.0), painter.layout_job(job), color);
-    let folder = last_component(parent_rel(&e.rel));
+    let folder = st.notes.titles.folder_label(parent_rel(&e.rel));
     let when = e.modified.map(|t| relative_time(t, SystemTime::now())).unwrap_or_default();
     let about = if folder.is_empty() || when.is_empty() { format!("{folder}{when}") } else { format!("{folder}  \u{b7}  {when}") };
     paint_truncated(&painter, pos2(inner.left(), inner.bottom() - 6.0), &about, FontId::proportional(11.5), pal.muted, inner.width());
@@ -596,7 +609,7 @@ fn note_row(ui: &mut egui::Ui, st: &AppState, rect: Rect, e: &NoteEntry, edited:
     let mut job = LayoutJob::default();
     let parent = parent_rel(&e.rel);
     if parent != folder {
-        job.append(last_component(parent), 0.0, TextFormat::simple(font.clone(), ui.visuals().text_color()));
+        job.append(st.notes.titles.folder_label(parent), 0.0, TextFormat::simple(font.clone(), ui.visuals().text_color()));
     }
     let gap = if job.is_empty() { 0.0 } else { 10.0 };
     job.append(words.of(&st.notes, e), gap, TextFormat::simple(font, pal.muted));
@@ -954,6 +967,7 @@ mod tests {
         assert_eq!(snippet_of(text, "Meeting notes", true), "Monday sync. Ship the redesign. Follow up");
         assert_eq!(snippet_of("", "Empty", true), "");
         assert_eq!(snippet_of("Plan:\n\n![Board|208](<x.assets/a b.png>)\n\nSee ![x](y.png) it", "x", true), "Plan: See it");
+        assert_eq!(snippet_of("See [[week_1_intro|Week 1 Intro]] and _the_ [[Math/a_b#Top]], my_file", "x", true), "See Week 1 Intro and the a_b \u{203a} Top, my_file");
         assert_eq!(snippet_of("# Title only\n", "Title only", true), "");
         // Code as it is written, without the marks around it.
         let code = "Try this:\n```python\n__x__ = [1]\n```\n> ```\n> y\n> ```\nDone\n";

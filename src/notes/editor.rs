@@ -1352,7 +1352,8 @@ fn is_calendar_file(path: &Path) -> bool {
 /// Write the link destination picked from the suggestions.
 fn insert_pick(ctx: &egui::Context, id: Id, note: &mut OpenNote, ed: &mut EditorState, pick: suggest::Pick, output: &mut EditorOutput) -> usize {
     checkpoint(ctx, id, &note.text, &ed.selection);
-    let caret = suggest::insert_link(&mut note.text, pick.start, ed.selection.end.max(pick.start), &pick.insert);
+    let cell = crate::notes::images::links::in_cell(&note.text, commands::byte_at(&note.text, pick.start));
+    let caret = suggest::insert_link(&mut note.text, pick.start, ed.selection.end.max(pick.start), &pick.markup(cell));
     ed.selection = caret..caret;
     output.changed = true;
     if pick.create {
@@ -1641,7 +1642,7 @@ pub fn show(
                 // The open suggestions take Up, Down, Enter, Tab and Escape.
                 if let Some(pick) = ed.links.keys(ui) {
                     if let Some(vim) = &mut ed.vim {
-                        vim.picked(&pick.insert);
+                        vim.picked(&pick.markup(false));
                     }
                     scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
                 }
@@ -1708,7 +1709,7 @@ pub fn show(
         // A suggestion clicked last frame (the click took focus from the text).
         if let Some(pick) = ed.links.take_click() {
             if let Some(vim) = &mut ed.vim {
-                vim.picked(&pick.insert);
+                vim.picked(&pick.markup(false));
             }
             scroll_to = Some(insert_pick(ui.ctx(), id, note, ed, pick, &mut output));
             ed.focus_body = true;
@@ -2362,6 +2363,7 @@ mod tests {
                 root: std::env::temp_dir().join("magnetite-editor-tests-no-notes"),
                 note: OpenNote {
                     rel: rel.into(),
+                    title: None,
                     text: text.into(),
                     saved_hash: hash_str(text),
                     last_edit: None,
@@ -3441,6 +3443,32 @@ mod tests {
         index.refresh(&notes, &Default::default(), None);
         h.links = Some((index, notes));
         root
+    }
+
+    #[test]
+    fn a_titled_link_typed_again_in_a_table_keeps_its_cell() {
+        let mut h = Harness::new("a\n\n| b |\n| --- |\n");
+        let root = with_notes(&mut h, "again", &[("Math/week_1.md", "")]);
+        h.settings.vim_mode = true;
+        h.frame(Vec::new(), Modifiers::NONE);
+        if let Some((index, notes)) = &mut h.links {
+            notes.titles.set("Math/week_1.md", "Week 1", false);
+            notes.scan();
+            index.refresh(notes, &Default::default(), None);
+        }
+        jump_to(&mut h.editor, 0);
+        h.frame(Vec::new(), Modifiers::NONE);
+        for t in ["A", " [[week"] {
+            h.frame(vec![Event::Text(t.into())], Modifiers::NONE);
+        }
+        h.key(Modifiers::NONE, Key::Enter);
+        assert!(h.note.text.starts_with("a [[week_1|Week 1]]\n"), "{}", h.note.text);
+        h.key(Modifiers::NONE, Key::Escape);
+        for t in ["j", "j", "0", "l", "l", "."] {
+            h.frame(vec![Event::Text(t.into())], Modifiers::NONE);
+        }
+        assert!(h.note.text.contains("[[week_1\\|Week 1]]"), "{}", h.note.text);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

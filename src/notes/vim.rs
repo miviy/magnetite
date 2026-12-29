@@ -80,6 +80,9 @@ pub(crate) enum Scroll {
 pub(crate) enum Typed {
     Text(String),
     Paste(String),
+    /// A link from the suggestions, whole. In a table the bar before its label
+    /// gets a backslash.
+    Link(String),
     Enter,
     Tab,
     Untab,
@@ -550,17 +553,16 @@ impl Vim {
 
     /// A note was picked from the link suggestions while typing `[[`: what is
     /// typed again is the link, whole.
-    pub(crate) fn picked(&mut self, name: &str) {
+    pub(crate) fn picked(&mut self, link: &str) {
         self.tapped = None;
         let Some(insert) = &mut self.insert else { return };
         let opens = |t: &Typed| matches!(t, Typed::Text(t) if t.contains("[["));
         let Some(from) = insert.typed.iter().rposition(opens) else { return };
         insert.typed.truncate(from + 1);
         if let Some(Typed::Text(t)) = insert.typed.last_mut() {
-            t.truncate(t.rfind("[[").map_or(t.len(), |i| i + 2));
-            t.push_str(name);
-            t.push_str("]]");
+            t.truncate(t.rfind("[[").unwrap_or(t.len()));
         }
+        insert.typed.push(Typed::Link(format!("[[{link}]]")));
     }
 
     /// Whether `c`, typed now, is the second letter of the pair that leaves
@@ -1664,7 +1666,7 @@ impl Vim {
                     self.cursor = s.type_in(self.cursor, &[Typed::Text(repeated(text, again, ""))]);
                 }
             } else {
-                let long: usize = typed.iter().map(|t| if let Typed::Text(t) | Typed::Paste(t) = t { t.len() } else { 1 }).sum();
+                let long: usize = typed.iter().map(|t| if let Typed::Text(t) | Typed::Paste(t) | Typed::Link(t) = t { t.len() } else { 1 }).sum();
                 for _ in 0..(times - 1).min(MOST_AGAIN).min(s.room() / long.max(1)) {
                     if let Some(below) = opens {
                         self.cursor = s.open(self.cursor.line, below);

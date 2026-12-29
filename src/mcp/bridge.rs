@@ -41,7 +41,7 @@ use crate::history::log::{History, Versioned};
 use crate::history::tasks::TaskHistory;
 use crate::model::{PictureSource, Settings, TaskStore};
 use crate::notes::store::NoteStore;
-use crate::state::AppState;
+use crate::state::{AppState, NotePlaces};
 use crate::storage::{self, Storage};
 
 /// Where the window says how to reach it, in the data folder.
@@ -917,7 +917,7 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Answer, R
 fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> Outcome {
     // Free time also counts what is planned.
     let reads = if tool == "calendar" && action(args) == "free" { "agenda" } else { tool };
-    if storage::recovery::pending(root, reads) {
+    if storage::recovery::pending(root, reads) || crate::notes::restyle::unfinished(root) {
         return Err("Open Magnetite to finish an interrupted save before using assistants.".into());
     }
     let storage = Storage::new(root.to_path_buf());
@@ -940,6 +940,9 @@ fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> O
     notes.image_folder = crate::notes::images::attach::clean_folder(&settings.image_folder)
         .unwrap_or_else(|| crate::model::DEFAULT_IMAGE_FOLDER.to_owned());
     notes.markdown_in_text = settings.markdown_in_text;
+    notes.naming = settings.file_names;
+    let (titles, titles_problem) = storage.peek_note_titles();
+    notes.titles = titles;
     let mut task_log = (writes && tool == "tasks").then(|| TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path()));
     let mut event_log = (writes && tool == "calendar").then(|| EventHistory::open(storage.event_history_path(), &events, &storage.calendar_path()));
     let (mut plan, plan_problem) = if needs_plan { read_plan(&storage) } else { Default::default() };
@@ -973,8 +976,11 @@ fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> O
         warning = keep_versions(log, &events);
         storage.save_events(&mut events).map_err(|e| format!("Couldn't save the calendar: {e}"))?;
     }
-    if let Some(w) = notes.history_warning.take().or(warning) {
-        if let Ok(text) = outcome.as_mut() {
+    let titles = storage.save_note_titles(&mut notes.titles).err().map(|e| {
+        format!("The change is made, but Magnetite couldn't save the notes' titles ({e}): some may show the names of their files. Don't repeat it.")
+    });
+    if let Ok(text) = outcome.as_mut() {
+        for w in [notes.history_warning.take().or(warning), titles_problem, titles].into_iter().flatten() {
             text.push('\n');
             text.push_str(&w);
         }
@@ -998,7 +1004,7 @@ fn history_on_files(storage: Storage, settings: Settings, tool: &str, args: &Val
     let store = if tool == "tasks" { read_tasks(&storage)? } else { TaskStore::default() };
     let events = if tool == "calendar" { read_events(&storage)? } else { EventStore::default() };
     let log = TaskHistory::open(storage.task_history_path(), &store, &storage.tasks_path());
-    let mut st = AppState::from_parts(storage, settings, store, events, log, Default::default(), Default::default());
+    let mut st = AppState::from_parts(storage, settings, store, events, log, Default::default());
     if tool == "tasks" && writes && super::archive::handles(args) {
         // An archived task takes its days in the plan along.
         let (plan, problem) = read_plan(&st.storage);
@@ -1037,8 +1043,9 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     // Read as it is: an unreadable one is left for the window to set aside.
     let (note_order, order_err) = storage.peek_note_order();
     let (note_marks, marks_err) = storage.peek_note_marks();
-    let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, note_order, note_marks);
-    let mut said: Vec<String> = order_err.into_iter().chain(marks_err).collect();
+    let (note_titles, titles_err) = storage.peek_note_titles();
+    let mut st = AppState::from_parts(storage, settings, store, EventStore::default(), history, NotePlaces { order: note_order, marks: note_marks, titles: note_titles });
+    let mut said: Vec<String> = order_err.into_iter().chain(marks_err).chain(titles_err).collect();
     if action(args) == "organize" && !said.is_empty() {
         // Saving would replace the file that can't be read.
         return Err(format!("{}\nNothing was changed.", said.join("\n")));
@@ -1062,6 +1069,9 @@ fn manage_on_files(storage: Storage, settings: Settings, args: &Value) -> Outcom
     }
     if let Err(e) = st.storage.save_note_marks(&mut st.notes.marks) {
         said.push(format!("The change is made, but Magnetite couldn't save which are pinned and starred ({e})."));
+    }
+    if let Err(e) = st.storage.save_note_titles(&mut st.notes.titles) {
+        said.push(format!("The change is made, but Magnetite couldn't save the notes' titles ({e}): some may show the names of their files."));
     }
     let text = match outcome.as_mut() {
         Ok(text) | Err(text) => text,
@@ -1495,6 +1505,32 @@ mod tests {
         let disk: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert!(disk["mcp"].get("enabled").is_none());
         assert_eq!(read_settings(&storage).unwrap().mcp, settings.mcp);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_title_is_kept_without_the_window() {
+        use crate::notes::names::{FileNames, Letters, Spaces};
+        let root = tmpdir("titles");
+        let storage = Storage::new(root.clone());
+        let file_names = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, ..Default::default() };
+        storage.save_settings(&Settings { mcp: access::everything(), file_names, ..Default::default() }).unwrap();
+        run_on_files(&root, "notes", &json!({"action": "create", "path": "Week 1: Intro", "text": "x"})).unwrap();
+        assert_eq!(storage.peek_note_titles().0.title("week_1_intro.md"), "Week 1: Intro");
+        // A folder on the way gets its name in the style too.
+        run_on_files(&root, "notes", &json!({"action": "organize", "path": "New Folder/Sub Folder/"})).unwrap();
+        assert!(storage.notes_root().join("new_folder/sub_folder").is_dir());
+        assert_eq!(storage.peek_note_titles().0.folder_path("new_folder/sub_folder"), "New Folder/Sub Folder");
+        // Renamed on the way, as another has its title where it goes.
+        for path in ["My Plan", "Work/My Plan"] {
+            run_on_files(&root, "notes", &json!({"action": "create", "path": path, "text": "x"})).unwrap();
+        }
+        assert!(run_on_files(&root, "notes", &json!({"action": "move", "path": "my_plan", "to": "work/"})).is_err());
+        run_on_files(&root, "notes", &json!({"action": "move", "path": "my_plan.md", "to": "work/Other Plan"})).unwrap();
+        assert!(storage.notes_root().join("work/other_plan.md").is_file() && storage.notes_root().join("work/my_plan.md").is_file());
+        fs::write(storage.note_titles_path(), "{").unwrap();
+        let said = run_on_files(&root, "notes", &json!({"action": "create", "path": "Plain", "text": "x"})).unwrap();
+        assert!(said.contains("the titles of your notes"), "{said}");
         fs::remove_dir_all(root).unwrap();
     }
 

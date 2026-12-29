@@ -1098,7 +1098,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
                 st.notes.notes().map(|e| (e.rel.as_str(), e.label(), e.modified)).collect();
             recent.sort_by_key(|r| std::cmp::Reverse(r.2));
             for (rel, name, _) in recent.into_iter().take(limit) {
-                v.push(note_item(rel, &name));
+                v.push(note_item(st, rel, &name));
             }
         } else {
             let q = crate::notes::store::display_name(&q);
@@ -1124,7 +1124,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
             }
             found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.chars().count().cmp(&b.2.chars().count())));
             for (score, rel, name, on_name) in found.into_iter().take(limit) {
-                let mut it = note_item(rel, &name);
+                let mut it = note_item(st, rel, &name);
                 it.score = score;
                 if on_name {
                     it.hl = fuzzy_indices(&q, &name).map(|(_, p)| p).unwrap_or_default();
@@ -1142,7 +1142,7 @@ fn build_items(st: &AppState, query: &str, hits: &[(String, usize, String)], hit
             let label = if snippet.is_empty() { "(empty line)".to_string() } else { snippet.clone() };
             let mut it = Item::new(Group::NoteText, Target::NoteLine(rel.clone(), *line), label, Icon::Glyph("\u{1f50e}"));
             it.hl = substring_positions(&it.label, text);
-            it.detail = format!("{}, line {line}", note_name(rel));
+            it.detail = format!("{}, line {line}", st.notes.label(rel));
             out.push(it);
         }
     }
@@ -1208,16 +1208,10 @@ fn fill_place_detail(st: &AppState, it: &mut Item) {
     }
 }
 
-/// Display name of a note from its relative path ("CS 101/Intro.md" → "Intro",
-/// "List.txt" → "List.txt").
-fn note_name(rel: &str) -> &str {
-    crate::notes::format::label(rel)
-}
-
-fn note_item(rel: &str, name: &str) -> Item {
+fn note_item(st: &AppState, rel: &str, name: &str) -> Item {
     let mut it = Item::new(Group::Notes, Target::Note(rel.to_string()), name, Icon::Glyph("\u{1f4dd}"));
     let parent = rel.rfind('/').map(|i| &rel[..i]).unwrap_or("");
-    it.detail = if parent.is_empty() { "Notes".to_string() } else { parent.replace('/', " / ") };
+    it.detail = if parent.is_empty() { "Notes".to_string() } else { st.notes.titles.folder_path(parent).replace('/', " / ") };
     it
 }
 
@@ -2058,13 +2052,6 @@ mod tests {
         let mut job = LayoutJob::default();
         append_highlighted(&mut job, "", &[0], &base, &strong);
         assert!(job.text.is_empty());
-    }
-
-    #[test]
-    fn note_names_from_paths() {
-        assert_eq!(note_name("CS 101/Lectures/Intro.md"), "Intro");
-        assert_eq!(note_name("Top.md"), "Top");
-        assert_eq!(note_name("noext"), "noext");
     }
 
     #[test]

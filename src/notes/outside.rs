@@ -607,7 +607,7 @@ impl OutsideDoc {
         let folder = shown_folder(&path, home().as_deref());
         let pristine = locked.is_some().then(|| text.clone());
         Self {
-            note: OpenNote { rel, saved_hash: hash_str(&text), text, last_edit: None, disk_mtime: meta.modified().ok(), checkpoint: None },
+            note: OpenNote { rel, title: None, saved_hash: hash_str(&text), text, last_edit: None, disk_mtime: meta.modified().ok(), checkpoint: None },
             path,
             dir,
             name,

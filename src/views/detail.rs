@@ -994,7 +994,7 @@ fn note_link(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut DetailStat
     if let Some(rel) = t.note.clone() {
         ui.horizontal_wrapped(|ui| {
             let exists = st.notes.entries.iter().any(|e| !e.is_dir && e.rel == rel);
-            let mut text = RichText::new(note_display_name(&rel));
+            let mut text = RichText::new(st.notes.label(&rel));
             if !exists {
                 text = text.strikethrough().color(env.pal.muted);
             }
@@ -1039,7 +1039,7 @@ fn link_note_menu(ui: &mut egui::Ui, st: &AppState, t: &mut Task, ds: &mut Detai
         let mut more = 0usize;
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             for e in st.notes.notes() {
-                if !contains_ci(&e.rel, &needle) {
+                if !contains_ci(&e.rel, &needle) && !contains_ci(&e.name, &needle) {
                     continue;
                 }
                 if shown >= NOTE_MATCHES {
@@ -1336,7 +1336,7 @@ fn create_linked_note(st: &mut AppState, id: Id) {
     };
     match st.notes.create_note(&parent, &name, crate::notes::format::Format::Markdown, &content) {
         Ok(rel) => {
-            let shown = crate::notes::format::label(&rel).to_string();
+            let shown = st.notes.label(&rel).into_owned();
             if let Some(t) = st.store.task_mut(id) {
                 t.note = Some(rel);
             }
@@ -1402,11 +1402,6 @@ fn note_template(t: &Task, today: NaiveDate) -> String {
     }
     s.push_str("## Notes\n\n");
     s
-}
-
-/// How a note path is named: `CS 101/Intro.md` -> `Intro`, `List.txt` -> `List.txt`.
-fn note_display_name(rel: &str) -> &str {
-    crate::notes::format::label(rel)
 }
 
 /// Folder part of a note path ("" at the root).
@@ -1932,9 +1927,6 @@ mod tests {
 
     #[test]
     fn note_paths_and_template() {
-        assert_eq!(note_display_name("CS 101/Lectures/Intro.md"), "Intro");
-        assert_eq!(note_display_name("Top.md"), "Top");
-        assert_eq!(note_display_name("odd"), "odd");
         assert_eq!(parent_dir("CS 101/Lectures/Intro.md"), "CS 101/Lectures");
         assert_eq!(parent_dir("Top.md"), "");
 

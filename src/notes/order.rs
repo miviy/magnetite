@@ -239,6 +239,31 @@ impl NoteOrder {
         self.move_kinds(&old_key, &new_key);
     }
 
+    /// Drop what is kept for every path that `gone` says is no item's.
+    pub(crate) fn drop_items(&mut self, gone: impl Fn(&str) -> bool) {
+        let size = |o: &Self| o.kinds.len() + o.folders.values().map(|names| names.len() + 1).sum::<usize>();
+        let before = size(self);
+        self.folders.retain(|dir, _| dir.is_empty() || !gone(dir));
+        self.kinds.retain(|dir, _| !gone(dir));
+        for (dir, names) in &mut self.folders {
+            names.retain(|n| if dir.is_empty() { !gone(n) } else { !gone(&format!("{dir}/{n}")) });
+        }
+        self.dirty |= size(self) != before;
+    }
+
+    /// Every path becomes what `to` says it is now.
+    pub(crate) fn remap(&mut self, to: impl Fn(&str) -> String) {
+        let name = |dir: &str, name: String| {
+            let path = to(&if dir.is_empty() { name } else { format!("{dir}/{name}") });
+            path_key(name_of(&path)).into_owned()
+        };
+        let key = |dir: &str| path_key(&to(dir)).into_owned();
+        let folders = std::mem::take(&mut self.folders).into_iter();
+        self.folders = folders.map(|(dir, names)| (key(&dir), names.into_iter().map(|n| name(&dir, n)).collect())).collect();
+        self.kinds = std::mem::take(&mut self.kinds).into_iter().map(|(dir, kind)| (key(&dir), kind)).collect();
+        self.dirty = true;
+    }
+
     /// Forget the orders and kinds of the folders that `gone` says no longer exist
     /// (never the top level's).
     pub fn forget(&mut self, gone: impl Fn(&str) -> bool) {

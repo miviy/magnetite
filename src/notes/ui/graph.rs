@@ -290,7 +290,7 @@ fn docs(entries: &[NoteEntry]) -> impl Iterator<Item = Doc<'_>> {
     entries
         .iter()
         .filter(|e| !e.is_dir && e.format.is_some())
-        .map(|e| Doc { rel: &e.rel, note: e.format == Some(Format::Markdown), in_notebook: !e.notebook().is_empty() })
+        .map(|e| Doc { rel: &e.rel, label: e.label(), note: e.format == Some(Format::Markdown), in_notebook: !e.notebook().is_empty() })
 }
 
 /// Show `graph`, keeping every note that was already placed where it was
@@ -387,7 +387,7 @@ fn choices(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
     let f = &mut view.filter;
     let mut options: Vec<(Kind, &str, String)> = Vec::with_capacity(3);
     if let Some(focus) = f.focus.as_deref() {
-        options.push((Kind::Nearby, "Nearby", format!("\u{201c}{}\u{201d} and the notes linked to it", display_name(focus))));
+        options.push((Kind::Nearby, "Nearby", format!("\u{201c}{}\u{201d} and the notes linked to it", st.notes.titles.label(focus))));
     }
     if has_notebooks {
         options.push((Kind::Notebook, "Notebook", "Every note in one notebook or folder".to_owned()));
@@ -411,7 +411,7 @@ fn choices(ui: &mut egui::Ui, st: &mut AppState, pal: &Palette) {
             });
         }
         Kind::Notebook => {
-            let name = if f.notebook.is_empty() { "Outside notebooks".to_owned() } else { crate::notes::store::display_name(&f.notebook).into_owned() };
+            let name = if f.notebook.is_empty() { "Outside notebooks".to_owned() } else { crate::notes::store::display_name(&st.notes.titles.folder_path(&f.notebook)).into_owned() };
             let r = icons::menu_button(ui, name, "Which notebook or folder to show");
             let outside = st.notes.notes().any(|e| e.notebook().is_empty());
             egui::Popup::menu(&r).show(|ui| {
@@ -551,7 +551,7 @@ fn refresh_matches(st: &mut AppState) {
             .collect();
         found.sort_unstable();
         view.matches.extend(found.into_iter().map(|m| m.3));
-        if view.matches.is_empty() && docs(&st.notes.entries).any(|d| fold(crate::notes::format::label(d.rel)).contains(&q)) {
+        if view.matches.is_empty() && docs(&st.notes.entries).any(|d| fold(&d.label).contains(&q)) {
             // All notes would show it, unless what Show leaves out hides it.
             let all = Filter { kind: Kind::All, ..view.filter.clone() };
             let graph = Graph::build(docs(&st.notes.entries), nui.links.note_edges(), &all);

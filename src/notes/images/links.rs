@@ -476,7 +476,12 @@ pub struct Move<'a> {
 /// files after a move. Absolute paths and URLs never change, and a link that
 /// still reads the same is left exactly as written.
 pub fn rewrite(text: &str, mv: &Move<'_>) -> Vec<Edit> {
-    markdown::images(text).iter().filter_map(|r| rewrite_one(text, r, mv, false)).collect()
+    rewrite_as(text, mv.from, mv.to, &|path| moved(mv.moved, path))
+}
+
+/// [`rewrite`], with each path that moved given by `moved`.
+pub fn rewrite_as(text: &str, from: &str, to: &str, moved: &dyn Fn(&str) -> Option<String>) -> Vec<Edit> {
+    markdown::images(text).iter().filter_map(|r| rewrite_one(text, r, (from, to), moved, false)).collect()
 }
 
 /// The edits that keep the relative image links of the note at `note`,
@@ -484,31 +489,31 @@ pub fn rewrite(text: &str, mv: &Move<'_>) -> Vec<Edit> {
 /// paths to new ones; a folder takes its contents along). Every other link
 /// is left exactly as written.
 pub fn follow_files(text: &str, note: &str, moved: &[(String, String)]) -> Vec<Edit> {
-    let mv = Move { from: note, to: note, moved };
-    markdown::images(text).iter().filter_map(|r| rewrite_one(text, r, &mv, true)).collect()
+    markdown::images(text).iter().filter_map(|r| rewrite_one(text, r, (note, note), &|path| self::moved(moved, path), true)).collect()
+}
+
+fn moved(moves: &[(String, String)], path: &str) -> Option<String> {
+    moves.iter().find_map(|(old, new)| crate::notes::ui::rewrite_rel(old, new, path))
 }
 
 /// The edit for one image link, if it needs one. With `only_moved`, only a
 /// link to a file that moved changes.
-fn rewrite_one(text: &str, r: &ImageRef, mv: &Move<'_>, only_moved: bool) -> Option<Edit> {
+fn rewrite_one(text: &str, r: &ImageRef, (from, to): (&str, &str), moved: &dyn Fn(&str) -> Option<String>, only_moved: bool) -> Option<Edit> {
     let raw = &text[r.dest.clone()];
     let dest = parse_destination(raw)?;
     let Target::Relative(rel) = &dest.target else { return None };
-    let mut target = resolve(mv.from, rel);
+    let mut target = resolve(from, rel);
     let mut file_moved = false;
     if let Some(path) = target.rel() {
-        for (old, new) in mv.moved {
-            if let Some(moved) = crate::notes::ui::rewrite_rel(old, new, &path) {
-                file_moved = moved != path;
-                target.parts = moved.split('/').map(str::to_owned).collect();
-                break;
-            }
+        if let Some(moved) = moved(&path) {
+            file_moved = moved != path;
+            target.parts = moved.split('/').map(str::to_owned).collect();
         }
     }
     if only_moved && !file_moved {
         return None;
     }
-    let new_rel = relative(mv.to, &target);
+    let new_rel = relative(to, &target);
     if new_rel.strip_prefix("./").unwrap_or(&new_rel) == rel || new_rel.is_empty() {
         return None;
     }

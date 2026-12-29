@@ -594,7 +594,7 @@ fn read_icon<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error>
 }
 
 /// [`read_known`], with the default in its place.
-fn read_or_default<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
+pub(crate) fn read_or_default<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     Ok(read_known(d)?.unwrap_or_default())
 }
 
@@ -1377,6 +1377,9 @@ pub struct Settings {
     pub image_storage: ImageStorage,
     /// The shared image folder, relative to the notes folder (`ImageStorage::SharedFolder`).
     pub image_folder: String,
+    /// How the files of notes and folders are named.
+    #[serde(deserialize_with = "read_or_default")]
+    pub file_names: crate::notes::names::FileNames,
     /// How images show in notes.
     pub image_display: ImageDisplay,
     /// Widest an image is shown, as a share of the text column (percent).
@@ -1963,6 +1966,7 @@ impl Default for Settings {
             toolbar_version: crate::customize::TOOLBAR_VERSION,
             image_storage: ImageStorage::NoteFolder,
             image_folder: DEFAULT_IMAGE_FOLDER.to_owned(),
+            file_names: Default::default(),
             image_display: ImageDisplay::Inline,
             image_width: 100,
             image_max_height: 480.0,

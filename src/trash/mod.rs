@@ -130,7 +130,7 @@ impl Item {
         }
     }
 
-    fn tasks_mut(&mut self) -> &mut [Task] {
+    pub(crate) fn tasks_mut(&mut self) -> &mut [Task] {
         match self {
             Item::Task { task, .. } => std::slice::from_mut(task),
             Item::List { tasks, .. } => tasks,
@@ -705,7 +705,7 @@ pub(crate) fn expire(st: &mut AppState) {
     // Never act on a limit still being set, or while the user is looking at
     // the trash or about to change folders.
     let busy = st.show_settings || st.settings_dirty || st.trash.open || st.confirm.is_some()
-        || st.welcome.is_some() || st.folder_dialog.is_some() || st.folder_request.is_some();
+        || st.welcome.is_some() || st.folder_dialog.is_some() || st.folder_request.is_some() || st.rename_request.is_some();
     if busy {
         return;
     }

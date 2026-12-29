@@ -243,6 +243,15 @@ impl NoteMarks {
         }
     }
 
+    /// Every path becomes what `to` says it is now.
+    pub(crate) fn remap(&mut self, to: impl Fn(&str) -> String) {
+        let to = |p: &str| path_key(&to(p)).into_owned();
+        self.pinned = self.pinned.iter().map(|p| to(p)).collect();
+        self.starred.iter_mut().for_each(|p| *p = to(p));
+        self.own = std::mem::take(&mut self.own).into_iter().map(|(p, own)| (to(&p), own)).collect();
+        self.dirty = true;
+    }
+
     fn len(&self) -> usize {
         self.pinned.len() + self.starred.len() + self.own.len()
     }

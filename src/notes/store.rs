@@ -33,6 +33,7 @@ use chrono::{DateTime, Datelike, Local};
 
 use super::format::{self, split_ext, Format};
 use super::images::links::assets_owner;
+use super::names::{clean_title, FileNames, NoteTitles};
 use super::order::FolderKind;
 use crate::model::At;
 use crate::storage::{atomic_create, ensure_dir, recovery, rename_no_replace};
@@ -110,7 +111,8 @@ fn last_change(path: PathBuf, meta: &fs::Metadata) -> io::Result<SystemTime> {
 pub struct NoteEntry {
     /// Path relative to the notes root, `/`-separated, e.g. `CS 101/Lectures/Intro.md`.
     pub rel: String,
-    /// Display name (file name without its extension for notes, folder name for directories).
+    /// Its title: the one typed for it (see `names`), else the file name
+    /// without its extension (the folder's name, for a folder).
     pub name: String,
     pub is_dir: bool,
     /// 0 = at the top level.
@@ -129,6 +131,11 @@ impl NoteEntry {
     /// A notebook, not a plain folder (or a document).
     pub fn is_notebook(&self) -> bool {
         self.is_dir && self.notebook_len == self.rel.len()
+    }
+
+    /// The name on disk, without a document's extension.
+    pub fn stem(&self) -> &str {
+        if self.is_dir { self.rel.rsplit('/').next().unwrap_or(&self.rel) } else { format::stem(&self.rel) }
     }
 
     /// The path of the nearest notebook it is in (its own, for a notebook),
@@ -217,8 +224,12 @@ pub struct NoteStore {
     /// Which notes are pinned (`scan` puts them first in their folder) and
     /// starred. Change them with [`Self::set_pinned`] and its kin.
     pub marks: super::marks::NoteMarks,
+    /// The titles of notes and folders whose files are named differently.
+    pub titles: NoteTitles,
+    /// How files are named (Settings).
+    pub naming: FileNames,
     /// A note or folder got another path since this was last cleared. The
-    /// app then saves `order` and `marks` without waiting: a crash would
+    /// app then saves `order`, `marks` and `titles` without waiting: a crash would
     /// leave what they keep for it at a path that is gone.
     pub moved: bool,
     /// Where the starred notes are in `entries`, in the user's order.
@@ -229,6 +240,8 @@ pub struct NoteStore {
 #[derive(Debug)]
 pub struct OpenNote {
     pub rel: String,
+    /// Its title, when the file is named differently (see `names`).
+    pub title: Option<String>,
     pub text: String,
     /// Hash of the text as last saved/loaded (detects real changes).
     pub saved_hash: u64,
@@ -245,9 +258,9 @@ impl OpenNote {
     pub fn is_dirty(&self) -> bool {
         hash_str(&self.text) != self.saved_hash
     }
-    /// The file name without its extension.
+    /// Its title: the file name without its extension, unless it has another.
     pub fn title(&self) -> &str {
-        format::stem(&self.rel)
+        self.title.as_deref().unwrap_or_else(|| format::stem(&self.rel))
     }
     /// The format its extension names.
     pub fn format(&self) -> Format {
@@ -316,6 +329,8 @@ impl NoteStore {
             image_moves: Vec::new(),
             order: Default::default(),
             marks: Default::default(),
+            titles: Default::default(),
+            naming: Default::default(),
             moved: false,
             starred: Vec::new(),
         }
@@ -364,7 +379,7 @@ impl NoteStore {
     pub fn scan(&mut self) {
         let mut out = Vec::new();
         let _ = ensure_dir(&self.root);
-        let look = Look { image_folder: &self.image_folder, order: &self.order, marks: &self.marks };
+        let look = Look { image_folder: &self.image_folder, order: &self.order, marks: &self.marks, titles: &self.titles };
         scan_dir(&self.root, "", 0, 0, &look, &mut out);
         self.entries = out;
         self.last_scan = Some(Instant::now());
@@ -452,7 +467,7 @@ impl NoteStore {
         let dir = parent_rel(rel);
         let key = |name: &str| super::path_key(name).into_owned();
         let Ok(path) = self.abs(dir) else { return false };
-        let look = Look { image_folder: &self.image_folder, order: &self.order, marks: &self.marks };
+        let look = Look { image_folder: &self.image_folder, order: &self.order, marks: &self.marks, titles: &self.titles };
         let saved: Vec<String> = list_dir(&path, dir, &look).iter().map(|c| key(c.name())).collect();
         let pinned = |name: &str| self.marks.is_pinned(&join(dir, name));
         let name = key(rel.rsplit('/').next().unwrap_or(rel));
@@ -497,7 +512,8 @@ impl NoteStore {
     /// Create a notebook or a plain folder, as the user chose (`None`: a
     /// notebook unless it is inside one). Returns its rel path.
     pub fn create_folder(&mut self, parent: &str, name: &str, kind: Option<FolderKind>) -> io::Result<String> {
-        let name = sanitize_component(name).ok_or_else(|| io::Error::other("Please enter a name"))?;
+        let title = clean_title(name).ok_or_else(|| io::Error::other("Please enter a name"))?;
+        let (title, name) = self.free_name(parent, title, None);
         self.check_folder_name(parent, &name)?;
         if parent_depth(parent) >= MAX_DEPTH {
             return Err(io::Error::other("Folders are nested too deeply"));
@@ -511,8 +527,90 @@ impl NoteStore {
         if let Some(kind) = kind {
             self.order.set_kind(&rel, kind);
         }
+        self.titles.forget(&rel);
+        self.keep_title(&rel, &title, &name, true);
         self.scan();
         Ok(rel)
+    }
+
+    /// The title of a new note (with extension `ext`) or folder in `parent`,
+    /// and the name for its file. Two that show together never have the same
+    /// title: a number is added.
+    fn free_name(&self, parent: &str, title: String, ext: Option<&str>) -> (String, String) {
+        let folder = ext.is_none();
+        let naming = self.naming.for_ext(ext);
+        let name = |title: &str| naming.name(title, folder).unwrap_or_else(|| title.to_owned());
+        let first = name(&title);
+        // Named as typed, a file already there says that the name is taken.
+        if (first == title && self.titles.is_empty()) || !self.title_taken(parent, &title, ext, None) {
+            return (title, first);
+        }
+        let free = (2..=10_000).map(|i| format!("{title} {i}")).find(|t| !self.title_taken(parent, t, ext, None)).unwrap_or(title);
+        let file = name(&free);
+        (free, file)
+    }
+
+    /// Whether another note with extension `ext` (`None`: another folder)
+    /// in `parent` than the one at `except` has this title.
+    pub(super) fn title_taken(&self, parent: &str, title: &str, ext: Option<&str>, except: Option<&str>) -> bool {
+        let same_kind = |e: &NoteEntry| match ext {
+            None => e.is_dir,
+            Some(ext) => !e.is_dir && format::ext_of(&e.rel).is_some_and(|x| x.eq_ignore_ascii_case(ext)),
+        };
+        self.entries.iter().any(|e| same_kind(e) && parent_rel(&e.rel) == parent && Some(e.rel.as_str()) != except && super::link_name_eq(&e.name, title))
+    }
+
+    /// [`Self::title_taken`], when files aren't all named as typed. If they
+    /// are, the names of the files say it.
+    pub(crate) fn title_in_use(&self, parent: &str, title: &str, ext: Option<&str>, except: Option<&str>) -> bool {
+        !self.titles.is_empty() && self.title_taken(parent, title, ext, except)
+    }
+
+    /// Keep `title` for the item made at `rel`, whose file was to be named
+    /// `name`. One named just as typed is called what its file is, with the
+    /// number it may have got.
+    fn keep_title(&mut self, rel: &str, title: &str, name: &str, folder: bool) {
+        if name != title {
+            self.titles.set(rel, title, folder);
+        }
+    }
+
+    /// The title of the note at `rel` (see [`NoteTitles::title`]).
+    pub fn title<'a>(&'a self, rel: &'a str) -> &'a str {
+        self.titles.title(rel)
+    }
+
+    /// What lists show for the item at `rel` (see [`NoteTitles::label`]).
+    pub fn label<'a>(&'a self, rel: &'a str) -> std::borrow::Cow<'a, str> {
+        self.titles.label(rel)
+    }
+
+    /// The folder `dir` with every part that isn't there by that name, but
+    /// is the title of a folder, given that folder's name: where something
+    /// kept from before its folders were renamed goes back to. For a folder
+    /// named in a style, the names of other styles count too.
+    pub(crate) fn folder_now(&self, dir: &str) -> String {
+        let mut at = String::new();
+        for part in dir.split('/').filter(|p| !p.is_empty()) {
+            let as_is = join(&at, part);
+            if self.exists(&as_is) {
+                // Spelled as it is on a drive that ignores capitals.
+                let is = |e: &&NoteEntry| e.is_dir && super::link_name_eq(&e.rel, &as_is);
+                let mut found = self.entries.iter().filter(is);
+                at = match (found.next(), found.next()) {
+                    (Some(e), None) => e.rel.clone(),
+                    _ => as_is,
+                };
+                continue;
+            }
+            let here = || self.entries.iter().filter(|e| e.is_dir && parent_rel(&e.rel) == at);
+            let once = || {
+                let mut found = here().filter(|e| self.titles.get(&e.rel).is_some() && super::names::FileNames::folder_was(&e.name, part));
+                found.next().filter(|_| found.next().is_none())
+            };
+            at = here().find(|e| super::link_name_eq(&e.name, part)).or_else(once).map_or(as_is, |e| e.rel.clone());
+        }
+        at
     }
 
     /// Show the folder at `rel` as `kind`. Folders in it that the user chose
@@ -543,7 +641,7 @@ impl NoteStore {
 
     /// Refuse to give the folder at `rel` a path that would make those of
     /// the notes in it too long for the system to open.
-    fn check_length(&self, rel: &str, new_rel: &str) -> io::Result<()> {
+    pub(super) fn check_length(&self, rel: &str, new_rel: &str) -> io::Result<()> {
         if new_rel.len() <= rel.len() {
             return Ok(());
         }
@@ -567,20 +665,23 @@ impl NoteStore {
         if Format::from_ext(ext).is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("\u{201c}.{ext}\u{201d} files aren't documents")));
         }
-        let name = sanitize_component(title).unwrap_or_else(|| "Untitled".to_string());
+        let title = clean_title(title).unwrap_or_else(|| "Untitled".to_string());
         let root = self.root.clone();
-        self.create_unique(parent, &name, Some(ext), |path| recovery::note(&root, path, content.as_bytes(), None))
+        self.create_unique(parent, title, ext, |path| recovery::note(&root, path, content.as_bytes(), None))
     }
 
     fn create_unique(
-        &mut self, parent: &str, name: &str, ext: Option<&str>, create: impl FnMut(&Path) -> io::Result<()>,
+        &mut self, parent: &str, title: String, ext: &str, create: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<String> {
         if parent_depth(parent) >= MAX_DEPTH {
             return Err(io::Error::other("Folders are nested too deeply"));
         }
-        let rel = self.place_unique(parent, name, ext, create)?;
+        let (title, name) = self.free_name(parent, title, Some(ext));
+        let rel = self.place_unique(parent, &name, Some(ext), create)?;
         // Another item had this path once: its marks aren't the new one's.
         self.marks.forget(&rel);
+        self.titles.forget(&rel);
+        self.keep_title(&rel, &title, &name, false);
         self.scan();
         Ok(rel)
     }
@@ -613,8 +714,9 @@ impl NoteStore {
         ensure_dir(&self.abs(parent)?)?;
         let room = (255 - " 10000".len()).saturating_sub(ext.map_or(0, |e| e.len() + 1));
         let short = truncate_bytes(name, room);
+        let gap = if self.naming.for_ext(ext).formats(ext.is_none()) { self.naming.spaces.text() } else { " " };
         for i in 1..=10_000 {
-            let mut file = if i == 1 { name.to_owned() } else { format!("{short} {i}") };
+            let mut file = if i == 1 { name.to_owned() } else { format!("{short}{gap}{i}") };
             if let Some(ext) = ext {
                 file.push('.');
                 file.push_str(ext);
@@ -654,7 +756,7 @@ impl NoteStore {
     pub fn open(&self, rel: &str) -> io::Result<OpenNote> {
         let path = self.abs(rel)?;
         let len = fs::metadata(&path)?.len();
-        let name = format::label(rel);
+        let name = self.label(rel);
         if len > MAX_EDIT_BYTES {
             let mb = len as f64 / (1024.0 * 1024.0);
             let msg = format!("\u{201c}{name}\u{201d} is too large to edit here ({mb:.1} MB). Open it in another app from its menu.");
@@ -672,6 +774,7 @@ impl NoteStore {
         };
         Ok(OpenNote {
             rel: rel.to_string(),
+            title: self.titles.get(rel).map(str::to_owned),
             saved_hash: hash_str(&text),
             text,
             last_edit: None,
@@ -765,7 +868,7 @@ impl NoteStore {
     /// After a note moved from `from` to `to`, take its history along.
     fn follow_history(&mut self, from: &str, to: &str) {
         if let Err(e) = self.move_history(from, to) {
-            let name = to.rsplit('/').next().unwrap_or(to);
+            let name = self.title(to);
             self.history_warning = Some(format!("Could not move the version history of \u{201c}{name}\u{201d}: {e}"));
         }
     }
@@ -798,8 +901,9 @@ impl NoteStore {
         Err(io::Error::other("Could not find a free name"))
     }
 
-    /// Rename a note or folder in place. `new_name` is a display name: a
-    /// document keeps its extension. Returns the new rel path.
+    /// Rename a note or folder in place. `new_name` is its new title, which
+    /// its file is named after: a document keeps its extension. Returns the
+    /// new rel path, the same one when only the title changed.
     pub fn rename(&mut self, rel: &str, new_name: &str) -> io::Result<String> {
         self.rename_with_ext(rel, new_name, None)
     }
@@ -812,31 +916,51 @@ impl NoteStore {
         let parent = parent_rel(rel);
         let file = format!("{stem}.{}", format.ext());
         let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
-        self.rename_to(rel, &new_rel)
+        let title = self.titles.get(rel).map(str::to_owned);
+        self.rename_to(rel, &new_rel, title.as_deref())
     }
 
     /// Rename in place; a file gets extension `ext`, or keeps its own.
     pub fn rename_with_ext(&mut self, rel: &str, new_name: &str, ext: Option<&str>) -> io::Result<String> {
         let src = self.abs(rel)?;
         let is_dir = src.is_dir();
-        let name = sanitize_component(new_name).ok_or_else(|| io::Error::other("Please enter a name"))?;
+        let empty = || io::Error::other("Please enter a name");
+        let title = clean_title(new_name).ok_or_else(empty)?;
         let parent = parent_rel(rel);
+        let ext = ext.or_else(|| split_ext(rel).map(|(_, ext)| ext)).filter(|_| !is_dir);
+        let naming = self.naming.for_ext(ext);
+        let name = naming.name(&title, is_dir).ok_or_else(empty)?;
         if is_dir {
             self.check_folder_name(parent, &name)?;
         }
-        let ext = ext.or_else(|| split_ext(rel).map(|(_, ext)| ext));
-        let file = match ext.filter(|_| !is_dir) {
-            Some(ext) => format!("{name}.{ext}"),
-            None => name,
-        };
-        let new_rel = if parent.is_empty() { file } else { format!("{parent}/{file}") };
-        self.rename_to(rel, &new_rel)
+        let target = |name: String| join(parent, &ext.map_or(name.clone(), |ext| format!("{name}.{ext}")));
+        let taken = || io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists");
+        if !(name == title && self.titles.is_empty()) && (is_dir || ext.is_some()) && self.title_taken(parent, &title, ext, Some(rel)) {
+            return Err(taken());
+        }
+        if name == title {
+            return self.rename_to(rel, &target(name), None);
+        }
+        // Only the names of the files are alike: a number tells them apart.
+        for i in 1..=10_000 {
+            match self.rename_to(rel, &target(naming.numbered(&name, i, is_dir)), Some(&title)) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => return result,
+            }
+        }
+        Err(taken())
     }
 
     /// Move the note or folder at `rel` to `new_rel` in the same folder,
-    /// never replacing another item, its history following.
-    fn rename_to(&mut self, rel: &str, new_rel: &str) -> io::Result<String> {
+    /// never replacing another item, its history following. `title`: what it
+    /// is called then, when that isn't what its file is named.
+    fn rename_to(&mut self, rel: &str, new_rel: &str, title: Option<&str>) -> io::Result<String> {
         if new_rel == rel {
+            if self.titles.get(rel) != title {
+                let folder = self.abs(rel)?.is_dir();
+                self.set_title(rel, title, folder);
+                self.scan();
+            }
             return Ok(new_rel.to_owned());
         }
         let src = self.abs(rel)?;
@@ -877,39 +1001,49 @@ impl NoteStore {
         // It keeps its place in the tree, by its new name.
         self.order.follow(rel, new_rel);
         self.marks.follow(rel, new_rel);
-        self.moved = true;
+        self.titles.follow(rel, new_rel);
+        self.set_title(new_rel, title, is_dir);
         self.scan();
         Ok(new_rel.to_owned())
     }
 
-    /// Rename a saved note to its first line, preserving existing files. Add
-    /// a suffix after sanitizing the base so long Unicode names stay distinct.
+    fn set_title(&mut self, rel: &str, title: Option<&str>, folder: bool) {
+        match title {
+            Some(title) => self.titles.set(rel, title, folder),
+            None => {
+                let named = if folder { rel.rsplit('/').next().unwrap_or(rel) } else { format::stem(rel) }.to_owned();
+                self.titles.set(rel, &named, folder);
+            }
+        }
+        self.moved = true;
+    }
+
+    /// Rename a saved note to its first line, preserving existing files:
+    /// `name` as a file name, `title` as it is written. Add a suffix after
+    /// sanitizing the base so long Unicode names stay distinct.
     /// `reserved` marks destination paths that must be treated as taken.
-    pub(super) fn rename_from_line(&mut self, rel: &str, name: &str, reserved: impl Fn(&str) -> bool) -> io::Result<String> {
-        let base = sanitize_component(name).ok_or_else(|| io::Error::other("Empty first line"))?;
+    pub(super) fn rename_from_line(&mut self, rel: &str, name: &str, title: &str, reserved: impl Fn(&str) -> bool) -> io::Result<String> {
+        let title = clean_title(title).ok_or_else(|| io::Error::other("Empty first line"))?;
+        let base = if self.naming.formats(false) { self.naming.name(&title, false) } else { sanitize_component(name) };
+        let base = base.ok_or_else(|| io::Error::other("Empty first line"))?;
         let parent = parent_rel(rel).to_owned();
         let ext = split_ext(rel).map_or(String::new(), |(_, ext)| format!(".{ext}"));
         let target = |name: &str| {
             let file = format!("{name}{ext}");
             if parent.is_empty() { file } else { format!("{parent}/{file}") }
         };
-        if !reserved(&target(&base)) {
-            match self.rename(rel, &base) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                result => return result,
-            }
-        }
-        for i in 2..=10_000 {
-            let suffix = format!(" {i}");
-            let max = 120 - suffix.len();
-            let prefix = &base[..base.floor_char_boundary(base.len().min(max))];
-            let candidate = format!("{}{suffix}", prefix.trim_end());
-            // Check and rename exactly the name the filesystem will get.
-            let candidate = sanitize_component(&candidate).unwrap_or(candidate);
-            if reserved(&target(&candidate)) {
+        let own_ext = split_ext(rel).map(|(_, ext)| ext.to_owned());
+        for i in 1..=10_000 {
+            // Exactly the name the filesystem will get.
+            let candidate = self.naming.numbered(&base, i, false);
+            let titled = (base != title).then(|| if i == 1 { title.clone() } else { format!("{title} {i}") });
+            // Named as typed, a file already there says that the name is taken.
+            let taken = (titled.is_some() || !self.titles.is_empty())
+                && self.title_taken(&parent, titled.as_deref().unwrap_or(&candidate), own_ext.as_deref(), Some(rel));
+            if taken || reserved(&target(&candidate)) {
                 continue;
             }
-            match self.rename(rel, &candidate) {
+            match self.rename_to(rel, &target(&candidate), titled.as_deref()) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => return result,
             }
@@ -999,6 +1133,10 @@ impl NoteStore {
             self.check_folder_name(dest_dir, file)?;
             self.check_length(rel, &new_rel)?;
         }
+        let ext = if is_dir { None } else { format::ext_of(rel) };
+        if self.title_in_use(dest_dir, if is_dir { self.titles.folder_label(rel) } else { self.title(rel) }, ext, None) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "An item with that name already exists there"));
+        }
         let kinds = if is_dir { self.kinds_in(rel) } else { Vec::new() };
         let may_move = |store: &Self, at: &str| {
             chosen.is_none_or(|c| store.identity_of(at) == Some(c.file) && store.folder_identity(dest_dir) == Some(c.folder))
@@ -1030,6 +1168,7 @@ impl NoteStore {
         self.order.follow(rel, &new_rel);
         self.keep_kinds(&new_rel, &kinds);
         self.marks.follow(rel, &new_rel);
+        self.titles.follow(rel, &new_rel);
         self.moved = true;
         self.scan();
         Ok(new_rel)
@@ -1077,6 +1216,7 @@ impl NoteStore {
                         self.order.move_kinds(rel, &trashed);
                     }
                     self.marks.follow(rel, &trashed);
+                    self.titles.follow(rel, &trashed);
                     self.moved = true;
                     self.scan();
                     return Ok(trashed);
@@ -1189,7 +1329,8 @@ impl NoteStore {
         let origin_file = trash_root.join(format!(".{trash_name}.origin"));
         let origin = fs::read_to_string(&origin_file)
             .unwrap_or_else(|_| trash_origin(trash_name).to_owned());
-        let parent = parent_rel(&origin);
+        // Its folder may have got another name since, by a new style.
+        let parent = &self.folder_now(parent_rel(&origin));
         let file = origin.rsplit('/').next().unwrap_or(&origin);
         let is_dir = src.is_dir();
         let (stem, ext) = split_ext(file).filter(|_| !is_dir)
@@ -1202,6 +1343,7 @@ impl NoteStore {
         let rel = self.place_unique(parent, stem, ext, |path| rename_no_replace(&src, path))?;
         let _ = fs::remove_file(origin_file);
         self.marks.follow(&format!("{TRASH_DIR}/{trash_name}"), &rel);
+        self.titles.follow(&format!("{TRASH_DIR}/{trash_name}"), &rel);
         self.moved = true;
         if is_dir {
             self.order.move_kinds(&format!("{TRASH_DIR}/{trash_name}"), &rel);
@@ -1275,6 +1417,7 @@ impl NoteStore {
         }
         let _ = fs::remove_file(trash_root.join(format!(".{name}.origin")));
         self.marks.forget(&format!("{TRASH_DIR}/{name}"));
+        self.titles.forget(&format!("{TRASH_DIR}/{name}"));
         // A deleted note's versions go with it (a folder's went inside it).
         if !meta.is_dir() {
             if let Err(e) = self.clear_history(&format!("{TRASH_DIR}/{name}")) {
@@ -1554,6 +1697,7 @@ struct Look<'a> {
     image_folder: &'a str,
     order: &'a super::order::NoteOrder,
     marks: &'a super::marks::NoteMarks,
+    titles: &'a NoteTitles,
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -1582,8 +1726,14 @@ fn list_dir(dir: &Path, rel_prefix: &str, look: &Look) -> Vec<Child> {
         }
     }
     let key = |s: &String| s.to_lowercase();
-    dirs.sort_by_key(|d| key(&d.0));
-    notes.sort_by_key(|n| key(&n.0));
+    if look.titles.is_empty() {
+        dirs.sort_by_key(|d| key(&d.0));
+        notes.sort_by_key(|n| key(&n.0));
+    } else {
+        let by_title = |name: &str| look.titles.get(&join(rel_prefix, name)).unwrap_or(name).to_lowercase();
+        dirs.sort_by_cached_key(|d| by_title(&d.0));
+        notes.sort_by_cached_key(|n| by_title(&n.0));
+    }
     let stems: HashSet<&str> = notes.iter().filter_map(|n| assets_owner(&n.0)).collect();
     let mut children: Vec<Child> = Vec::with_capacity(dirs.len() + notes.len());
     for (name, mtime) in &dirs {
@@ -1629,7 +1779,7 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, notebook: usize, look: &
                 let notebook = if is_notebook { rel.len() } else { notebook };
                 out.push(NoteEntry {
                     rel: rel.clone(),
-                    name: display_name(&name).into_owned(),
+                    name: look.titles.get(&rel).map_or_else(|| display_name(&name).into_owned(), str::to_owned),
                     is_dir: true,
                     depth,
                     notebook_len: notebook,
@@ -1641,7 +1791,7 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, notebook: usize, look: &
             }
             Child::Doc(name, mtime, format, len) => {
                 let rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
-                let stem = display_name(format::stem(&name)).into_owned();
+                let stem = look.titles.get(&rel).map_or_else(|| display_name(format::stem(&name)).into_owned(), str::to_owned);
                 out.push(NoteEntry { rel, name: stem, is_dir: false, depth, notebook_len: notebook, modified: mtime, format: Some(format), len });
             }
         }
@@ -1813,7 +1963,7 @@ mod tests {
         let root = tmp("creation-collision");
         let mut notes = NoteStore::new(root.clone());
         let first = root.join("Essay.md");
-        let rel = notes.create_unique("", "Essay", Some(Format::Markdown.ext()), |path| {
+        let rel = notes.create_unique("", "Essay".to_owned(), Format::Markdown.ext(), |path| {
             if path == first { fs::write(path, "Synced draft")?; }
             atomic_create(path, b"New draft")
         }).unwrap();
@@ -2210,5 +2360,32 @@ mod tests {
         let entries = s.entries.clone();
         let _ = fs::remove_dir_all(&root);
         assert!(dir_listed && note_listed, "created {dir:?} and {note:?} but entries = {entries:?}");
+    }
+
+    #[test]
+    fn titles_stay_apart_and_old_folder_names_lead_on() {
+        use crate::notes::names::{Letters, Spaces};
+        let root = tmp("titles-apart");
+        let mut s = NoteStore::new(root.clone());
+        s.naming = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, ..Default::default() };
+        assert_eq!(s.create_note("", "My Plan", Format::Markdown, "a").unwrap(), "my_plan.md");
+        assert_eq!(s.create_dir("", "My Folder").unwrap(), "my_folder");
+        // Named as typed from now on.
+        s.naming = FileNames::default();
+        let auto = s.create_note("", "Untitled", Format::Markdown, "My Plan").unwrap();
+        let auto = s.rename_from_line(&auto, "My Plan", "My Plan", |_| false).unwrap();
+        assert_eq!(s.title(&auto), "My Plan 2");
+        let other = s.create_note("my_folder", "My Plan", Format::Markdown, "b").unwrap();
+        assert_eq!(s.move_to("my_plan.md", "my_folder").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(s.move_to(&other, "").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        // The folder had these names in other styles.
+        for old in ["My Folder", "my_folder", "my-folder", "My_Folder"] {
+            assert_eq!(s.folder_now(old), "my_folder", "{old}");
+        }
+        assert_eq!(s.folder_now("my.folder"), "my.folder");
+        // One that is named as typed never had another name.
+        s.create_dir("", "CS 101").unwrap();
+        assert_eq!(s.folder_now("CS-101"), "CS-101");
+        fs::remove_dir_all(root).unwrap();
     }
 }

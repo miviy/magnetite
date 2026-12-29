@@ -17,7 +17,6 @@ use std::hash::{Hash, Hasher};
 
 use eframe::egui::{vec2, Pos2, Rect, Vec2};
 
-use super::format;
 use super::store::{display_name as nfc, parent_rel};
 use super::ui::is_within;
 
@@ -60,9 +59,11 @@ impl Default for Filter {
 }
 
 /// A document the graph may show.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Doc<'a> {
     pub rel: &'a str,
+    /// The name people know it by.
+    pub label: std::borrow::Cow<'a, str>,
     /// A Markdown note (other documents can be linked to but hold no links).
     pub note: bool,
     /// It is in a notebook, not only in folders or at the top level.
@@ -187,7 +188,7 @@ impl Graph {
             local[i] = nodes.len() as u32;
             nodes.push(Node {
                 rel: d.rel.to_owned(),
-                label: nfc(format::label(d.rel)).into_owned(),
+                label: nfc(&d.label).into_owned(),
                 folder: nfc(parent_rel(d.rel)).into_owned(),
                 note: d.note,
                 links_to: links_to[i],
@@ -599,10 +600,11 @@ fn jiggle(seed: &mut u32) -> Vec2 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::format;
     use super::*;
 
     fn docs<'a>(rels: &[&'a str]) -> Vec<Doc<'a>> {
-        rels.iter().map(|rel| Doc { rel, note: rel.ends_with(".md"), in_notebook: rel.contains('/') }).collect()
+        rels.iter().map(|rel| Doc { rel, label: format::label(rel).into(), note: rel.ends_with(".md"), in_notebook: rel.contains('/') }).collect()
     }
 
     fn rels(g: &Graph) -> Vec<&str> {
@@ -641,33 +643,33 @@ mod tests {
     fn nearby_shows_the_note_and_the_notes_within_its_depth() {
         let (d, l) = class();
         let mut f = Filter { focus: Some("CS 101/Week 1.md".into()), ..Filter::default() };
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         assert_eq!(rels(&g), ["CS 101/Syllabus.md", "CS 101/Week 1.md", "CS 101/Week 2.md"]);
         assert_eq!(g.focus, Some(1));
         // A link both ways, a link to itself and a link to nothing add no lines.
         assert_eq!(g.edges, [(0, 1), (0, 2), (1, 2)]);
 
         f.depth = 2;
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         assert_eq!(rels(&g).len(), 4, "Week 3 is two links away");
         f.depth = 3;
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         assert!(rels(&g).contains(&"Math/Logic.md") && rels(&g).contains(&"CS 101/Lab data.csv"));
         assert!(!rels(&g).contains(&"Inbox.md"), "an unlinked note is never nearby");
 
         let alone = Filter { focus: Some("Inbox.md".into()), ..Filter::default() };
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &alone);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &alone);
         assert_eq!(rels(&g), ["Inbox.md"]);
         assert!(g.edges.is_empty());
         let missing = Filter { focus: Some("Nope.md".into()), ..Filter::default() };
-        assert!(Graph::build(d.iter().copied(), l.iter().copied(), &missing).nodes.is_empty());
+        assert!(Graph::build(d.iter().cloned(), l.iter().copied(), &missing).nodes.is_empty());
     }
 
     #[test]
     fn a_notebook_shows_its_own_notes_and_links_count_every_note() {
         let (d, l) = class();
         let f = Filter { kind: Kind::Notebook, notebook: "CS 101".into(), ..Filter::default() };
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         assert_eq!(g.nodes.len(), 6);
         let week3 = &g.nodes[g.find("CS 101/Week 3.md").unwrap()];
         // Links into another notebook still count towards its size.
@@ -679,11 +681,11 @@ mod tests {
         assert!(!data.note);
 
         let top = Filter { kind: Kind::Notebook, notebook: String::new(), ..Filter::default() };
-        assert_eq!(rels(&Graph::build(d.iter().copied(), l.iter().copied(), &top)), ["Inbox.md"]);
+        assert_eq!(rels(&Graph::build(d.iter().cloned(), l.iter().copied(), &top)), ["Inbox.md"]);
         // A folder shows the notebooks in it, and a loose note in it is outside notebooks.
         let d = docs(&["Folder/CS/Lab.md", "Folder/CS/Unit/Sets.md", "Inbox.md"]);
-        let d: Vec<Doc> = d.into_iter().chain([Doc { rel: "Folder/Plan.md", note: true, in_notebook: false }]).map(|x| Doc { in_notebook: x.rel.contains("/CS/"), ..x }).collect();
-        let of = |nb: &str| Graph::build(d.iter().copied(), [], &Filter { notebook: nb.into(), ..top.clone() }).nodes.len();
+        let d: Vec<Doc> = d.into_iter().chain([Doc { rel: "Folder/Plan.md", label: "Plan".into(), note: true, in_notebook: false }]).map(|x| Doc { in_notebook: x.rel.contains("/CS/"), ..x }).collect();
+        let of = |nb: &str| Graph::build(d.iter().cloned(), [], &Filter { notebook: nb.into(), ..top.clone() }).nodes.len();
         assert_eq!((of("Folder"), of("Folder/CS"), of("Folder/CS/Unit"), of("")), (3, 2, 1, 2));
     }
 
@@ -691,22 +693,22 @@ mod tests {
     fn unlinked_notes_can_be_left_out_but_the_focus_stays() {
         let (d, l) = class();
         let mut f = Filter { kind: Kind::All, unlinked: false, focus: Some("Inbox.md".into()), ..Filter::default() };
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         assert!(rels(&g).contains(&"Inbox.md"), "the focus is kept");
         assert!(!rels(&g).contains(&"CS 101/Office hours.md"));
         assert_eq!(g.hidden_unlinked, 1);
         f.focus = None;
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         assert_eq!(g.hidden_unlinked, 2);
         assert_eq!(g.nodes.len(), 6);
         // Other documents can be left out; "Nearby" doesn't pass through them.
         let notes_only = Filter { kind: Kind::All, documents: false, ..Filter::default() };
-        assert!(!rels(&Graph::build(d.iter().copied(), l.iter().copied(), &notes_only)).contains(&"CS 101/Lab data.csv"));
+        assert!(!rels(&Graph::build(d.iter().cloned(), l.iter().copied(), &notes_only)).contains(&"CS 101/Lab data.csv"));
         let from_data = Filter { focus: Some("CS 101/Lab data.csv".into()), documents: false, ..Filter::default() };
-        assert_eq!(rels(&Graph::build(d.iter().copied(), l.iter().copied(), &from_data)).len(), 2, "but the focus stays");
+        assert_eq!(rels(&Graph::build(d.iter().cloned(), l.iter().copied(), &from_data)).len(), 2, "but the focus stays");
         // Linked only to notes outside the notebook counts as unlinked there.
         let nb = Filter { kind: Kind::Notebook, notebook: "Math".into(), unlinked: false, ..Filter::default() };
-        assert!(Graph::build(d.iter().copied(), l.iter().copied(), &nb).nodes.is_empty());
+        assert!(Graph::build(d.iter().cloned(), l.iter().copied(), &nb).nodes.is_empty());
     }
 
     fn settle(g: &Graph) -> Layout {
@@ -720,7 +722,7 @@ mod tests {
     fn linked_notes_settle_closer_than_unlinked_ones() {
         let (d, l) = class();
         let f = Filter { kind: Kind::All, ..Filter::default() };
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         let layout = settle(&g);
         assert!(layout.pos.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
         let dist = |a: usize, b: usize| (layout.pos[a] - layout.pos[b]).length();
@@ -749,9 +751,9 @@ mod tests {
     fn known_places_are_kept_and_new_notes_start_beside_their_links() {
         let (d, l) = class();
         let f = Filter { kind: Kind::All, ..Filter::default() };
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         let layout = settle(&g);
-        let mut known: HashMap<String, Pos2> = g.nodes.iter().map(|n| n.rel.clone()).zip(layout.pos.iter().copied()).collect();
+        let mut known: HashMap<String, Pos2> = g.nodes.iter().map(|n| n.rel.clone()).zip(layout.pos.iter().cloned()).collect();
         let again = Layout::new(&g, &known);
         assert_eq!(again.pos, layout.pos);
 
@@ -768,7 +770,7 @@ mod tests {
     fn the_focus_stays_in_the_middle_and_a_held_note_stays_put() {
         let (d, l) = class();
         let f = Filter { focus: Some("CS 101/Week 2.md".into()), depth: 3, ..Filter::default() };
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &f);
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &f);
         let mut layout = settle(&g);
         let focus = layout.pos[g.focus.unwrap() as usize];
         assert_eq!(focus, Pos2::ZERO);
@@ -799,9 +801,9 @@ mod tests {
     fn many_notes_and_notes_at_one_spot_settle_without_trouble() {
         // Notes all starting at the same point must part, not loop forever.
         let names: Vec<String> = (0..60).map(|i| format!("N/{i}.md")).collect();
-        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, note: true, in_notebook: r.contains('/') }).collect();
+        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, label: format::label(r).into(), note: true, in_notebook: r.contains('/') }).collect();
         let l: Vec<(&str, &str)> = (1..60).map(|i| (names[i].as_str(), names[(i * 7) % i].as_str())).collect();
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &Filter { kind: Kind::All, ..Filter::default() });
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &Filter { kind: Kind::All, ..Filter::default() });
         let known: HashMap<String, Pos2> = names.iter().map(|n| (n.clone(), Pos2::new(5.0, 5.0))).collect();
         let mut layout = Layout::new(&g, &known);
         layout.run(1000);
@@ -810,9 +812,9 @@ mod tests {
 
         // A larger notebook: a few thousand notes in clusters.
         let names: Vec<String> = (0..2000).map(|i| format!("Big/{i}.md")).collect();
-        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, note: true, in_notebook: r.contains('/') }).collect();
+        let d: Vec<Doc> = names.iter().map(|r| Doc { rel: r, label: format::label(r).into(), note: true, in_notebook: r.contains('/') }).collect();
         let l: Vec<(&str, &str)> = (1..2000).map(|i| (names[i].as_str(), names[i - 1 - (i % 9).min(i - 1)].as_str())).collect();
-        let g = Graph::build(d.iter().copied(), l.iter().copied(), &Filter { kind: Kind::All, ..Filter::default() });
+        let g = Graph::build(d.iter().cloned(), l.iter().copied(), &Filter { kind: Kind::All, ..Filter::default() });
         let mut layout = Layout::new(&g, &HashMap::new());
         let start = std::time::Instant::now();
         layout.run(20);

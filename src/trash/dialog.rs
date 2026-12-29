@@ -7,7 +7,8 @@ use super::{restore, Entry, Key, Kind};
 use crate::icons::{self, Icon};
 use crate::notes::format::Format;
 use crate::notes::store::{parent_rel, trash_deleted_at};
-use crate::notes::ui::{ago_naive, display_name, document_icon, paint_truncated, plural};
+use crate::notes::names::NoteTitles;
+use crate::notes::ui::{ago_naive, document_icon, paint_truncated, plural};
 use crate::state::{AppState, Confirm, ConfirmAction, Section, Selection};
 use crate::theme::{self, Palette};
 
@@ -94,7 +95,7 @@ fn ask_erase(st: &mut AppState, only: Option<Target>) {
                 // that later takes the same name is not deleted.
                 let Some(identity) = st.notes.trash_identity(name) else { continue };
                 names.push((name.to_owned(), identity));
-                one = format!("\u{201c}{}\u{201d}", display_name(origin));
+                one = format!("\u{201c}{}\u{201d}", trashed_name(&st.notes.titles, name, origin));
                 usize::from(Format::of(origin).is_none())
             }
             Row::Item(e) => {
@@ -204,7 +205,7 @@ pub(crate) fn show(ctx: &egui::Context, st: &mut AppState) {
                     .auto_shrink([false, true])
                     .show_rows(ui, ROW_H, n, |ui, range| {
                         for row in &rows[range] {
-                            act = show_row(ui, *row, st.now, st.settings.trash_retention_days, &pal).or(act.take());
+                            act = show_row(ui, *row, &st.notes.titles, st.now, st.settings.trash_retention_days, &pal).or(act.take());
                         }
                     });
             });
@@ -242,15 +243,25 @@ pub(crate) fn show(ctx: &egui::Context, st: &mut AppState) {
     }
 }
 
+/// How the deleted note or folder `name`, once at `origin`, is called.
+fn trashed_name<'a>(titles: &'a NoteTitles, name: &str, origin: &'a str) -> std::borrow::Cow<'a, str> {
+    let key = format!(".trash/{name}");
+    match titles.get(&key) {
+        Some(_) => titles.label(&key).into_owned().into(),
+        // Not what something else at its old place is called now.
+        None => crate::notes::format::label(origin).into(),
+    }
+}
+
 /// One item: its icon and name, where it was, when it was deleted, and what
 /// can be done with it.
-fn show_row(ui: &mut egui::Ui, row: Row, now: NaiveDateTime, days: u32, pal: &Palette) -> Option<Act> {
+fn show_row(ui: &mut egui::Ui, row: Row, titles: &NoteTitles, now: NaiveDateTime, days: u32, pal: &Palette) -> Option<Act> {
     let (icon, name, place, hover) = match row {
-        Row::Note(_, origin) => {
+        Row::Note(name, origin) => {
             let parent = parent_rel(origin);
-            let place = if parent.is_empty() { "Top level" } else { parent };
+            let place = if parent.is_empty() { "Top level".into() } else { titles.folder_path(parent) };
             let icon = Format::of(origin).map_or(Icon::Folder, |doc| document_icon(Some(doc)));
-            (icon, display_name(origin), place.to_owned(), origin)
+            (icon, trashed_name(titles, name, origin), place.into_owned(), origin)
         }
         Row::Item(e) => {
             let icon = match e.kind {
@@ -259,7 +270,7 @@ fn show_row(ui: &mut egui::Ui, row: Row, now: NaiveDateTime, days: u32, pal: &Pa
                 Kind::Event => Icon::Clock,
                 Kind::Calendar => Icon::Calendar,
             };
-            (icon, e.name.as_str(), e.place(), e.name.as_str())
+            (icon, e.name.as_str().into(), e.place(), e.name.as_str())
         }
     };
     let deleted = row.deleted();
@@ -282,7 +293,7 @@ fn show_row(ui: &mut egui::Ui, row: Row, now: NaiveDateTime, days: u32, pal: &Pa
         format!("{when}  \u{b7}  {place}")
     };
     let text_width = if width > 260.0 { width - 112.0 } else { width };
-    paint_truncated(p, pos2(x, y - 9.0), name, FontId::proportional(15.0), ui.visuals().text_color(), text_width);
+    paint_truncated(p, pos2(x, y - 9.0), &name, FontId::proportional(15.0), ui.visuals().text_color(), text_width);
     paint_truncated(p, pos2(x, y + 10.0), &location, FontId::proportional(12.5), pal.muted, text_width);
     response.on_hover_ui(|ui| {
         ui.label(hover);
@@ -307,4 +318,18 @@ fn show_row(ui: &mut egui::Ui, row: Row, now: NaiveDateTime, days: u32, pal: &Pa
     }
     let erase = ui.place(erase, |ui: &mut egui::Ui| icons::button(ui, Icon::Trash, false, "Delete permanently\u{2026}"));
     erase.clicked().then(|| Act::Erase(Some(row.target())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deleted_note_isnt_called_what_took_its_place() {
+        let mut titles = NoteTitles::default();
+        titles.set("A-.md", "A?", false);
+        assert_eq!(trashed_name(&titles, "20260101-090000 A-.md", "A-.md"), "A-");
+        titles.set(".trash/20260101-090000 A-.md", "A:", false);
+        assert_eq!(trashed_name(&titles, "20260101-090000 A-.md", "A-.md"), "A:");
+    }
 }

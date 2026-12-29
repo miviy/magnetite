@@ -1837,6 +1837,32 @@ system: there are never more than two, always side by side.
   (`editor/suggest.rs`) and to show links in red where `LinkIndex::broken` is true. The layout
   cache includes the index generation in its key, so the red marks follow renames.
 
+## Titles and file names (`notes/names.rs`, `notes/restyle.rs`)
+
+* What the app shows and what a file is called are two things. `FileNames` (`settings.file_names`)
+  turns a title into a file name; `NoteTitles` (`NoteStore::titles`, `Settings/note-titles.json`)
+  keeps, by path, only the titles that differ from what the file name says. Nothing is added to
+  the notes. Show `NoteEntry::name`, `NoteStore::label` or `titles.folder_path`, never a
+  piece of a path; a path is for finding a file.
+* `FileNames::for_ext` names code and data files as typed, since other files may use them by name.
+* A title follows its file through renames, moves, trash and archive, as marks do (`follow`).
+  A path without one shows its file name, so a file renamed elsewhere needs no repair.
+* Links find a note by file name first, then by title. New and rewritten wiki links carry the title as
+  their label when it differs (`Names::shown_as`), so other apps open them and show the same words.
+* Changing the setting is a draft in `AppState::file_names_ui` until one of its buttons is
+  pressed. "Rename everything" sets `rename_request`; `shell` saves and closes the folder, backs it
+  up (`backup::make_now`), runs `restyle::run` on a thread and opens the folder again.
+* `restyle` saves its whole plan in `Settings/renaming.json` before the first rename: renames, then
+  text edits (with a hash of the text before and after), then what is kept by path. Every step
+  can tell done from not done, so `finish`, which runs before a folder opens, can repeat them
+  all. A rename that fails sets `undo` in the plan and takes back the others before any link is
+  touched. No new name is one that something in that folder has or had, so the order doesn't
+  matter; a file that another app puts there meanwhile stops it, and marks left at a path
+  about to be used are dropped first (`drop_stale`). The plan is read as untrusted: a path
+  outside the notes folder is refused, and so is a notes folder that is a link.
+* Anything new that is kept by a note's path must be added to `restyle::carry_out`, beside
+  `remap` for order, marks and titles. MCP requests are refused while a renaming is unfinished.
+
 ## Note graph and Back/Forward
 
 * `notes/graph.rs` is the model, with no UI. `Graph::build` takes the scanned entries and
