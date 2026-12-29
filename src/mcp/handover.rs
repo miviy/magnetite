@@ -107,11 +107,11 @@ impl Program {
             return tools;
         }
         let ask = Map::from_iter([("jsonrpc".into(), "2.0".into()), ("id".into(), TOOLS.into()), ("method".into(), "tools/list".into())]);
-        // One that ends at once may not serve the folder: no tools then.
         let tools = match self.hand(root, None, &ask) {
             Ok(Handed { tools: Some(tools), .. }) => tools,
-            Err(NotReady::Ended) => json!([]),
-            // It may just be slow today: ask again.
+            // Off, until the settings change.
+            Err(NotReady::Ended) if super::bridge::may_serve(root).is_err() => json!([]),
+            // It may be half installed or slow: ask again.
             _ => return json!([]),
         };
         KNOWN.set(Some((now, tools.clone())));
