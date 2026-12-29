@@ -23,8 +23,8 @@ use serde_json::{json, Map, Value};
 const START: Duration = Duration::from_secs(15);
 /// How long one that didn't is left alone, unless it is replaced again.
 const REST: Duration = Duration::from_secs(60);
-/// How long it may take over a request: well past what a call waits for the
-/// window, with several items and pictures from the web in one.
+/// How long to wait for its answer. It isn't stopped then: a change is never
+/// left halfway.
 const ANSWER: Duration = Duration::from_secs(600);
 const READY: &str = "magnetite-ready";
 const TOOLS: &str = "magnetite-tools";
@@ -37,11 +37,11 @@ pub struct Program {
 
 /// Tells the file at a path from another put there since.
 #[derive(PartialEq)]
-struct Stamp(u64, Option<SystemTime>, u64);
+pub struct Stamp(u64, Option<SystemTime>, u64);
 
 impl Stamp {
     /// Of the file itself, also when the path is a link to it.
-    fn of(path: &Path) -> Option<Self> {
+    pub fn of(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         #[cfg(unix)]
         let id = std::os::unix::fs::MetadataExt::ino(&meta);
@@ -97,6 +97,27 @@ impl Program {
         self.stamp.is_some() && Stamp::of(&self.path) != self.stamp
     }
 
+    /// The tools the program that is there now offers for the data folder at
+    /// `root`, for a client that isn't asking. It is started again only once
+    /// it or the settings changed.
+    pub fn tools(&self, root: &Path) -> Value {
+        thread_local!(static KNOWN: RefCell<Option<([Option<Stamp>; 2], Value)>> = const { RefCell::new(None) });
+        let now = [Stamp::of(&self.path), Stamp::of(&crate::storage::Storage::new(root.to_owned()).settings_path())];
+        if let Some(tools) = KNOWN.with_borrow(|k| k.as_ref().filter(|(of, _)| *of == now).map(|(_, tools)| tools.clone())) {
+            return tools;
+        }
+        let ask = Map::from_iter([("jsonrpc".into(), "2.0".into()), ("id".into(), TOOLS.into()), ("method".into(), "tools/list".into())]);
+        // One that ends at once may not serve the folder: no tools then.
+        let tools = match self.hand(root, None, &ask) {
+            Ok(Handed { tools: Some(tools), .. }) => tools,
+            Err(NotReady::Ended) => json!([]),
+            // It may just be slow today: ask again.
+            _ => return json!([]),
+        };
+        KNOWN.set(Some((now, tools.clone())));
+        tools
+    }
+
     /// Let the program that is there now answer `msg` for the data folder at
     /// `root`. `hello` is how the client shook hands, if it did.
     pub fn hand(&self, root: &Path, hello: Option<&Map<String, Value>>, msg: &Map<String, Value>) -> Result<Handed, NotReady> {
@@ -123,7 +144,7 @@ fn ask(program: &Path, args: &[OsString], (start, answer_within): (Duration, Dur
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = Running(command.spawn().map_err(|_| Ended)?);
+    let mut child = Running(command.spawn().map_err(|_| Ended)?, true);
     let (stdin, stdout) = (child.0.stdin.take().ok_or(Ended)?, child.0.stdout.take().ok_or(Ended)?);
     let (tx, answers) = mpsc::channel();
     std::thread::Builder::new()
@@ -173,7 +194,8 @@ fn ask(program: &Path, args: &[OsString], (start, answer_within): (Duration, Dur
     }
     let mut handed = Handed { reply: None, tools: None };
     let mut deadline = Instant::now() + answer_within;
-    while handed.reply.is_none() || (hello.is_some() && handed.tools.is_none()) {
+    let own = msg.get("id").is_some_and(|id| id == TOOLS);
+    while (handed.reply.is_none() && !own) || ((own || hello.is_some()) && handed.tools.is_none()) {
         let Ok(mut answer) = answers.recv_timeout(deadline.saturating_duration_since(Instant::now())) else { break };
         if answer["id"] == TOOLS {
             handed.tools = Some(answer.pointer_mut("/result/tools").map_or(Value::Null, Value::take));
@@ -183,16 +205,20 @@ fn ask(program: &Path, args: &[OsString], (start, answer_within): (Duration, Dur
         }
     }
     handed.tools = handed.tools.filter(|tools| !tools.is_null());
+    if handed.reply.is_none() && !own {
+        child.1 = false;
+    }
     Ok(handed)
 }
 
-/// Stops the program, if it still runs, when nobody waits for it anymore. It
-/// has saved and noted what it did before it answers.
-struct Running(Child);
+/// The program, and whether to stop it if it still runs when nobody waits
+/// for it anymore: not while it may be busy with a change. It has saved and
+/// noted what it did before it answers.
+struct Running(Child, bool);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+        if self.1 && !matches!(self.0.try_wait(), Ok(Some(_))) {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }

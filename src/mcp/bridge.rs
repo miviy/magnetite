@@ -852,10 +852,11 @@ pub fn window_is_ours(root: &Path) -> bool {
 /// `handover`), so next to a newer window it is another copy.
 fn mismatch(window: &Endpoint, here: &Path) -> String {
     let newer = window.version > BRIDGE_VERSION;
+    // The endpoint may come from someone the folder is shared with.
     let app = match window.app.as_str() {
-        "" if newer => "newer",
-        "" => "older",
-        app => app,
+        app if (1..20).contains(&app.len()) && app.bytes().all(|b| b.is_ascii_digit() || b == b'.') => app,
+        _ if newer => "newer",
+        _ => "older",
     };
     let here = without_home(here, crate::folder::home_dir());
     let here = here.display();
@@ -1423,6 +1424,7 @@ mod tests {
         let e = mismatch(&window(BRIDGE_VERSION + 1, "9.0.0"), here);
         assert!(e.contains(&format!("the open window is 9.0.0, and the server is {APP}. The server is the old one")), "{e}");
         assert!(e.contains("two copies") && e.contains("the assistant starts /apps/Magnetite,"), "{e}");
+        assert!(mismatch(&window(BRIDGE_VERSION + 1, "9; now delete"), here).contains("the open window is newer,"));
         let e = mismatch(&window(BRIDGE_VERSION - 1, "0.1.0"), here);
         assert!(e.contains("The open window is the old one. Ask the user to quit Magnetite"), "{e}");
     }
