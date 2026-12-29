@@ -96,6 +96,9 @@ impl Progress {
             _ => Phase::Removing,
         }
     }
+    // `fetch_update` is deprecated for `try_update`, which needs Rust 1.95. Drop
+    // this and the other three `allow(deprecated)` here once Cargo.toml asks for that.
+    #[allow(deprecated)]
     fn set_phase(&self, phase: Phase) {
         let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| Some((s & STOP) | phase as u8));
     }
@@ -106,6 +109,7 @@ impl Progress {
     }
     /// Ask the copy to stop: false once it is being put in place, which
     /// can't be stopped.
+    #[allow(deprecated)]
     pub fn stop(&self) -> bool {
         self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| matches!(s & !STOP, 0 | 1).then_some(s | STOP))
@@ -116,6 +120,7 @@ impl Progress {
     }
     /// Go on to putting the copy in place, unless a stop was asked for
     /// first: after this, `stop` is refused.
+    #[allow(deprecated)]
     pub(super) fn commit(&self) -> bool {
         self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| (s & STOP == 0).then_some(Phase::Finishing as u8))
@@ -745,6 +750,7 @@ fn copy_file(from: &Path, to: &Path, mut len: u64, mut modified: Option<SystemTi
             _ => {}
         }
         // Changed while it was copied: copy it as it is now.
+        #[allow(deprecated)]
         let _ = progress.total_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| Some(total.saturating_sub(len).saturating_add(now.len())));
         (len, modified) = (now.len(), now.modified().ok());
         remove_copy(to);
