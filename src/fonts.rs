@@ -1012,7 +1012,7 @@ fn file_id(stamp: &str, hash: [u8; 32]) -> String {
 /// SHA-256 (FIPS 180-4) of a font file's bytes, so that a check's record
 /// names exactly the bytes it drew, and a file made to match it can't be
 /// found. std has no digest, and one function isn't worth a dependency.
-pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
+fn sha256(bytes: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
         0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,

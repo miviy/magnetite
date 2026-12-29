@@ -78,11 +78,9 @@ struct Endpoint {
     /// The window's `OLDEST_SERVER`; without it, only its own version.
     #[serde(default)]
     oldest: Option<u32>,
-    /// Which Magnetite the window is, and `copy_id` of its program.
+    /// Which Magnetite the window is.
     #[serde(default)]
     app: String,
-    #[serde(default)]
-    copy: String,
     port: u16,
     token: String,
 }
@@ -167,7 +165,6 @@ pub fn listen(root: &Path, wake: impl Fn() + Send + 'static) -> io::Result<Liste
         version: BRIDGE_VERSION,
         oldest: Some(OLDEST_SERVER),
         app: APP.to_owned(),
-        copy: copy_id(&handover::started().path, &token),
         port,
         token: token.clone(),
     };
@@ -834,21 +831,17 @@ fn read_endpoint(root: &Path) -> Option<Endpoint> {
     serde_json::from_slice(&fs::read(root.join(ENDPOINT_FILE)).ok()?).ok()
 }
 
-/// Whether the open window is this very version: then a program put in place
+/// Whether a window of this very version is open: then a program put in place
 /// of both by an update waits until the window is restarted.
 pub fn window_is_ours(root: &Path) -> bool {
+    // A crash leaves the endpoint behind; only an open window holds the lock.
     read_endpoint(root).is_some_and(|window| window.version == BRIDGE_VERSION && window.app == APP)
+        && matches!(storage::lock_data_dir(root), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
 }
 
-/// Tells one copy of Magnetite from another. Not its path: that names the
-/// user, and the data folder may be synced or shared.
-fn copy_id(program: &Path, token: &str) -> String {
-    let program = fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
-    let hash = crate::fonts::sha256(format!("{token}{}", program.display()).as_bytes());
-    hash[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Which side is old, and what to do about it. `here` is this program.
+/// Which side is old, and what to do about it. `here` is the program this
+/// server was started as. An update there is followed by itself (see
+/// `handover`), so next to a newer window it is another copy.
 fn mismatch(window: &Endpoint, here: &Path) -> String {
     let newer = window.version > BRIDGE_VERSION;
     let app = match window.app.as_str() {
@@ -856,25 +849,30 @@ fn mismatch(window: &Endpoint, here: &Path) -> String {
         "" => "older",
         app => app,
     };
-    let shown = match crate::folder::home_dir().and_then(|home| Some(here.strip_prefix(home).ok()?.to_owned())) {
-        Some(rest) => Path::new("~").join(rest),
-        None => here.to_owned(),
-    };
-    let shown = shown.display();
-    let fix = if !window.copy.is_empty() && window.copy != copy_id(here, &window.token) {
+    let here = without_home(here, crate::folder::home_dir());
+    let here = here.display();
+    let fix = if newer {
         format!(
-            "They are two copies of Magnetite: the assistant starts {shown}, and the open one is somewhere else. Ask the user to open Settings > AI assistants \
-             in the open Magnetite, copy the setup from there into the assistant, then quit the assistant's app completely and open it again. Updating the older copy works too."
-        )
-    } else if newer {
-        format!(
-            "The server is the old one. Ask the user to quit the assistant's app completely and open it again. If that doesn't help, the assistant starts \
-             an old copy, {shown}: copy the setup from Settings > AI assistants in the open Magnetite into the assistant."
+            "The server is the old one, and there seem to be two copies of Magnetite: the assistant starts {here}, which is older than the open one. \
+             Ask the user to update that copy, or to copy the setup from Settings > AI assistants in the open Magnetite into the assistant, \
+             then quit the assistant's app completely and open it again."
         )
     } else {
-        "The open window is the old one. Ask the user to quit Magnetite and open it again, and to update it if that doesn't help.".to_owned()
+        format!(
+            "The open window is the old one. Ask the user to quit Magnetite and open it again. If that doesn't help, they open an old copy: \
+             update it, or open the one the assistant starts, {here}."
+        )
     };
     format!("{DIFFERENT}: the open window is {app}, and the server is {APP}. {fix} Nothing was changed.")
+}
+
+/// A path to show: what leads to the home folder names the user.
+fn without_home(path: &Path, home: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    let Some(home) = home else { return path.to_owned() };
+    // The path can have links resolved that the home folder's has not.
+    let real = fs::canonicalize(&home).ok();
+    let rest = path.strip_prefix(&home).ok().or_else(|| path.strip_prefix(real?).ok());
+    rest.map_or_else(|| path.to_owned(), |rest| Path::new("~").join(rest))
 }
 
 enum Reach {
@@ -1413,20 +1411,27 @@ mod tests {
     #[test]
     fn a_version_refusal_says_which_side_is_old_and_what_to_restart() {
         let here = Path::new("/apps/Magnetite");
-        let window = |version, app: &str, program: &str| Endpoint {
-            version,
-            oldest: Some(version),
-            app: app.into(),
-            copy: copy_id(Path::new(program), "token"),
-            port: 0,
-            token: "token".into(),
-        };
-        let e = mismatch(&window(BRIDGE_VERSION + 1, "9.0.0", "/apps/Magnetite"), here);
-        assert!(e.contains(&format!("the open window is 9.0.0, and the server is {APP}. The server is the old one. Ask the user to quit the assistant's app")), "{e}");
-        let e = mismatch(&window(BRIDGE_VERSION - 1, "0.1.0", "/apps/Magnetite"), here);
-        assert!(e.contains("The open window is the old one. Ask the user to quit Magnetite"), "{e}");
-        let e = mismatch(&window(BRIDGE_VERSION + 1, "9.0.0", "/other/Magnetite"), here);
+        let window = |version, app: &str| Endpoint { version, oldest: Some(version), app: app.into(), port: 0, token: "token".into() };
+        let e = mismatch(&window(BRIDGE_VERSION + 1, "9.0.0"), here);
+        assert!(e.contains(&format!("the open window is 9.0.0, and the server is {APP}. The server is the old one")), "{e}");
         assert!(e.contains("two copies") && e.contains("the assistant starts /apps/Magnetite,"), "{e}");
+        let e = mismatch(&window(BRIDGE_VERSION - 1, "0.1.0"), here);
+        assert!(e.contains("The open window is the old one. Ask the user to quit Magnetite"), "{e}");
+    }
+
+    #[test]
+    fn a_shown_path_does_not_name_the_user() {
+        let root = tmpdir("home");
+        let home = fs::canonicalize(&root).unwrap();
+        assert_eq!(without_home(&home.join("bin/magnetite"), Some(home.clone())), Path::new("~/bin/magnetite"));
+        assert_eq!(without_home(Path::new("/apps/magnetite"), Some(home.clone())), Path::new("/apps/magnetite"));
+        #[cfg(unix)]
+        {
+            let link = home.join("link");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert_eq!(without_home(&home.join("bin/magnetite"), Some(link)), Path::new("~/bin/magnetite"));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1435,9 +1440,6 @@ mod tests {
         let lock = storage::lock_data_dir(&root).unwrap();
         let listener = listen(&root, || {}).unwrap();
         assert!(window_is_ours(&root));
-        let on_disk = fs::read_to_string(root.join(ENDPOINT_FILE)).unwrap();
-        let program = handover::started().path.parent().unwrap().display().to_string();
-        assert!(!on_disk.contains(&program), "the folder may be shared: {on_disk}");
         let mut newer = read_endpoint(&root).unwrap();
         newer.version += 1;
         let put = |endpoint: &Endpoint| storage::atomic_write(&root.join(ENDPOINT_FILE), &serde_json::to_vec(endpoint).unwrap()).unwrap();
@@ -1455,7 +1457,12 @@ mod tests {
         put(&newer);
         assert!(run(&root, "tasks", &json!({"action": "list"})).unwrap_err().starts_with(DIFFERENT));
         drop(listener);
+        // What a crashed window leaves behind isn't an open one.
+        newer.version = BRIDGE_VERSION;
+        put(&newer);
+        assert!(window_is_ours(&root));
         drop(lock);
+        assert!(!window_is_ours(&root));
         fs::remove_dir_all(root).unwrap();
     }
 

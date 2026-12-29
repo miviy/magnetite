@@ -741,10 +741,11 @@ call runs.
 * **After an update** the assistant's app keeps the old server running. `handover.rs` notices that the
   file it was started from was replaced, and has the new program there answer each request (one short
   process per request), so an update needs no restart. It starts only that path, never one named in
-  the data folder, and once the new program has the request it is never run here as well. While the
-  window is still the old version, the old server goes on by itself. What is left, another copy or a
-  window that needs a restart, `bridge::mismatch` explains. The endpoint file holds a salted
-  fingerprint of the program's path, not the path: the folder may be shared.
+  the data folder, and once the new program has the request it is never run here as well. Nor does the
+  old one take over when the new one doesn't start: it may not know today's rules or folder layout.
+  While a window of the old version is open, the old server goes on by itself. What is left, another
+  copy or a window that needs a restart, `bridge::mismatch` explains. Don't write the program's path
+  to the data folder: it names the user, and the folder may be shared.
 * When the app opens a shared folder, it migrates
   `mcp.enabled` to `mcp.enabled_v2` so legacy servers see their default of no access even
   after the window releases the lock. Keep old permission choices during migration.
