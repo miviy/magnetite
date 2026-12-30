@@ -38,7 +38,7 @@ pub(crate) fn star(st: &mut AppState, rel: &str, on: bool) {
 fn open_rel(st: &mut AppState) -> Option<String> {
     let rel = st.open_note.as_ref().map(|n| n.rel.clone());
     if rel.is_none() && st.outside.is_some() {
-        st.toast("Only notes in your Notes database can be pinned or starred. Copy this document into your notes first.");
+        st.toast("Only notes in your notes folder can be pinned or starred. Copy this document into your notes first.");
     }
     rel
 }

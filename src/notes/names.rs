@@ -21,6 +21,7 @@ use super::path_key;
 use super::store::{display_name as nfc, sanitize_component, truncate_bytes};
 use super::ui::{is_within, rewrite_rel};
 use crate::model::read_or_default;
+use crate::storage::Layout;
 
 /// Most titles kept: far beyond real use, it only bounds a hand-edited file.
 const MAX_TITLES: usize = 100_000;
@@ -67,14 +68,16 @@ pub struct FileNames {
     pub letters: Letters,
     #[serde(deserialize_with = "read_or_default")]
     pub spaces: Spaces,
-    /// Whether the style is for notes, and for folders and notebooks.
+    /// Whether the style is for notes, for folders and notebooks, and for
+    /// Magnetite's own folders (see `own_folders`).
     pub notes: bool,
     pub folders: bool,
+    pub own: bool,
 }
 
 impl Default for FileNames {
     fn default() -> Self {
-        Self { letters: Letters::AsTyped, spaces: Spaces::Space, notes: true, folders: true }
+        Self { letters: Letters::AsTyped, spaces: Spaces::Space, notes: true, folders: true, own: true }
     }
 }
 
@@ -106,6 +109,18 @@ impl FileNames {
         !self.as_typed() && if folder { self.folders } else { self.notes }
     }
 
+    /// What Magnetite's own folders are to be called, being called `now`.
+    /// Their names are single words, so only the letters matter. With no
+    /// style for them they keep their names, or get the normal ones back.
+    pub fn own_folders(&self, now: Layout) -> Layout {
+        match (!self.as_typed() && self.own, self.letters) {
+            (true, Letters::Lowercase) => Layout::Lowercase,
+            (true, Letters::AsTyped) => Layout::Capitals,
+            (false, _) if now == Layout::Lowercase => Layout::Capitals,
+            (false, _) => now,
+        }
+    }
+
     /// The file name for `title`, without an extension, `None` when nothing
     /// usable is left of it.
     pub fn name(&self, title: &str, folder: bool) -> Option<String> {
@@ -132,7 +147,7 @@ impl FileNames {
     /// of the styles.
     pub fn folder_was(title: &str, name: &str) -> bool {
         let styles = [Letters::AsTyped, Letters::Lowercase].into_iter().flat_map(|l| [Spaces::Space, Spaces::Underscore, Spaces::Hyphen].map(|s| (l, s)));
-        let mut names = styles.filter_map(|(letters, spaces)| Self { letters, spaces, notes: true, folders: true }.name(title, true));
+        let mut names = styles.filter_map(|(letters, spaces)| Self { letters, spaces, ..Default::default() }.name(title, true));
         names.any(|n| super::same_spelling(&n, name))
     }
 

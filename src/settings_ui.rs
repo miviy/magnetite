@@ -171,7 +171,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
     };
     let progress = ctx.animate_bool_with_time(id, st.show_settings, duration);
     if !st.show_settings && progress == 0.0 {
-        st.file_names_ui = Default::default();
+        st.file_names_ui.fresh();
         forget_temp_state(ctx);
         return;
     }
@@ -604,13 +604,15 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, names: &mut FileNamesState, s:
             controls::row_warning(ui, "If Magnetite or the computer stops suddenly, changes newer than this can be lost.");
         }
     });
+    let called = |dir| st.storage.layout.name(dir);
     let about = format!(
-        "Everything Magnetite keeps is in one folder: notes in {}, with {}, {}, {}, {} and Archive beside them.",
-        storage::NOTES_DIR,
-        storage::TASKS_DIR,
-        storage::CALENDAR_DIR,
-        storage::SETTINGS_DIR,
-        storage::EXPORTS_DIR
+        "Everything Magnetite keeps is in one folder: notes in {}, with {}, {}, {}, {} and {} beside them.",
+        called(storage::NOTES_DIR),
+        called(storage::TASKS_DIR),
+        called(storage::CALENDAR_DIR),
+        called(storage::SETTINGS_DIR),
+        called(storage::EXPORTS_DIR),
+        called(storage::ARCHIVE_DIR)
     );
     let locked = st.folder_chosen.locked_reason();
     controls::group_about(ui, "Magnetite folder", Some(&about), |ui| {
@@ -661,7 +663,8 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, names: &mut FileNamesState, s:
         controls::warning(ui, why);
     }
 
-    pending.rename = file_names::group(ui, names, &st.notes, s);
+    let own = file_names::Own { layout: st.storage.layout, root: &st.storage.root, top: st.folder_chosen == crate::folder::Chosen::Saved };
+    pending.rename = file_names::group(ui, names, &st.notes, &own, s);
 
     controls::group(ui, "Saved files", |ui| {
         let storage = &st.storage;
@@ -676,11 +679,11 @@ fn data_section(ui: &mut egui::Ui, st: &AppState, names: &mut FileNamesState, s:
             };
             format!("{when} Earlier versions are in {history}.")
         };
-        let notes = format!("Each note is a file in {}. Earlier versions are in a hidden .history folder beside it.", storage::NOTES_DIR);
+        let notes = format!("Each note is a file in {}. Earlier versions are in a hidden .history folder beside it.", called(storage::NOTES_DIR));
         let rows = [
             ("Notes", storage.notes_root(), notes),
-            ("Tasks", storage.root.join(storage::TASKS_DIR), saved(storage.tasks_path(), crate::history::tasks::FILE)),
-            ("Calendar", storage.root.join(storage::CALENDAR_DIR), saved(storage.calendar_path(), crate::history::events::FILE)),
+            ("Tasks", storage.dir(storage::TASKS_DIR), saved(storage.tasks_path(), crate::history::tasks::FILE)),
+            ("Calendar", storage.dir(storage::CALENDAR_DIR), saved(storage.calendar_path(), crate::history::events::FILE)),
         ];
         for (label, folder, help) in rows {
             controls::action_row(ui, label, Some(&help), |ui| {

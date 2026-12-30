@@ -469,7 +469,7 @@ Everything is offline: words go to the computer's own checker and nowhere else.
 Everything Magnetite keeps is in one folder. Treat this as the most important code in the app:
 nothing here may lose a file, and nothing may leave the folder half-moved.
 
-* **Layout.** `storage.rs` names every path (`NOTES_DIR` is `Notes database`, then `Tasks`,
+* **Layout.** `storage.rs` names every path (`NOTES_DIR` is `Notes`, or `Notes database` in older folders, see "Magnetite's own folders"; then `Tasks`,
   `Calendar`, `Settings`, `Exports`; `Storage::tasks_path` and friends). Add a `Storage` method
   for a new file rather than joining a name onto the root. `.magnetite-folder` (`{"layout":1}`)
   marks the folder, and `folder::kind` sorts any folder into `Magnetite`, `Older` (0.2 and earlier:
@@ -630,7 +630,7 @@ template, the daily note (`request_new`, a `NewItem`) and a note picked in the s
 notes (`Action::OpenFolder`, `Cmd::Close`) sets `request_home` and goes the same way. Everything that makes a note first
 saves what is open (`saved_before_new`), so a document that can't be saved keeps the Notes
 database unchanged, folders included.
-`outside::place` canonicalizes the path first: a file inside `Notes database` opens as a note, a
+`outside::place` canonicalizes the path first: a file inside the notes folder opens as a note, a
 hidden one there (`.history`, `.trash`, dotfiles) or anything else inside the Magnetite folder is
 refused, and only the rest becomes `Place::Outside`. So nothing reaches Magnetite's own files by
 this route, and a `..` or a symlink can't make a note look like an outside file or the reverse.
@@ -698,7 +698,7 @@ this route, and a `..` or a symlink can't make a note look like an outside file 
 * **Other apps.** `check_disk` runs on the Notes rescan cadence (a stamp check, with a full read
   when the window regains focus). Without unsaved edits the doc takes the new text (`Disk::Reloaded`). With
   unsaved edits it sets `conflict` and nothing is written until the user picks Keep mine, Use
-  theirs or Keep both (theirs stays in the file, ours becomes a new note in the Notes database).
+  theirs or Keep both (theirs stays in the file, ours becomes a new note in the notes folder).
   Keep both reads theirs first (`theirs`, then `take_theirs`), so a failed read makes no note.
   Autosave in `app.rs` skips a doc in conflict, and the save indicator shows Not saved while edits
   wait for the user (`OutsideDoc::held`). Copy into notes and Keep both are done in `leave`
@@ -748,7 +748,8 @@ call runs.
   copy or a window that needs a restart, `bridge::mismatch` explains. Don't write the program's path
   to the data folder: it names the user, and the folder may be shared.
 * When the app opens a shared folder, it migrates
-  `mcp.enabled` to `mcp.enabled_v2` so legacy servers see their default of no access even
+  `mcp.enabled` and `mcp.enabled_v2` (up to 0.17, which knows only the first folder names) to
+  `mcp.enabled_v3` so legacy servers see their default of no access even
   after the window releases the lock. Keep old permission choices during migration.
 * Tools work on plain stores (`tools::Cx`), never on `AppState`, with one exception:
   **`manage.rs`** runs notes `move`, `delete` and `links` on an `AppState`, through the sidebar's
@@ -860,7 +861,7 @@ call runs.
   give destructive ones `false` (notes `move` is off too: it rewrites links in other notes). Off: the window drops its listener (endpoint file and port go at
   once), `magnetite mcp` refuses to start, and every call is refused. An unreadable
   `settings.json` blocks assistants rather than falling back to the defaults. Tools only get
-  `&Settings` and notes stay under `Notes database/`, so no call can change the permissions.
+  `&Settings` and notes stay under the notes folder, so no call can change the permissions.
 
 ## Updates (`updates.rs`, `updates/install.rs`, `updates/backup.rs`)
 
@@ -1573,7 +1574,7 @@ beside pictures).
   two paragraphs survives a run of drops.
 * `add_image` opens the source once (`open_image`) and sniffs, compares and copies from that
   handle, never the path again. Copies are written into a unique `create_new` file in the hidden
-  `Notes database/.incoming` folder (checked to be a real folder) and only then published under their name
+  `.incoming` folder (checked to be a real folder) and only then published under their name
   with `rename_no_replace`, so two copies never share a file and a moving note takes no
   half-written file along. Copies a crash left there (`part_name` files only) go after a day.
 * `Imports::take` runs `NoteStore::settle` on the UI thread: it applies only the moves recorded
@@ -1890,6 +1891,23 @@ system: there are never more than two, always side by side.
   outside the notes folder is refused, and so is a notes folder that is a link.
 * Anything new that is kept by a note's path must be added to `restyle::carry_out`, beside
   `remap` for order, marks and titles. MCP requests are refused while a renaming is unfinished.
+
+## Magnetite's own folders (`storage/layout.rs`)
+
+* `Layout` is how a folder spells `Notes`, `Tasks` and the rest: `Old` ("Notes database", …),
+  `Capitals` (what new folders get) or `Lowercase`. The constants such as `NOTES_DIR` only say
+  which folder is meant: get its path from `Storage::dir` or its name from `Layout::name`.
+* `.magnetite-folder` holds it. `Old` is `"layout":1`, as always. The others are `"layout":2` with
+  `names`, so versions that know only the old names refuse the folder rather than start empty ones.
+* `layout::rename` writes the marker with the spelling it comes from (`renaming`), renames each
+  folder, then takes `renaming` out. A marker that still has it means a cut off renaming:
+  `folder::prepare` finishes it (`layout::settle`) before any folder is made. It also renames
+  notes or data left under another spelling by a sync app. MCP requests wait for that (`unsettled`).
+* Without a marker, `Layout::seen` goes by Magnetite's own files: "Notes" or "tasks" alone can be
+  anyone's.
+* The Magnetite folder itself is renamed by `folder::rename_top`, only if it has its usual name in
+  other letters and is the saved folder. It uses the note that moves use, so a crash finds it.
+* Updating renames none of these. `FileNames::own_folders` says what a style asks for.
 
 ## Note graph and Back/Forward
 

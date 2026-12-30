@@ -21,7 +21,7 @@ use crate::icons::{self, Icon};
 use crate::model::{FontSettings, Settings, ThemeChoice};
 use crate::shortcuts::{Action as Shortcut, Keymap};
 use crate::state::AppState;
-use crate::storage;
+use crate::storage::{self, Layout};
 use crate::textbox::TextBox;
 use crate::theme;
 
@@ -123,6 +123,8 @@ pub struct FolderStep {
     name: String,
     /// The folder in use, when changing it.
     current: Option<PathBuf>,
+    /// How the folder in use, and the one in `checked`, spell their folders.
+    layouts: (Layout, Layout),
     /// Data from an earlier version (first run).
     found: Vec<Found>,
     /// Which of `found` comes into the new folder; `None` starts it empty.
@@ -154,6 +156,7 @@ impl FolderStep {
 
     fn new(location: String, name: String, current: Option<PathBuf>, found: Vec<Found>, bring: Option<usize>) -> Self {
         Self {
+            layouts: (current.as_deref().map(Layout::of).unwrap_or_default(), Layout::default()),
             location,
             picked: None,
             picked_folder: None,
@@ -187,6 +190,9 @@ impl FolderStep {
         });
         if stale {
             let result = self.target();
+            if let Ok(Target::Existing(path)) = &result {
+                self.layouts.1 = Layout::of(path);
+            }
             self.checked = Some((checking, result, std::time::Instant::now()));
         }
         self.checked.as_ref().map_or_else(|| Err(String::new()), |(_, r, _)| r.clone())
@@ -229,6 +235,18 @@ impl FolderStep {
             (Target::Existing(_) | Target::Older(_), _) => Action::Use,
         };
         Ok(Request { target, action })
+    }
+
+    /// How the folder's folders will be spelled.
+    fn layout(&mut self) -> Layout {
+        match self.shown_request() {
+            Ok(Request { action: Action::Fresh, .. }) => Layout::Capitals,
+            Ok(Request { target: Target::Existing(_), .. }) => self.layouts.1,
+            Ok(Request { action: Action::Bring(Source::Folder(_), _), .. }) | Err(_) if self.current.is_some() => self.layouts.0,
+            Err(_) => Layout::Capitals,
+            // From before: as they always were.
+            Ok(_) => Layout::Old,
+        }
     }
 
     /// The button that carries out the change.
@@ -315,7 +333,8 @@ impl FolderStep {
             Ok(target) => shown(target.path()),
             Err(_) => shown(&typed_path(&self.location).join(self.name.trim())),
         };
-        tree(ui, &path);
+        let layout = self.layout();
+        tree(ui, &path, layout);
         ui.add_space(6.0);
         let same = self.current.as_ref().is_some_and(|c| status.as_ref().is_err() && same_place(c, &typed_path(&self.location), &self.name));
         match &status {
@@ -420,7 +439,7 @@ fn same_place(current: &Path, location: &Path, name: &str) -> bool {
 }
 
 /// The Magnetite folder as it will be laid out.
-fn tree(ui: &mut egui::Ui, root: &str) {
+fn tree(ui: &mut egui::Ui, root: &str, layout: Layout) {
     let v = ui.visuals().clone();
     let accent = v.hyperlink_color;
     egui::Frame::new()
@@ -442,12 +461,12 @@ fn tree(ui: &mut egui::Ui, root: &str) {
                 });
             };
             row(ui, 0.0, root, "");
-            row(ui, 20.0, storage::NOTES_DIR, "your notes: New note saves here");
-            row(ui, 20.0, storage::TASKS_DIR, "tasks and history");
-            row(ui, 20.0, storage::ARCHIVE_DIR, "archived items by type");
-            row(ui, 20.0, storage::CALENDAR_DIR, "events and calendars");
-            row(ui, 20.0, storage::SETTINGS_DIR, "your settings");
-            row(ui, 20.0, storage::EXPORTS_DIR, "Markdown exports");
+            row(ui, 20.0, layout.name(storage::NOTES_DIR), "your notes: New note saves here");
+            row(ui, 20.0, layout.name(storage::TASKS_DIR), "tasks and history");
+            row(ui, 20.0, layout.name(storage::ARCHIVE_DIR), "archived items by type");
+            row(ui, 20.0, layout.name(storage::CALENDAR_DIR), "events and calendars");
+            row(ui, 20.0, layout.name(storage::SETTINGS_DIR), "your settings");
+            row(ui, 20.0, layout.name(storage::EXPORTS_DIR), "Markdown exports");
         });
 }
 
@@ -754,7 +773,7 @@ impl Wizard {
         ui.add(
             egui::Label::new(
                 "Keep your files together in Documents, a synced folder or another drive. New notes go in \
-                 Notes database.",
+                 its notes folder.",
             )
             .wrap(),
         );
@@ -762,7 +781,7 @@ impl Wizard {
         match &mut self.again {
             Some(again) => {
                 if !again.change || again.locked.is_some() {
-                    tree(ui, &shown(&again.current));
+                    tree(ui, &shown(&again.current), self.folder.layouts.0);
                 }
                 ui.add_space(6.0);
                 if let Some(why) = &again.locked {

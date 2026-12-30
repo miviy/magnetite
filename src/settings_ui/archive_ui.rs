@@ -95,7 +95,7 @@ impl View {
             refresh = ui.button("Refresh").clicked();
             if icons::labeled_button(ui, Icon::Folder, "Show folder").clicked() {
                 let result = archive::prepare(&st.storage).and_then(|_| {
-                    crate::reminders::open_in_file_manager(&st.storage.root.join(crate::storage::ARCHIVE_DIR))
+                    crate::reminders::open_in_file_manager(&st.storage.dir(crate::storage::ARCHIVE_DIR))
                 });
                 if let Err(e) = result { self.report.warnings = vec![format!("Could not open the archive folder: {e}")]; }
             }

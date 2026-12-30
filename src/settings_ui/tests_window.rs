@@ -877,7 +877,7 @@ fn a_style_for_file_names_waits_until_what_it_is_for_is_chosen() {
     assert!(window.visible("week-1-intro.md"), "{:?}", window.labels);
     window.click_label("Rename everything");
     let to = FileNames { spaces: Spaces::Hyphen, ..style };
-    assert_eq!(window.st.rename_request, Some(crate::notes::restyle::Request { to, backup: true }));
+    assert_eq!(window.st.rename_request, Some(crate::notes::restyle::Request { to, files: true, own: Some(crate::storage::Layout::Lowercase), backup: true }));
     assert!(!window.st.show_settings);
     let _ = std::fs::remove_dir_all(&window.st.storage.root);
 }

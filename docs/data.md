@@ -10,12 +10,12 @@ The first time Magnetite opens, a short welcome asks where to put that folder (D
 
 Settings > Data & storage has **Run the welcome again…** to go through it later; Cancel there puts everything back.
 
-Inside the folder, each kind of data has its own folder. **New note** always saves into `Notes database`. Files created or opened in other folders stay there, so back those folders up separately.
+Inside the folder, each kind of data has its own folder. **New note** always saves into `Notes`. Files created or opened in other folders stay there, so back those folders up separately.
 
 ```text
 Magnetite/
   .magnetite-folder           marks this folder as Magnetite's, with its layout version
-  Notes database/             your notebooks, folders and notes
+  Notes/                      your notebooks, folders and notes
     Shopping.md               a note outside notebooks
     Attachments/              shared image folder, when chosen in Settings
     CS 101/
@@ -59,6 +59,8 @@ Magnetite/
   .magnetite-mcp-activity.jsonl  what AI assistants did, for Settings
 ```
 
+In folders made by Magnetite 0.17 and earlier, `Notes` is called `Notes database`. Updating doesn't rename it. To do that, choose **Rename to Notes** in Settings > Data & storage > File names.
+
 ## File names
 
 Magnetite always shows the title you typed. By default the file has the same name, with only what a file name can't hold changed: "Essay: why?" is saved as `Essay- why-.md` and still shows as "Essay: why?".
@@ -73,7 +75,7 @@ Magnetite always shows the title you typed. By default the file has the same nam
 | Week_1_Intro | `Week_1_Intro.md` |
 | Custom | your choice of letters and what goes between words |
 
-**Format note names** and **Format folder names** choose what the style is for. Code and data files keep their names, as other files may use them. When a name is taken, the next one gets a number, such as `week_1_intro_2.md`.
+**Format note names**, **Format folder names** and **Format Magnetite's own folders** choose what the style is for. Code and data files keep their names, as other files may use them. The last one is for `Notes`, `Tasks` and the others in the Magnetite folder, and for that folder too if it has its usual name: in lowercase, a note is then in `magnetite/notes/cs_101/week_1_intro.md`. When a name is taken, the next one gets a number, such as `week_1_intro_2.md`.
 
 Before anything changes, a preview shows your own notes with their names before and after. Then choose:
 
@@ -82,6 +84,12 @@ Before anything changes, a preview shows your own notes with their names before 
 - **Cancel** changes nothing.
 
 To go back, choose **As typed** and **Rename everything**: the files get their normal names again. If Magnetite or the computer stops part way, Magnetite finishes the renaming the next time it opens the folder. If a file can't be renamed, or another app makes one with the same name meanwhile, all of them get their old names back.
+
+Magnetite 0.17 and earlier can't open a folder whose own folders have the new names. They say so and change nothing. If you go back to one of those versions, also choose **Restore data** for a backup from before.
+
+Anything that names one of these folders by its full path isn't changed: links you made yourself (symbolic links or shortcuts), and pictures, fonts or assistants' picture folders that are inside the Magnetite folder but outside your notes. Point those to the new names.
+
+If the Magnetite folder itself got another name and an AI assistant is set up, copy its setup again from Settings > AI assistants.
 
 Notes stay plain files that other apps can open. A link to a note whose title differs from its file name is written with both, such as `[[week_1_intro|Week 1 Intro]]`, which apps such as Obsidian read too. The titles are kept in `Settings/note-titles.json`, not in the notes. A file you rename in another app shows its new file name as its title.
 
@@ -99,7 +107,7 @@ Notes keep their own format and line endings. Settings, tasks and calendar data 
 
 Keep backups private, especially if calendars contain subscription links. Files you explicitly linked in place, outside documents, custom font files and system dictionaries depend on the other computer having them too.
 
-If an older workspace links its entire Notes database to another folder, back up that folder separately. Magnetite allows edits there but skips automatic recovery and **Rename everything** through the link.
+If an older workspace links its entire notes folder to another folder, back up that folder separately. Magnetite allows edits there but skips automatic recovery and **Rename everything** through the link.
 
 ## Trash
 
@@ -143,7 +151,7 @@ If a save was interrupted before that last step, Magnetite finishes it the next 
 
 If another program edits a note at the same moment, its version is kept as `Draft (external edit).md`; on Windows and on drives that can't swap two files, such as exFAT and network shares, there is a brief moment in which such an edit can still be replaced.
 
-While a file is being saved you may see a hidden `.pending` file beside it and a small `.magnetite-save.json` in `Notes database`, `Tasks`, `Calendar` or `Settings`. Magnetite removes them when the save ends, or the next time it opens.
+While a file is being saved you may see a hidden `.pending` file beside it and a small `.magnetite-save.json` in `Notes`, `Tasks`, `Calendar` or `Settings`. Magnetite removes them when the save ends, or the next time it opens.
 
 If the drive was full or lost power at the wrong moment, a `.pending` file can stay behind without a message. If your latest edit is missing after a crash, look for one and open it in a text editor.
 
@@ -167,7 +175,7 @@ A task or event keeps its versions in the trash and in the archive. Once it is p
 
 ## Links and pictures
 
-Links between notes are stored only as text inside the notes. Magnetite builds its list of links and backlinks from the files when it starts and when they change, so a synced or backed-up `Notes database` folder has everything. When a note gets a new name from its first line, its old name is also remembered in `tasks.json`. Links in files Magnetite couldn't update still open the note.
+Links between notes are stored only as text inside the notes. Magnetite builds its list of links and backlinks from the files when it starts and when they change, so a synced or backed-up notes folder has everything. When a note gets a new name from its first line, its old name is also remembered in `tasks.json`. Links in files Magnetite couldn't update still open the note.
 
 A note's image folder moves with it the same way and is deleted when the trash is emptied. If the note's new place already has an image folder by that name, the two are combined and clashing pictures are numbered.
 

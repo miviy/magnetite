@@ -29,7 +29,7 @@ use super::names::{FileNames, NoteTitles};
 use super::store::{file_identity, hash_str, parent_rel, NoteStore};
 use super::{equivalent_name, path_key, same_spelling};
 use crate::model::TaskStore;
-use crate::storage::{self, Storage};
+use crate::storage::{self, Layout, Storage};
 use crate::trash::Bin;
 
 /// Largest saved plan read.
@@ -72,6 +72,10 @@ struct Plan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub to: FileNames,
+    /// Rename the notes and folders. Otherwise only `own`.
+    pub files: bool,
+    /// How to spell Magnetite's own folders, if that changes.
+    pub own: Option<Layout>,
     /// Make a backup first.
     pub backup: bool,
 }
@@ -97,19 +101,29 @@ pub(crate) struct Renamed {
     pub unlinked: usize,
     /// Notes with earlier versions whose pictures couldn't be followed.
     pub versions: usize,
+    /// Magnetite's own folders have other names.
+    pub own: bool,
+    /// Why something else kept its name.
+    pub kept: Option<String>,
 }
 
 impl Renamed {
     /// Whether everything that belongs to it could be done.
     pub(crate) fn whole(&self) -> bool {
-        self.unlinked + self.versions == 0
+        self.unlinked + self.versions == 0 && self.kept.is_none()
     }
 
     pub(crate) fn message(&self) -> String {
         let done = match self.files {
+            0 if self.own => "Renamed Magnetite's own folders.".to_owned(),
             0 => "Every file already had the right name.".to_owned(),
+            n if self.own => format!("Renamed {n} of your files and folders, and Magnetite's own folders."),
             1 => "Renamed 1 file or folder.".to_owned(),
             n => format!("Renamed {n} files and folders."),
+        };
+        let done = match &self.kept {
+            Some(why) => format!("{done} {why}"),
+            None => done,
         };
         let done = match self.unlinked {
             0 => done,
@@ -549,7 +563,7 @@ fn carry_out(storage: &Storage, mut plan: Plan) -> Result<Renamed, Failure> {
     tests::interrupt().map_err(later)?;
     done(storage).map_err(later)?;
     let beside = |rel: &str| rel.ends_with(ASSETS_SUFFIX) || rel.split('/').any(|p| p == HISTORY_DIR);
-    Ok(Renamed { files: plan.renames.iter().filter(|(rel, _)| !beside(rel)).count(), unlinked, versions })
+    Ok(Renamed { files: plan.renames.iter().filter(|(rel, _)| !beside(rel)).count(), unlinked, versions, ..Default::default() })
 }
 
 fn follow(note: &mut Option<String>, moves: &Moves) -> bool {
@@ -707,7 +721,7 @@ mod tests {
         }
     }
 
-    const UNDER: FileNames = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, notes: true, folders: true };
+    const UNDER: FileNames = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, notes: true, folders: true, own: true };
 
     /// A Magnetite folder with everything that is kept by path.
     fn made(tag: &str) -> PathBuf {

@@ -2,7 +2,8 @@
 //! writes, loading/saving the task store and settings, and the
 //! completed-task archive. Where the folder is, and moving it, is `folder`.
 //!
-//! Layout of the Magnetite folder (see `folder` for its name and place):
+//! Layout of the Magnetite folder (see `folder` for its name and place, and
+//! `layout` for the other spellings of these names):
 //!
 //! ```text
 //! Magnetite/
@@ -31,6 +32,7 @@
 //!   .magnetite.lock     one window or assistant writes at a time
 //! ```
 
+pub mod layout;
 pub(crate) mod recovery;
 pub(crate) mod trash;
 
@@ -38,6 +40,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
+
+pub use layout::Layout;
 
 use crate::events::EventStore;
 use crate::model::{Settings, Task, TaskStore};
@@ -61,6 +65,8 @@ pub const NOTE_TITLES_FILE: &str = "note-titles.json";
 pub const COMMAND_BAR_FILE: &str = "command-bar.json";
 /// A drawing that isn't in its note yet (see `notes::drawing::session`).
 pub const DRAWING_FILE: &str = "drawing-draft.json";
+// The layout's folders. A folder can spell them another way: see `Layout`,
+// and use `Storage::dir` for where one is.
 /// The notes: New note, and everything Notes keeps, goes here.
 pub const NOTES_DIR: &str = "Notes database";
 pub const TASKS_DIR: &str = "Tasks";
@@ -573,13 +579,15 @@ pub(crate) fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
 }
 
 /// Rename just the old opt-in, preserving unrelated and unknown settings.
-/// A server that predates the safer deletion and read rules defaults to
-/// disabled without the original key. Only the window migrates the file.
+/// A server that predates the safer deletion and read rules, or the names
+/// that Magnetite's own folders can have, defaults to disabled without its
+/// key. Only the window migrates the file.
 fn upgrade_assistant_access(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut settings: serde_json::Value = serde_json::from_slice(bytes)?;
     if let Some(mcp) = settings.get_mut("mcp").and_then(serde_json::Value::as_object_mut) {
-        if let Some(enabled) = mcp.remove("enabled") {
-            mcp.insert("enabled_v2".into(), enabled);
+        let first = mcp.remove("enabled");
+        if let Some(enabled) = mcp.remove("enabled_v2").or(first) {
+            mcp.insert("enabled_v3".into(), enabled);
             atomic_write(path, &serde_json::to_vec_pretty(&settings)?)?;
         }
     }
@@ -640,6 +648,8 @@ fn missing(path: &Path) -> Option<String> {
 #[derive(Clone, Debug)]
 pub struct Storage {
     pub root: PathBuf,
+    /// How the folders in it are spelled.
+    pub layout: Layout,
     // A failed load must never turn into an autosave over the only copy.
     task_file_unreadable: std::cell::Cell<bool>,
     settings_file_unreadable: std::cell::Cell<bool>,
@@ -653,6 +663,7 @@ pub struct Storage {
 impl Storage {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            layout: Layout::of(&root),
             root,
             task_file_unreadable: false.into(),
             settings_file_unreadable: false.into(),
@@ -664,61 +675,66 @@ impl Storage {
         }
     }
 
+    /// The folder `dir` of the layout, one of `SUBFOLDERS`.
+    pub fn dir(&self, dir: &'static str) -> PathBuf {
+        self.root.join(self.layout.name(dir))
+    }
+
     pub fn tasks_path(&self) -> PathBuf {
-        self.root.join(TASKS_DIR).join(TASKS_FILE)
+        self.dir(TASKS_DIR).join(TASKS_FILE)
     }
     pub fn task_history_path(&self) -> PathBuf {
-        self.root.join(TASKS_DIR).join(crate::history::tasks::FILE)
+        self.dir(TASKS_DIR).join(crate::history::tasks::FILE)
     }
     pub fn event_history_path(&self) -> PathBuf {
-        self.root.join(CALENDAR_DIR).join(crate::history::events::FILE)
+        self.dir(CALENDAR_DIR).join(crate::history::events::FILE)
     }
     /// The Plan view's days (`plan`).
     pub fn plan_path(&self) -> PathBuf {
-        self.root.join(TASKS_DIR).join(PLAN_FILE)
+        self.dir(TASKS_DIR).join(PLAN_FILE)
     }
     pub fn calendar_path(&self) -> PathBuf {
-        self.root.join(CALENDAR_DIR).join(CALENDAR_FILE)
+        self.dir(CALENDAR_DIR).join(CALENDAR_FILE)
     }
     pub fn settings_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join(SETTINGS_FILE)
+        self.dir(SETTINGS_DIR).join(SETTINGS_FILE)
     }
     /// The documents last opened from outside the Magnetite folder.
     pub fn recent_files_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join(RECENT_FILES_FILE)
+        self.dir(SETTINGS_DIR).join(RECENT_FILES_FILE)
     }
     /// The order the user gave notes and folders in the sidebar.
     pub fn note_order_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join(NOTE_ORDER_FILE)
+        self.dir(SETTINGS_DIR).join(NOTE_ORDER_FILE)
     }
     /// The notes the user pinned and starred.
     pub fn note_marks_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join(NOTE_MARKS_FILE)
+        self.dir(SETTINGS_DIR).join(NOTE_MARKS_FILE)
     }
     /// The titles of notes whose files are named differently.
     pub fn note_titles_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join(NOTE_TITLES_FILE)
+        self.dir(SETTINGS_DIR).join(NOTE_TITLES_FILE)
     }
     /// Renaming every file, until it is finished (`notes::restyle`).
     pub fn renaming_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join("renaming.json")
+        self.dir(SETTINGS_DIR).join("renaming.json")
     }
     pub fn drawing_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join(DRAWING_FILE)
+        self.dir(SETTINGS_DIR).join(DRAWING_FILE)
     }
     pub fn notes_root(&self) -> PathBuf {
-        self.root.join(NOTES_DIR)
+        self.dir(NOTES_DIR)
     }
     /// Where exported tasks and calendars go.
     pub fn exports_dir(&self) -> PathBuf {
-        self.root.join(EXPORTS_DIR)
+        self.dir(EXPORTS_DIR)
     }
 
     /// Create the folders of the layout that are missing.
     pub fn ensure_dirs(&self) -> io::Result<()> {
         let mut result = Ok(());
         for dir in SUBFOLDERS {
-            if let Err(e) = ensure_dir(&self.root.join(dir)) {
+            if let Err(e) = ensure_dir(&self.dir(dir)) {
                 result = result.and(Err(e));
             }
         }
@@ -1013,7 +1029,7 @@ impl Storage {
     }
 
     fn bar_usage_path(&self) -> PathBuf {
-        self.root.join(SETTINGS_DIR).join(COMMAND_BAR_FILE)
+        self.dir(SETTINGS_DIR).join(COMMAND_BAR_FILE)
     }
 
     pub fn load_settings(&self) -> (Settings, Option<String>) {
@@ -1087,7 +1103,7 @@ impl Storage {
             return Err(io::Error::other("Unknown archive folder"));
         }
         let mut path = self.root.clone();
-        for name in [ARCHIVE_DIR, kind] {
+        for name in [self.layout.name(ARCHIVE_DIR), kind] {
             path.push(name);
             match fs::symlink_metadata(&path) {
                 Ok(meta) if !meta.is_dir() => return Err(io::Error::other(format!("Archive/{kind} needs ordinary folders"))),
@@ -1108,7 +1124,7 @@ impl Storage {
         let path = self.archive_dir(kind, create)?.join(ARCHIVE_FILE);
         check_file(&path)?;
         if kind == TASKS_DIR {
-            let old = self.root.join(TASKS_DIR).join(ARCHIVE_FILE);
+            let old = self.dir(TASKS_DIR).join(ARCHIVE_FILE);
             check_file(&old)?;
             if old.try_exists()? {
                 if !create && !path.try_exists()? { return Ok(old); }
@@ -1283,7 +1299,7 @@ pub fn peek_standard_title_bar(root: &Path) -> bool {
     struct TitleBar {
         standard_title_bar: bool,
     }
-    fs::read(root.join(SETTINGS_DIR).join(SETTINGS_FILE))
+    fs::read(Storage::new(root.to_path_buf()).settings_path())
         .ok()
         .and_then(|bytes| serde_json::from_slice::<TitleBar>(&bytes).ok())
         .is_some_and(|t| t.standard_title_bar)
@@ -1293,7 +1309,7 @@ pub fn peek_standard_title_bar(root: &Path) -> bool {
 /// opens so every platform shows it from the start. Settings the window
 /// would refuse to load start with the default, as the window will.
 pub fn peek_app_icon(root: &Path) -> String {
-    peek_settings(&root.join(SETTINGS_DIR).join(SETTINGS_FILE))
+    peek_settings(&Storage::new(root.to_path_buf()).settings_path())
         .map_or(crate::app_icon::DEFAULT, |s| crate::app_icon::find(&s.app_icon).id)
         .to_owned()
 }

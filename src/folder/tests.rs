@@ -202,7 +202,7 @@ fn folders_are_told_apart_by_what_is_in_them() {
     let ours = root.join("ours");
     init(&ours).unwrap();
     assert_eq!(kind(&ours).unwrap(), Kind::Magnetite);
-    assert_eq!(names(&ours), [MARKER, "Archive", "Calendar", "Exports", "Notes database", "Settings", "Tasks"]);
+    assert_eq!(names(&ours), [MARKER, "Archive", "Calendar", "Exports", "Notes", "Settings", "Tasks"]);
     fs::write(ours.join(MARKER), "{ damaged").unwrap();
     assert_eq!(kind(&ours).unwrap(), Kind::Magnetite, "a damaged marker still marks it");
     fs::write(ours.join(MARKER), r#"{"layout": 2}"#).unwrap();
@@ -418,16 +418,16 @@ fn an_emptied_folder_goes_but_one_with_other_files_stays() {
 /// unfinished save.
 fn magnetite_folder(root: &Path) {
     init(root).unwrap();
-    write(&root.join("Notes database/School/Essay.md"), "# Essay\n");
-    write(&root.join("Notes database/Empty folder/.keep"), "");
+    write(&root.join("Notes/School/Essay.md"), "# Essay\n");
+    write(&root.join("Notes/Empty folder/.keep"), "");
     write(&root.join("Tasks/tasks.json"), r#"{"tasks": []}"#);
     write(&root.join("Settings/settings.json"), "{}");
-    fs::write(root.join("Notes database/big.bin"), vec![7u8; 300_000]).unwrap();
+    fs::write(root.join("Notes/big.bin"), vec![7u8; 300_000]).unwrap();
     write(&root.join(LOCK_FILE), "");
     write(&root.join(crate::mcp::bridge::ENDPOINT_FILE), "port");
     write(&root.join("Tasks/.magnetite-123-0.tmp"), "half a save");
     #[cfg(unix)]
-    std::os::unix::fs::symlink("School/Essay.md", root.join("Notes database/Link.md")).unwrap();
+    std::os::unix::fs::symlink("School/Essay.md", root.join("Notes/Link.md")).unwrap();
 }
 
 fn same_tree(a: &Path, b: &Path) {
@@ -489,7 +489,7 @@ fn a_move_on_one_drive_renames_the_folder_in_one_step() {
     let copied = transfer::copy(&plan, &Progress::default()).unwrap();
     assert!(copied.renamed);
     assert!(!from.exists());
-    assert_eq!(read(&to.join("Notes database/School/Essay.md")), "# Essay\n");
+    assert_eq!(read(&to.join("Notes/School/Essay.md")), "# Essay\n");
     assert!(transfer::remove_originals(&copied, &Progress::default()).unwrap().is_empty(), "nothing is left to remove");
     fs::remove_dir_all(root).unwrap();
 }
@@ -510,7 +510,7 @@ fn a_copy_never_lands_in_itself_or_on_something_there() {
     let plan = Plan { source: Source::Folder(from.clone()), to: taken.clone(), mode: Mode::Move, moving: None };
     assert!(transfer::copy(&plan, &Progress::default()).unwrap_err().message().contains("already"));
     assert_eq!(names(&taken), ["report.docx"]);
-    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n", "the original is untouched");
+    assert_eq!(read(&from.join("Notes/School/Essay.md")), "# Essay\n", "the original is untouched");
     // An empty folder made for it is fine.
     let empty = root.join("Empty");
     fs::create_dir(&empty).unwrap();
@@ -531,7 +531,7 @@ fn a_stopped_copy_leaves_nothing_behind() {
     assert_eq!(transfer::copy(&plan, &progress).unwrap_err(), Failure::Stopped);
     assert!(!to.exists());
     assert_eq!(names(&root), ["Magnetite"], "no unfinished copy is left");
-    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n");
+    assert_eq!(read(&from.join("Notes/School/Essay.md")), "# Essay\n");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -697,6 +697,28 @@ fn only_magnetite_s_own_files_make_a_folder_from_before() {
     assert_eq!(kind(&resumed).unwrap(), Kind::Older);
     assert_eq!(prepare(&resumed, false), Ok(Prepared::Converted));
     assert_eq!(read(&resumed.join("Settings/settings.json.corrupt-20261201")), "broken");
+
+    // Someone's own folders aren't Magnetite's, whatever they are called.
+    let theirs = root.join("theirs");
+    for file in ["notes/a.md", "tasks/b.md", "settings/c.md", "Notes/a.md"] {
+        write(&theirs.join(file), "x");
+    }
+    assert_eq!(kind(&theirs).unwrap(), Kind::Other);
+
+    // A folder with the new names that lost its marker keeps them, also
+    // when an older version left a file at its top.
+    for (names, layout) in [(["Notes", "Tasks", "Settings"], Layout::Capitals), (["notes", "tasks", "settings"], Layout::Lowercase)] {
+        let lost = root.join(format!("{layout:?}"));
+        write(&lost.join(names[0]).join("a.md"), "a");
+        write(&lost.join(names[1]).join("tasks.json"), "{}");
+        assert_eq!(kind(&lost).unwrap(), Kind::Magnetite);
+        write(&lost.join("settings.json"), "{}");
+        assert_eq!(kind(&lost).unwrap(), Kind::Older);
+        assert_eq!(prepare(&lost, false), Ok(Prepared::Converted));
+        assert_eq!(Layout::of(&lost), layout);
+        assert_eq!(read(&lost.join(names[0]).join("a.md")), "a");
+        assert!(lost.join(names[2]).join("settings.json").is_file() && !lost.join("Notes database").exists());
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -775,7 +797,7 @@ fn an_original_goes_only_while_it_holds_exactly_what_was_copied() {
     let copied = transfer::copy(&Plan { mode: Mode::Copy, ..plan.clone() }, &Progress::default()).unwrap();
 
     // Same size and date, other bytes (a sync tool that keeps dates).
-    let essay = from.join("Notes database/School/Essay.md");
+    let essay = from.join("Notes/School/Essay.md");
     let when = fs::metadata(&essay).unwrap().modified().unwrap();
     fs::write(&essay, "# Eszay\n").unwrap();
     fs::File::options().write(true).open(&essay).unwrap().set_modified(when).unwrap();
@@ -783,7 +805,7 @@ fn an_original_goes_only_while_it_holds_exactly_what_was_copied() {
     write(&from.join("Tasks/notes-for-later.txt"), "new");
     #[cfg(unix)]
     {
-        let link = from.join("Notes database/Link.md");
+        let link = from.join("Notes/Link.md");
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("Empty folder/.keep", &link).unwrap();
     }
@@ -791,7 +813,7 @@ fn an_original_goes_only_while_it_holds_exactly_what_was_copied() {
     assert!(kept.contains(&essay), "{kept:?}");
     assert!(kept.contains(&from.join("Tasks")), "the folder with something new says so: {kept:?}");
     #[cfg(unix)]
-    assert!(kept.contains(&from.join("Notes database/Link.md")), "a link that leads elsewhere now stays: {kept:?}");
+    assert!(kept.contains(&from.join("Notes/Link.md")), "a link that leads elsewhere now stays: {kept:?}");
     assert_eq!(read(&essay), "# Eszay\n");
     assert_eq!(read(&from.join("Tasks/notes-for-later.txt")), "new");
     assert!(!from.join("Settings/settings.json").exists(), "what was copied as it is goes");
@@ -821,7 +843,7 @@ fn a_new_folder_appears_whole_or_not_at_all() {
     let root = tmp("make-new");
     let new = root.join("Magnetite");
     transfer::make_new(&new).unwrap();
-    assert_eq!(names(&new), [MARKER, "Archive", "Calendar", "Exports", "Notes database", "Settings", "Tasks"]);
+    assert_eq!(names(&new), [MARKER, "Archive", "Calendar", "Exports", "Notes", "Settings", "Tasks"]);
     assert!(transfer::make_new(&new).unwrap_err().message().contains("already"));
     assert!(transfer::make_new(&root.join("missing/Magnetite")).is_err());
     assert_eq!(names(&root), ["Magnetite"], "nothing unfinished is left beside it");
@@ -1073,16 +1095,16 @@ fn a_document_named_like_unfinished_work_is_still_copied() {
     let root = tmp("unfinished-names");
     let (from, to) = (root.join("Magnetite"), root.join("Copy"));
     magnetite_folder(&from);
-    write(&from.join("Notes database/draft.magnetite-copy-ideas.md"), "a note");
-    write(&from.join("Notes database/.magnetite-plan.tmp"), "an attachment");
+    write(&from.join("Notes/draft.magnetite-copy-ideas.md"), "a note");
+    write(&from.join("Notes/.magnetite-plan.tmp"), "an attachment");
     // What a crash leaves: a copy's hidden folder and a save's temp file.
-    write(&from.join("Notes database/.Old.magnetite-copy-12-0/x.md"), "half a copy");
+    write(&from.join("Notes/.Old.magnetite-copy-12-0/x.md"), "half a copy");
     write(&from.join(MOVED_FILE), "a move's mark");
     let plan = Plan { source: Source::Folder(from.clone()), to: to.clone(), mode: Mode::Copy, moving: None };
     transfer::copy(&plan, &Progress::default()).unwrap();
-    assert_eq!(read(&to.join("Notes database/draft.magnetite-copy-ideas.md")), "a note");
-    assert_eq!(read(&to.join("Notes database/.magnetite-plan.tmp")), "an attachment");
-    assert!(!to.join("Notes database/.Old.magnetite-copy-12-0").exists());
+    assert_eq!(read(&to.join("Notes/draft.magnetite-copy-ideas.md")), "a note");
+    assert_eq!(read(&to.join("Notes/.magnetite-plan.tmp")), "an attachment");
+    assert!(!to.join("Notes/.Old.magnetite-copy-12-0").exists());
     assert!(!to.join("Tasks/.magnetite-123-0.tmp").exists());
     assert!(!to.join(MOVED_FILE).exists());
     fs::remove_dir_all(root).unwrap();
@@ -1122,14 +1144,14 @@ fn originals_go_only_while_the_new_folder_is_the_copy() {
     init(&to).unwrap();
     assert!(!copied.made.as_ref().is_some_and(|made| made.is_at(&to)));
     assert!(transfer::remove_originals(&copied, &Progress::default()).is_err());
-    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n", "nothing was removed");
+    assert_eq!(read(&from.join("Notes/School/Essay.md")), "# Essay\n", "nothing was removed");
     // Back: an original whose copy was deleted meanwhile stays.
     fs::remove_dir_all(&to).unwrap();
     fs::rename(root.join("Elsewhere/Aside"), &to).unwrap();
-    fs::remove_file(to.join("Notes database/School/Essay.md")).unwrap();
+    fs::remove_file(to.join("Notes/School/Essay.md")).unwrap();
     let kept = transfer::remove_originals(&copied, &Progress::default()).unwrap();
-    assert!(kept.contains(&from.join("Notes database/School/Essay.md")), "{kept:?}");
-    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n");
+    assert!(kept.contains(&from.join("Notes/School/Essay.md")), "{kept:?}");
+    assert_eq!(read(&from.join("Notes/School/Essay.md")), "# Essay\n");
     assert!(!from.join("Tasks/tasks.json").exists(), "the rest went");
     fs::remove_dir_all(root).unwrap();
 }
@@ -1222,11 +1244,11 @@ fn an_original_stays_when_its_copy_isn_t_what_was_copied_anymore() {
     let copied = transfer::copy(&plan, &Progress::default()).unwrap();
     // A sync app put another file at the copy's name; the new folder was
     // given its look, as it is before the originals go.
-    write(&to.join("Notes database/School/Essay.md"), "# Someone else's\n");
+    write(&to.join("Notes/School/Essay.md"), "# Someone else's\n");
     write(&to.join(SETTINGS_DIR).join(crate::storage::SETTINGS_FILE), r#"{"theme": "Dark"}"#);
     let kept = transfer::remove_originals(&copied, &Progress::default()).unwrap();
-    assert!(kept.contains(&from.join("Notes database/School/Essay.md")), "{kept:?}");
-    assert_eq!(read(&from.join("Notes database/School/Essay.md")), "# Essay\n");
+    assert!(kept.contains(&from.join("Notes/School/Essay.md")), "{kept:?}");
+    assert_eq!(read(&from.join("Notes/School/Essay.md")), "# Essay\n");
     assert!(!from.join(SETTINGS_DIR).join(crate::storage::SETTINGS_FILE).exists(), "the settings went");
     assert!(!from.join("Tasks/tasks.json").exists(), "the rest went");
     fs::remove_dir_all(root).unwrap();
@@ -1300,7 +1322,7 @@ fn a_copied_workspace_resumes_without_the_original_folder() {
     assert_eq!(fs::read(copy.notes.root.join("Study/Chart.assets/plot.png")).unwrap(), image);
     assert_eq!(copy.notes.restore(&copy.notes.trash_items()[0].0).unwrap(), "Study/Discard.txt");
     drop(copy);
-    fs::remove_file(to.join(NOTES_DIR).join(&note)).unwrap();
+    fs::remove_file(to.join("Notes").join(&note)).unwrap();
     assert!(AppState::new(Storage::new(to)).open_note.is_none());
     fs::remove_dir_all(base).unwrap();
 }

@@ -35,7 +35,7 @@ fn key_of(line: &[u8]) -> Option<u64> {
 
 impl Storage {
     pub fn trash_path(&self, bin: Bin) -> PathBuf {
-        self.root.join(bin.dir()).join(TRASH_FILE)
+        self.dir(bin.dir()).join(TRASH_FILE)
     }
 
     fn trash_lines(&self, bin: Bin, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
@@ -206,7 +206,7 @@ impl Storage {
     }
 
     fn trash_check(&self, bin: Bin) -> PathBuf {
-        self.root.join(bin.dir()).join(TRASH_CHECK)
+        self.dir(bin.dir()).join(TRASH_CHECK)
     }
 
     /// Auto-delete was turned off: turned on again, it starts over.

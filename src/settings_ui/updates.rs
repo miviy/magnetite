@@ -179,8 +179,17 @@ pub fn ask(ctx: &egui::Context, st: &mut AppState) {
         Ask::Install(r) => (
             format!("Back up before updating to {}?", r.version),
             format!("Magnetite can save a copy of everything in your Magnetite folder, and of version {current}, in {dir}. You can go back to them from here later."),
-            "Back up and install",
+            Some("Back up and install"),
             Some("Install without a backup"),
+        ),
+        Ask::GoBack(saved) if !backup::opens(saved.version, &plan.data) => (
+            format!("Magnetite {} can't open this folder", saved.version),
+            format!(
+                "Magnetite's own folders have new names that version {} doesn't know. To go back to it, use Restore data for a backup from before the names changed, then switch.",
+                saved.version
+            ),
+            None,
+            None,
         ),
         Ask::GoBack(saved) => (
             format!("Switch to Magnetite {}?", saved.version),
@@ -188,7 +197,7 @@ pub fn ask(ctx: &egui::Context, st: &mut AppState) {
                 "Magnetite restarts in version {}. Your notes, tasks and calendar stay as they are now. Anything only version {current} understands may be lost when the other version saves, so back up first. The backup goes in {dir}.",
                 saved.version
             ),
-            "Back up and switch",
+            Some("Back up and switch"),
             Some("Switch without a backup"),
         ),
         Ask::Restore(saved, request) => (
@@ -198,7 +207,7 @@ pub fn ask(ctx: &egui::Context, st: &mut AppState) {
                 shown(request.target.path()),
                 shown(&plan.data)
             ),
-            "Restore",
+            Some("Restore"),
             None,
         ),
     };
@@ -212,13 +221,13 @@ pub fn ask(ctx: &egui::Context, st: &mut AppState) {
         ui.add(egui::Label::new(text).wrap());
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
-            if primary_button(ui, yes).clicked() {
+            if yes.is_some_and(|yes| primary_button(ui, yes).clicked()) {
                 chosen = Some(true);
             }
             if no.is_some_and(|no| button(ui, no).clicked()) {
                 chosen = Some(false);
             }
-            close = button(ui, "Cancel").clicked();
+            close = button(ui, if yes.is_some() { "Cancel" } else { "Close" }).clicked();
         });
     });
     // A quick tap in Settings raises it over a question opened by the same tap.

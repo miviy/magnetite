@@ -4,7 +4,7 @@
 //! recent list on the notes home page).
 //!
 //! Only the file itself is ever written (see `notes::outside`). What needs
-//! the Notes database (version history, note links, pictures, renaming)
+//! the notes folder (version history, note links, pictures, renaming)
 //! isn't offered; Copy into notes makes a note of it for that.
 use super::*;
 use crate::notes::outside::{self as file, Disk, OutsideDoc, Place};
@@ -82,7 +82,7 @@ pub(super) fn keep(st: &mut AppState, keep: Keep) {
 // Opening
 // ---------------------------------------------------------------------------
 
-/// Open the file at `path`: as a note when it is in the Notes database,
+/// Open the file at `path`: as a note when it is in the notes folder,
 /// otherwise as a document from another folder. Returns whether it opened
 /// (otherwise the reason was shown).
 pub(crate) fn open_path(st: &mut AppState, path: &Path) -> bool {
@@ -423,7 +423,7 @@ pub(super) fn page(ui: &mut egui::Ui, st: &mut AppState) {
             actions.push(Action::Link(link));
         }
         if !out.dropped.is_empty() {
-            st.toast_err("Pictures can be added only to notes in your Notes database. Copy this document into your notes first.");
+            st.toast_err("Pictures can be added only to notes in your notes folder. Copy this document into your notes first.");
         }
         for request in out.images {
             image_request(st, request);
@@ -502,7 +502,7 @@ fn view_controls(ui: &mut egui::Ui, st: &mut AppState, wide: bool, actions: &mut
 }
 
 /// The document's name and folder, right to left. The folder says the file
-/// isn't in the Notes database, and where it is.
+/// isn't in the notes folder, and where it is.
 fn location(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Action>) {
     let Some(doc) = st.outside.as_ref() else { return };
     if ui.available_width() < 72.0 {
@@ -511,7 +511,7 @@ fn location(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<A
     ui.add_space(12.0);
     let name = ui.add(egui::Label::new(RichText::new(&doc.name).size(14.0)).truncate());
     name.on_hover_text(format!(
-        "{}\n\nOpened from outside your Magnetite folder. Only this file is changed: it has no version history, and new notes still go to your Notes database.",
+        "{}\n\nOpened from outside your Magnetite folder. Only this file is changed: it has no version history, and new notes still go to your notes folder.",
         file::shown(&doc.path)
     ));
     if ui.available_width() >= 120.0 {
@@ -533,7 +533,7 @@ fn location(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<A
 fn more_menu(ui: &mut egui::Ui, doc: &OutsideDoc, source: Option<bool>, print_keys: &str, actions: &mut Vec<Action>) {
     ui.set_min_width(220.0);
     let copy = ui.button("Copy into notes").on_hover_text(
-        "Makes a note of this document in your Notes database and opens it there, with version history and links. Unsaved changes are saved to this file first where they can be; where they can\u{2019}t, the note keeps them.",
+        "Makes a note of this document in your notes folder and opens it there, with version history and links. Unsaved changes are saved to this file first where they can be; where they can\u{2019}t, the note keeps them.",
     );
     if copy.clicked() {
         actions.push(Action::Outside(Cmd::CopyIntoNotes));
@@ -636,13 +636,13 @@ fn notice(ui: &mut egui::Ui, st: &AppState, pal: &Palette, actions: &mut Vec<Act
                         (
                             "Use the file as it is",
                             "Show the file as it is now, which may be incomplete. Your changes here are dropped.",
-                            "Save your version as a new note in your Notes database, then show the file as it is now",
+                            "Save your version as a new note in your notes folder, then show the file as it is now",
                         )
                     } else {
                         (
                             "Use theirs",
                             "Show the file as the other app saved it. Your changes here are dropped.",
-                            "Save your version as a new note in your Notes database, then show the file as the other app saved it",
+                            "Save your version as a new note in your notes folder, then show the file as the other app saved it",
                         )
                     };
                     if ui.button(label).on_hover_text(theirs).clicked() {
@@ -786,7 +786,7 @@ fn keep_both(st: &mut AppState) {
     }
 }
 
-/// Whether `text` fits in a note (one the Notes database opens); says why
+/// Whether `text` fits in a note (one the notes folder opens); says why
 /// not.
 fn fits_in_notes(st: &mut AppState, text: &str) -> bool {
     let why = if text.len() as u64 > crate::notes::store::MAX_EDIT_BYTES {
@@ -877,7 +877,7 @@ pub(super) fn follow_link(ui: &egui::Ui, st: &mut AppState, raw: &str) {
     } else {
         let opened = open_path(st, &path);
         let Some(anchor) = target.anchor.as_deref() else { return };
-        // A link into the Notes database opened a note.
+        // A link into the notes folder opened a note.
         let jump = |st: &mut AppState| if st.outside.is_some() { jump_to_heading(st, anchor) } else { jump_to_anchor(st, anchor) };
         if opened {
             jump(st);
@@ -957,7 +957,7 @@ fn image_request(st: &mut AppState, request: Request) {
             }
         }
         Request::Locate(_) | Request::Use(..) | Request::CopyIn(..) => {
-            st.toast_err("Pictures can be changed only in notes in your Notes database. Copy this document into your notes first.");
+            st.toast_err("Pictures can be changed only in notes in your notes folder. Copy this document into your notes first.");
         }
         // Only notes offer it.
         Request::EditDrawing(..) => {}
