@@ -79,7 +79,7 @@ clippy, cargo-deny, CodeQL, Codecov, Dependabot alerts, secret scanning.
 ## Pull requests
 
 1. Open a PR for each completed feature. Request `@coderabbitai review` unless already running.
-   Codex review is also available if requested or needed.
+   @Codex review and @Claude review is also available if requested or needed.
 2. Address findings and request another review after fixes. Never merge an unreviewed PR.
 3. Once the requested reviews are clean and required checks pass for the same commit,
    merge without asking again using `scripts/merge-pr.sh <number> <reviewed-sha>`.
