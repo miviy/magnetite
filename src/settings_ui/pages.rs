@@ -16,7 +16,7 @@ use crate::model::{DueStart, ImageStorage, Settings};
 /// The sidebar: groups of pages under a heading.
 pub(super) const NAV: [(&str, &[SettingsTab]); 3] = [
     ("Personalize", &[SettingsTab::General, SettingsTab::Appearance, SettingsTab::Fonts, SettingsTab::Layout]),
-    ("Apps", &[SettingsTab::Tasks, SettingsTab::Calendar, SettingsTab::Notes, SettingsTab::Focus]),
+    ("Apps", &[SettingsTab::Tasks, SettingsTab::Calendar, SettingsTab::Notes, SettingsTab::Focus, SettingsTab::CommandBar]),
     (
         "System",
         &[SettingsTab::Notifications, SettingsTab::Shortcuts, SettingsTab::Mcp, SettingsTab::Advanced, SettingsTab::Archive, SettingsTab::Updates],
@@ -39,6 +39,7 @@ impl SettingsTab {
             Self::Calendar => "Calendar",
             Self::Notes => "Notes",
             Self::Focus => "Focus timer",
+            Self::CommandBar => "Command bar",
             Self::Notifications => "Notifications",
             Self::Shortcuts => "Shortcuts",
             Self::Mcp => "AI assistants",
@@ -58,6 +59,7 @@ impl SettingsTab {
             Self::Calendar => Icon::Calendar,
             Self::Notes => Icon::Page,
             Self::Focus => Icon::Timer,
+            Self::CommandBar => Icon::Find,
             Self::Notifications => Icon::Bell,
             Self::Shortcuts => Icon::Keyboard,
             Self::Mcp => Icon::Plug,
@@ -78,6 +80,7 @@ impl SettingsTab {
             Self::Calendar => "The calendar's views, its time grid and new events.",
             Self::Notes => "Writing, code, documents, daily notes, links and pictures.",
             Self::Focus => "Focus sessions and breaks, and what the timer shows.",
+            Self::CommandBar => "What the command bar finds, understands and shows.",
             Self::Notifications => "Desktop alerts for reminders and the focus timer.",
             Self::Shortcuts => "Change, add or remove the keys for any action.",
             Self::Mcp => "Let AI assistants such as Claude use your tasks, calendar and notes, and decide what they may do.",
@@ -88,7 +91,7 @@ impl SettingsTab {
     }
 
     /// Extra words a search for this page may use.
-    fn words(self) -> &'static str {
+    pub(super) fn words(self) -> &'static str {
         match self {
             Self::General => "preferences startup",
             Self::Appearance => "look dark light colour color theme",
@@ -98,6 +101,7 @@ impl SettingsTab {
             Self::Calendar => "events schedule",
             Self::Notes => "editor markdown documents writing",
             Self::Focus => "pomodoro timer break",
+            Self::CommandBar => "palette search launcher quick",
             Self::Notifications => "alerts reminders",
             Self::Shortcuts => "keys hotkeys keyboard",
             Self::Mcp => "mcp ai claude chatgpt codex assistant",
@@ -295,6 +299,21 @@ pub(super) const INDEX: &[Entry] = &[
     e(T::Focus, "Sessions", "Count sessions on tasks", "pomodoro tally"),
     e(T::Focus, "While it runs", "Show seconds", "pomodoro countdown power battery"),
     e(T::Focus, "While it runs", "Show the task", "pomodoro name"),
+    e(T::CommandBar, "Results", "Search in", "palette sources commands settings tasks notes events hide order"),
+    e(T::CommandBar, "Results", "Order of results", "palette ranking sort best match first"),
+    e(T::CommandBar, "Results", "Forgive typos", "palette misspelled spelling mistakes fuzzy"),
+    e(T::CommandBar, "Results", "Learn what you use", "palette often recent frequent history suggestions privacy"),
+    e(T::CommandBar, "Results", "Clear what it learned", "palette history forget reset privacy"),
+    e(T::CommandBar, "What you type", "Quick answers", "palette calculator math sums units convert percent dates"),
+    e(T::CommandBar, "What you type", "Plain language", "palette natural language requests remind me"),
+    e(T::CommandBar, "What you type", "Text nothing matches", "palette create fallback new task note event"),
+    e(T::CommandBar, "Creating", "Open what you create", "palette new task event"),
+    e(T::CommandBar, "Creating", "Notebook for new notes", "palette folder where default"),
+    e(T::CommandBar, "When it opens", "Before you type", "palette empty home suggested up next recent favourites"),
+    e(T::CommandBar, "When it opens", "Keep the last search", "palette remember query"),
+    e(T::CommandBar, "When it opens", "Size", "palette big small compact large width"),
+    e(T::CommandBar, "Aliases", "Aliases", "palette abbreviations keywords shortcuts snippets"),
+    e(T::CommandBar, "Favourites", "Favourites", "palette pinned favorites starred"),
     e(T::Notifications, "Desktop notifications", "Desktop notifications", "alerts system banners"),
     e(T::Notifications, "Desktop notifications", "Test notification", "try sample"),
     e(T::Notifications, "Task reminders", "Tasks with a due time", "default reminder early before minutes hours notify"),
@@ -558,6 +577,12 @@ pub(super) fn reset(tab: SettingsTab, s: &mut Settings, d: &Settings) {
             s.pomodoro_show_seconds = d.pomodoro_show_seconds;
             s.pomodoro_show_task = d.pomodoro_show_task;
         }
+        SettingsTab::CommandBar => {
+            // What the user wrote or picked there stays, as notes would.
+            let own = std::mem::replace(&mut s.command_bar, d.command_bar.clone());
+            s.command_bar.aliases = own.aliases;
+            s.command_bar.favourites = own.favourites;
+        }
         SettingsTab::Notifications => {
             s.notifications = d.notifications;
             s.task_reminder_min = d.task_reminder_min;
@@ -602,7 +627,7 @@ mod tests {
             assert_eq!(pages.iter().filter(|p| *p == page).count(), 1, "{page:?}");
             assert!(!page.label().is_empty() && !page.about().is_empty());
         }
-        assert_eq!(pages.len(), 14);
+        assert_eq!(pages.len(), 15);
     }
 
     #[test]

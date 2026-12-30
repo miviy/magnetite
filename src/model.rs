@@ -1593,6 +1593,9 @@ pub struct Settings {
     pub startup_task_home: bool,
     /// The Calendar section shows its home page instead of `calendar_view`.
     pub calendar_at_home: bool,
+
+    /// The command bar.
+    pub command_bar: crate::palette::config::CommandBar,
 }
 
 /// How code blocks in notes look, and what typing in one does. Read through
@@ -2052,6 +2055,7 @@ impl Default for Settings {
             note_home: Default::default(),
             startup_task_home: false,
             calendar_at_home: false,
+            command_bar: Default::default(),
         }
     }
 }

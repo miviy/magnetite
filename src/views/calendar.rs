@@ -936,7 +936,7 @@ fn move_task(st: &mut AppState, id: Id, day: Option<NaiveDate>) {
 
 /// Give a task a due date and a time of day (`None` keeps it all day). The
 /// reminder moves by the same amount, like a drag between days.
-fn set_due(st: &mut AppState, id: Id, day: NaiveDate, time: Option<NaiveTime>) {
+pub(crate) fn set_due(st: &mut AppState, id: Id, day: NaiveDate, time: Option<NaiveTime>) {
     let Some(orig) = st.store.task(id) else { return };
     let mut t = orig.clone();
     let before = t.due_datetime();

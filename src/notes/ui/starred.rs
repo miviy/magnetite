@@ -19,14 +19,14 @@ pub(super) struct Section {
     scroll: (f32, f32),
 }
 
-pub(super) fn pin(st: &mut AppState, rel: &str, on: bool) {
+pub(crate) fn pin(st: &mut AppState, rel: &str, on: bool) {
     if st.notes.set_pinned(rel, on) {
         st.notes_ui.scroll_to = Some(rel.to_owned());
         st.toast(format!("{} \u{201c}{}\u{201d}", if on { "Pinned" } else { "Unpinned" }, st.notes.label(rel)));
     }
 }
 
-pub(super) fn star(st: &mut AppState, rel: &str, on: bool) {
+pub(crate) fn star(st: &mut AppState, rel: &str, on: bool) {
     if st.notes.set_starred(rel, on) {
         let hidden = on && !st.settings.note_sidebar.shown::<NoteNav>().contains(&NoteNav::Starred);
         let hint = if hidden { ". The Starred section is hidden; show it in Settings > Layout" } else { "" };

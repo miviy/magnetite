@@ -15,7 +15,7 @@ use crate::views::calendar::editor::time_combo;
 use crate::views::kanban::GroupBy;
 
 /// Choices for how long from now a due time starts, in minutes.
-const DUE_AFTER_CHOICES: [u32; 7] = [15, 30, 60, 120, 180, 240, 480];
+pub(super) const DUE_AFTER_CHOICES: [u32; 7] = [15, 30, 60, 120, 180, 240, 480];
 
 pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
     if !s.tasks_section {
@@ -137,7 +137,7 @@ pub(super) fn tasks(ui: &mut Ui, s: &mut Settings, d: &Settings) {
 }
 
 /// "15 minutes", "1 hour", "2 hours".
-fn minutes_label(m: u32) -> String {
+pub(super) fn minutes_label(m: u32) -> String {
     match m {
         1 => "1 minute".into(),
         60 => "1 hour".into(),

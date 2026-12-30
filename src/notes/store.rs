@@ -25,7 +25,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -339,28 +339,7 @@ impl NoteStore {
     /// Convert a relative `/` path to an absolute path, rejecting anything
     /// that would escape the notes root.
     pub fn abs(&self, rel: &str) -> io::Result<PathBuf> {
-        let mut p = self.root.clone();
-        if rel.starts_with('/') {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a notebook-relative path"));
-        }
-        for part in rel.split('/').filter(|s| !s.is_empty()) {
-            let comp = Path::new(part);
-            let mut comps = comp.components();
-            match (comps.next(), comps.next()) {
-                (Some(Component::Normal(_)), None) => {
-                    p.push(part);
-                    match fs::symlink_metadata(&p) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Linked files and folders are outside the notebook tree"));
-                        }
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                        _ => {}
-                    }
-                }
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path: {rel}"))),
-            }
-        }
-        Ok(p)
+        path_in(&self.root, rel)
     }
 
     /// Forget the saved orders of folders that are gone. One that can't be
@@ -1429,36 +1408,32 @@ impl NoteStore {
         }
         Ok(true)
     }
+}
 
-    /// Return the first matching line of each searchable text document.
-    /// Returns (rel, line number (1-based), line text) for up to
-    /// `limit` hits. `needle_lower` must be lowercase.
-    pub fn search(&self, needle_lower: &str, limit: usize) -> Vec<(String, usize, String)> {
-        let mut out = Vec::new();
-        if needle_lower.is_empty() {
-            return out;
-        }
-        // Names compare in one composition (é typed or decomposed alike).
-        let name_needle = display_name(needle_lower);
-        let mut bytes = Vec::new();
-        for e in self.notes() {
-            if out.len() >= limit {
-                break;
-            }
-            if crate::model::contains_ci(&display_name(&e.label()), &name_needle) {
-                out.push((e.rel.clone(), 0, e.label().into_owned()));
-                continue;
-            }
-            if e.len > MAX_EDIT_BYTES {
-                continue;
-            }
-            let Ok(file) = self.abs(&e.rel).and_then(fs::File::open) else { continue };
-            if let Some((number, snippet)) = first_text_match(file, needle_lower, &mut bytes) {
-                out.push((e.rel.clone(), number, snippet));
-            }
-        }
-        out
+/// Where `rel` is under `root`; never through a link, or outside it.
+fn path_in(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    let mut p = root.to_owned();
+    if rel.starts_with('/') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a notebook-relative path"));
     }
+    for part in rel.split('/').filter(|s| !s.is_empty()) {
+        let comp = Path::new(part);
+        let mut comps = comp.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => {
+                p.push(part);
+                match fs::symlink_metadata(&p) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Linked files and folders are outside the notebook tree"));
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path: {rel}"))),
+        }
+    }
+    Ok(p)
 }
 
 /// A note that a search for several words found.
@@ -1470,18 +1445,35 @@ pub struct Hit {
     pub line: Option<(usize, String)>,
 }
 
-impl NoteStore {
+/// The notes as they were listed, to look inside without the store: a long
+/// search can run on another thread.
+pub struct Searcher {
+    root: PathBuf,
+    files: Vec<SearchFile>,
+}
+
+struct SearchFile {
+    rel: String,
+    /// The composed name it goes by.
+    name: String,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Searcher {
     /// Every note with all of `terms` (lowercase) in its name or text, the
     /// best first: by name, then with them on one line, then the latest.
-    pub fn search_all(&self, terms: &[String], wanted: impl Fn(&str) -> bool) -> Vec<Hit> {
+    /// `None` as soon as `go_on` says to stop.
+    pub fn run(self, terms: &[String], go_on: impl Fn() -> bool) -> Option<Vec<Hit>> {
         let named: Vec<_> = terms.iter().map(|t| display_name(t)).collect();
         let mut found = Vec::new();
         let mut bytes = Vec::new();
-        for e in self.notes().filter(|e| wanted(&e.rel)) {
-            let label = e.label();
-            let name = display_name(&label);
+        for e in self.files {
+            if !go_on() {
+                return None;
+            }
             // The words still to be found in the text.
-            let rest: Vec<bool> = named.iter().map(|t| !crate::model::contains_ci(&name, t)).collect();
+            let rest: Vec<bool> = named.iter().map(|t| !crate::model::contains_ci(&e.name, t)).collect();
             if !rest.contains(&true) {
                 found.push((0, e, None));
                 continue;
@@ -1489,13 +1481,26 @@ impl NoteStore {
             if e.len > MAX_EDIT_BYTES {
                 continue;
             }
-            let Ok(file) = self.abs(&e.rel).and_then(fs::File::open) else { continue };
+            let Ok(file) = path_in(&self.root, &e.rel).and_then(fs::File::open) else { continue };
             if let Some((count, line)) = best_line(file, terms, &rest, &mut bytes) {
                 found.push((1 + terms.len() - count, e, Some(line)));
             }
         }
         found.sort_by(|(a, x, _), (b, y, _)| a.cmp(b).then_with(|| y.modified.cmp(&x.modified)).then_with(|| x.rel.cmp(&y.rel)));
-        found.into_iter().map(|(_, e, line)| Hit { rel: e.rel.clone(), line }).collect()
+        Some(found.into_iter().map(|(_, e, line)| Hit { rel: e.rel, line }).collect())
+    }
+}
+
+impl NoteStore {
+    pub fn searcher(&self, wanted: impl Fn(&str) -> bool) -> Searcher {
+        let files = self.notes().filter(|e| wanted(&e.rel));
+        let files = files.map(|e| SearchFile { rel: e.rel.clone(), name: display_name(&e.label()).into(), modified: e.modified, len: e.len });
+        Searcher { root: self.root.clone(), files: files.collect() }
+    }
+
+    /// [`Searcher::run`] here and now.
+    pub fn search_all(&self, terms: &[String], wanted: impl Fn(&str) -> bool) -> Vec<Hit> {
+        self.searcher(wanted).run(terms, || true).unwrap_or_default()
     }
 }
 
@@ -1554,28 +1559,6 @@ fn trash_names(root: &Path) -> io::Result<Vec<String>> {
         }
     }
     Ok(names)
-}
-
-fn first_text_match(file: fs::File, needle: &str, bytes: &mut Vec<u8>) -> Option<(usize, String)> {
-    // The file may have grown since the last directory scan.
-    let mut reader = BufReader::new(file).take(MAX_EDIT_BYTES + 1);
-    let mut hit = None;
-    for number in 1.. {
-        bytes.clear();
-        if reader.read_until(b'\n', bytes).ok()? == 0 { break; }
-        if reader.limit() == 0 || bytes.contains(&0) || (number == 1 && not_text(bytes).is_some()) {
-            return None;
-        }
-        // A NUL later in the file also disqualifies a hit. Decode and match
-        // lines only until we have a snippet, then finish the byte checks.
-        if hit.is_some() { continue; }
-        let line = String::from_utf8_lossy(bytes);
-        let line = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
-        if crate::model::contains_ci(line, needle) {
-            hit = Some((number, line.trim().chars().take(140).collect()));
-        }
-    }
-    hit
 }
 
 /// Why `bytes` can't be edited as text, if they can't: a NUL byte near the
@@ -1802,6 +1785,11 @@ fn scan_dir(dir: &Path, rel_prefix: &str, depth: usize, notebook: usize, look: &
 mod tests {
     use super::*;
 
+    /// Notes with `word` in their text: path, line and what it says.
+    fn found(notes: &NoteStore, word: &str) -> Vec<(String, usize, String)> {
+        notes.search_all(&[word.to_owned()], |_| true).into_iter().filter_map(|h| h.line.map(|(n, line)| (h.rel, n, line))).collect()
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("tempo-notes-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
@@ -1982,9 +1970,8 @@ mod tests {
         bytes.extend_from_slice(b"\r\n\xff\r\n  MATCH \xff  \r\nmatch again");
         fs::write(root.join("Draft.md"), bytes).unwrap();
         notes.scan();
-        assert_eq!(notes.search("match", 1), vec![("Draft.md".into(), 3, "MATCH �".into())]);
-        assert_eq!(notes.search("again", 1), vec![("Draft.md".into(), 4, "match again".into())]);
-        assert!(notes.search("match", 0).is_empty());
+        assert_eq!(found(&notes, "match"), vec![("Draft.md".into(), 3, "MATCH �".into())]);
+        assert_eq!(found(&notes, "again"), vec![("Draft.md".into(), 4, "match again".into())]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2018,7 +2005,7 @@ mod tests {
         assert_eq!(moved, "CS 101/Second.md");
         assert!(s.move_to("CS 101", "CS 101/Lectures").is_err());
 
-        let hits = s.search("hello", 10);
+        let hits = found(&s, "hello");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1, 2);
 
@@ -2338,10 +2325,10 @@ mod tests {
         assert!(s.open("wide.txt").unwrap_err().to_string().contains("UTF-16"));
         assert_eq!(s.open("ok.txt").unwrap().text, "hello");
         // Search reads only what can be edited.
-        assert!(s.search("binary", 10).is_empty());
-        assert!(s.search("aaaa", 10).is_empty());
-        assert!(s.search("candidate", 10).is_empty());
-        assert_eq!(s.search("hello", 10).len(), 1);
+        assert!(found(&s, "binary").is_empty());
+        assert!(found(&s, "aaaa").is_empty());
+        assert!(found(&s, "candidate").is_empty());
+        assert_eq!(found(&s, "hello").len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

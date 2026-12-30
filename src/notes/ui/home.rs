@@ -162,7 +162,7 @@ impl Page {
 }
 
 /// `None` for a time no calendar has (a damaged or foreign disk can claim one).
-fn local_time(t: SystemTime) -> Option<NaiveDateTime> {
+pub(crate) fn local_time(t: SystemTime) -> Option<NaiveDateTime> {
     let secs = match t.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).ok()?,
         Err(e) => i64::try_from(e.duration().as_secs()).ok()?.checked_neg()?,

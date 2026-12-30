@@ -66,6 +66,7 @@ Add a class once and it repeats all term. Task deadlines show beside your events
 
 ## And more
 
+- A [command bar](docs/customizing.md#command-bar) that finds, creates and changes things, and does quick math
 - Reminders and a focus timer
 - [Themes, fonts, layout and shortcuts](docs/customizing.md) you can change
 - [Vim mode](docs/writing.md#vim-mode) for notes

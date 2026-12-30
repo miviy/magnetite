@@ -57,6 +57,8 @@ pub const RECENT_FILES_FILE: &str = "recent-files.json";
 pub const NOTE_ORDER_FILE: &str = "note-order.json";
 pub const NOTE_MARKS_FILE: &str = "note-marks.json";
 pub const NOTE_TITLES_FILE: &str = "note-titles.json";
+/// What was used from the command bar (`palette::usage`).
+pub const COMMAND_BAR_FILE: &str = "command-bar.json";
 /// A drawing that isn't in its note yet (see `notes::drawing::session`).
 pub const DRAWING_FILE: &str = "drawing-draft.json";
 /// The notes: New note, and everything Notes keeps, goes here.
@@ -1000,6 +1002,20 @@ impl Storage {
         Ok(())
     }
 
+    /// What the command bar learned. It only orders results, so a file that
+    /// can't be read is started over.
+    pub fn load_bar_usage(&self) -> crate::palette::usage::Usage {
+        fs::read(self.bar_usage_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    pub fn save_bar_usage(&self, usage: &crate::palette::usage::Usage) -> io::Result<()> {
+        atomic_write(&self.bar_usage_path(), &serde_json::to_vec(usage).map_err(io::Error::other)?)
+    }
+
+    fn bar_usage_path(&self) -> PathBuf {
+        self.root.join(SETTINGS_DIR).join(COMMAND_BAR_FILE)
+    }
+
     pub fn load_settings(&self) -> (Settings, Option<String>) {
         let path = self.settings_path();
         self.settings_file_unreadable.set(false);
@@ -1302,6 +1318,7 @@ pub fn sanitize_settings(mut s: Settings) -> Settings {
     }
     crate::fonts::sanitize(&mut s.fonts);
     crate::customize::update_toolbar(&mut s);
+    s.command_bar.sanitize();
     if !(0.2..=5.0).contains(&s.zoom) || !s.zoom.is_finite() {
         s.zoom = d.zoom;
     }

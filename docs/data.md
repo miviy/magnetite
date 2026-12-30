@@ -103,7 +103,7 @@ If an older workspace links its entire Notes database to another folder, back up
 
 ## Trash
 
-What you delete goes to the **Trash**: tasks, lists, notes, folders, events and calendars. Open it at the bottom of any sidebar, from the command palette or in Settings > Data & storage to see when each item was deleted and where it was.
+What you delete goes to the **Trash**: tasks, lists, notes, folders, events and calendars. Open it at the bottom of any sidebar, from the command bar or in Settings > Data & storage to see when each item was deleted and where it was.
 
 **Restore** puts an item back where it was and shows it. A list comes back with its tasks, folders, color, settings and place in the sidebar, and a task with its details, plan and earlier versions. If a task's list is gone, the task goes to a list with the same name, or else to the Inbox, and a message says so. An event goes to your default calendar in the same way.
 

@@ -72,7 +72,7 @@ pub(crate) mod starred;
 
 mod footer;
 mod graph;
-mod home;
+pub(crate) mod home;
 pub(crate) use graph::GraphView;
 mod trail;
 mod outside;
@@ -117,6 +117,8 @@ pub enum NewItem {
     Outside(PathBuf),
     Template(Template),
     Daily,
+    /// A note that starts with this title, ready to write under it.
+    Titled(Option<String>, String),
 }
 
 /// Starter content for new notes.
@@ -756,6 +758,12 @@ fn leave(ui: &egui::Ui, st: &mut AppState, editing: bool) {
         Some(NewItem::Outside(path)) => outside::create(st, &path),
         Some(NewItem::Template(t)) => new_from_template(st, t),
         Some(NewItem::Daily) => open_daily(st),
+        Some(NewItem::Titled(folder, title)) => {
+            let folder = folder.unwrap_or_else(|| target_folder(st));
+            let (title, format, content) = titled(st, &folder, &title);
+            let name = if format.names_from_first_line() { NewName::FirstLine(&title) } else { NewName::Fixed(&title) };
+            new_note(st, Some(&folder), name, format, &content, Caret::End);
+        }
         None => {}
     }
     if let Some(rel) = st.notes_ui.request_note.take() {
@@ -2480,10 +2488,7 @@ fn apply(ui: &egui::Ui, st: &mut AppState, action: Action) {
         Action::Daily => st.notes_ui.request_new = Some(NewItem::Daily),
         Action::MoveTo(rel, dest) => request_move(st, rel, dest, None),
         Action::Place(rel, dir, at) => request_move(st, rel, dir, Some(at)),
-        Action::Reveal(rel) => match st.notes.abs(&rel) {
-            Ok(p) => spawn_helper(st, reveal_command(&p), "the file manager"),
-            Err(e) => st.toast_err(format!("Could not reveal: {e}")),
-        },
+        Action::Reveal(rel) => reveal(st, &rel),
         Action::OpenRoot => {
             let root = st.notes.root.clone();
             spawn_helper(st, open_command(&root), "the file manager");
@@ -2672,8 +2677,29 @@ fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, c
         NewName::FirstLine(title) => (title, true),
         NewName::Fixed(title) => (title, false),
     };
+    let rel = make_file(st, &folder, title, follow, ext, content)?;
+    let nui = &mut st.notes_ui;
+    reveal_folder(nui, &folder);
+    if !nui.filter.is_empty() {
+        nui.filter.clear(); // make sure the new note is visible
+        nui.filter_dirty = true;
+    }
+    if open_note(st, &rel) {
+        let at = match caret {
+            Caret::Start => 0,
+            Caret::FirstLineEnd => content.lines().next().map_or(0, |l| l.chars().count()),
+            Caret::End => content.chars().count(),
+        };
+        editor::start_writing(&mut st.editor, at);
+    }
+    Some(rel)
+}
+
+/// Make the file of a new note, without opening it. With `follow` its name
+/// goes by its first line until it is renamed.
+fn make_file(st: &mut AppState, folder: &str, title: &str, follow: bool, ext: &str, content: &str) -> Option<String> {
     links_before(st);
-    match st.notes.create_file(&folder, title, ext, content) {
+    match st.notes.create_file(folder, title, ext, content) {
         Ok(rel) => {
             // Links elsewhere that already use this name keep their note.
             links_after(st, &[], std::slice::from_ref(&rel));
@@ -2685,26 +2711,41 @@ fn new_file(st: &mut AppState, folder: Option<&str>, name: NewName, ext: &str, c
             } else if st.store.auto_note_names.remove(&key).is_some() {
                 st.store.dirty = true;
             }
-            let nui = &mut st.notes_ui;
-            reveal_folder(nui, &folder);
-            if !nui.filter.is_empty() {
-                nui.filter.clear(); // make sure the new note is visible
-                nui.filter_dirty = true;
-            }
-            if open_note(st, &rel) {
-                let at = match caret {
-                    Caret::Start => 0,
-                    Caret::FirstLineEnd => content.lines().next().map_or(0, |l| l.chars().count()),
-                    Caret::End => content.chars().count(),
-                };
-                editor::start_writing(&mut st.editor, at);
-            }
             Some(rel)
         }
         Err(e) => {
             st.toast_err(format!("Could not create note: {e}"));
             None
         }
+    }
+}
+
+/// What a note called `title` starts with, in the format new notes have.
+/// The title gets a number when the folder has one like it.
+fn titled(st: &AppState, folder: &str, title: &str) -> (String, Format, String) {
+    let format = st.settings.note_kind().note_format();
+    let title = free_title(st, folder, title, format.ext());
+    let content = if format.names_from_first_line() { in_format(format!("# {title}\n\n"), format) } else { String::new() };
+    (title, format, content)
+}
+
+/// Make a note called `title` and stay on what is shown.
+pub(crate) fn add_note(st: &mut AppState, folder: Option<&str>, title: &str) -> Option<String> {
+    let folder = folder.map_or_else(|| target_folder(st), str::to_owned);
+    let (title, format, content) = titled(st, &folder, title);
+    make_file(st, &folder, &title, format.names_from_first_line(), format.ext(), &content)
+}
+
+/// Ask before a note or folder goes to the trash.
+pub(crate) fn ask_to_delete(st: &mut AppState, rel: &str) {
+    ask_delete(st, rel.to_owned());
+}
+
+/// Show a note or folder in the file manager.
+pub(crate) fn reveal(st: &mut AppState, rel: &str) {
+    match st.notes.abs(rel) {
+        Ok(p) => spawn_helper(st, reveal_command(&p), "the file manager"),
+        Err(e) => st.toast_err(format!("Could not reveal: {e}")),
     }
 }
 
@@ -3092,6 +3133,11 @@ pub(crate) fn relocate_auto_names(st: &mut AppState, old: &str, new: Option<&str
 fn path_changed(st: &mut AppState, old: &str, new: &str) {
     follow_question(st, old, new);
     follow_daily(st, old, new);
+    let to = |rel: &str| match rel.strip_prefix(old) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{new}{rest}"),
+        _ => rel.to_owned(),
+    };
+    st.settings_dirty |= st.settings.command_bar.notes_moved(to);
     // Its settings may be open: a new note is renamed after its first line.
     if let Some(crate::settings_ui::Item::Note(rel)) = &mut st.item_settings {
         if let Some(moved) = rewrite_rel(old, new, rel) {
@@ -5409,7 +5455,7 @@ mod tests {
         assert_eq!(lookup(&st, "[[Groceries]]").as_deref(), Some("Notes/Groceries.txt"));
         assert_eq!(lookup(&st, "[[groceries.TXT]]").as_deref(), Some("Notes/Groceries.txt"));
         assert_eq!(lookup(&st, "[[Groceries.md]]"), None);
-        assert!(st.notes.search("milk", 10).iter().any(|h| h.0 == "Notes/Groceries.txt" && h.1 == 2));
+        assert!(st.notes.search_all(&["milk".into()], |_| true).iter().any(|h| h.rel == "Notes/Groceries.txt" && h.line.as_ref().is_some_and(|l| l.0 == 2)));
         assert!(!is_file_link("Notes/Groceries.txt"));
 
         // Another format renames the extension only; the bytes stay.

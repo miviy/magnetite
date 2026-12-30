@@ -31,6 +31,7 @@ use crate::widgets;
 
 mod apps;
 mod archive_ui;
+mod bar;
 mod controls;
 mod file_names;
 mod fonts;
@@ -38,6 +39,7 @@ mod general;
 mod item;
 mod mcp;
 mod notes;
+pub(crate) mod options;
 mod pages;
 mod shortcuts;
 mod updates;
@@ -65,6 +67,7 @@ pub enum SettingsTab {
     Calendar,
     Notes,
     Focus,
+    CommandBar,
     Notifications,
     Shortcuts,
     Mcp,
@@ -211,6 +214,7 @@ pub fn show(ctx: &egui::Context, st: &mut AppState) {
                     SettingsTab::Calendar => apps::calendar(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Notes => notes::page(ui, &mut s, &defaults),
                     SettingsTab::Focus => apps::focus(ui, &mut s, &defaults, &mut jump),
+                    SettingsTab::CommandBar => bar::page(ui, st, &mut s, &defaults, &mut jump),
                     SettingsTab::Notifications => pending.test_notification = apps::notifications(ui, &mut s, &defaults, &mut jump),
                     SettingsTab::Shortcuts => shortcuts::page(ui, &mut s, &st.keymap, &mut recording),
                     SettingsTab::Mcp => {

@@ -274,7 +274,7 @@ pub fn central(ui: &mut egui::Ui, st: &mut AppState) {
 }
 
 /// A new event on `day` at the next free hour (today) or the day's start hour.
-pub(super) fn default_new(st: &AppState, day: NaiveDate, pos: Pos2) -> NewAt {
+pub(crate) fn default_new(st: &AppState, day: NaiveDate, pos: Pos2) -> NewAt {
     let start = if day == st.today {
         events::next_hour(st.now)
     } else {
