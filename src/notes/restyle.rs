@@ -532,6 +532,7 @@ fn carry_out(storage: &Storage, mut plan: Plan) -> Result<Renamed, Failure> {
     if unread.is_none() {
         settings.file_names = plan.to;
         settings.image_folder = moves.map(&settings.image_folder);
+        settings.command_bar.notes_moved(|p| moves.map(p));
         if let Some(resume) = &mut settings.resume {
             resume.notes_moved(&|p| moves.map(p));
         }

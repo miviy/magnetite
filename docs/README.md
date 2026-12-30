@@ -9,7 +9,7 @@ These pages describe the current code, so the newest features may not be in the 
 - [Calendar](calendar.md): events, subscriptions, import and export
 - [Notes](notes.md): notebooks, links, the graph, other files and version history
 - [Writing](writing.md): formatting, equations, code, pictures, drawings and Vim mode
-- [Customizing](customizing.md): themes, fonts, layout and shortcuts
+- [Customizing](customizing.md): themes, fonts, layout, the command bar and shortcuts
 - [Your data](data.md): where everything is saved, moving it and recovery
 - [AI assistants](ai-assistants.md): connecting an assistant, and what it may do
 

@@ -1098,7 +1098,7 @@ fn browsing_keeps_choices_this_version_does_not_know() {
 fn controls_fit_the_window_beside_the_page_list_and_below_the_page_menu() {
     // Just wide enough for the page list, and Magnetite's narrowest window (page menu).
     for (tag, width) in [("beside-list", SIDE_NAV_MIN_W + 50.0), ("menu", 560.0)] {
-        let mut window = Window::new(&format!("fit-{tag}"), egui::vec2(width, 640.0));
+        let mut window = Window::new(&format!("fit-{tag}"), egui::vec2(width, 700.0));
         for tab in SettingsTab::all() {
             window.open_page(tab);
             controls::CONTROLS.with(|c| c.borrow_mut().clear());

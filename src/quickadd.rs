@@ -307,7 +307,7 @@ fn year_num(s: &str) -> Option<i32> {
 }
 
 /// Weekday name; the flag tells whether it was an abbreviation.
-fn weekday_from(s: &str) -> Option<(Weekday, bool)> {
+pub(crate) fn weekday_from(s: &str) -> Option<(Weekday, bool)> {
     use Weekday::*;
     Some(match s {
         "monday" => (Mon, false),
@@ -955,6 +955,17 @@ pub fn parse(input: &str, now: NaiveDateTime, week_starts_monday: bool) -> Parse
 /// passed, and "fri 11:59" is before noon.
 pub fn parse_exact(input: &str, now: NaiveDateTime, week_starts_monday: bool) -> Parsed {
     parse_line(input, now, week_starts_monday, Source::Program)
+}
+
+/// The day, and maybe the time, that `text` says and nothing else. A line in
+/// the add-task box always keeps a title, so one is lent to it here.
+pub(crate) fn day_only(text: &str, now: NaiveDateTime, week_starts_monday: bool) -> Option<(NaiveDate, Option<NaiveTime>)> {
+    let p = parse(&format!("x {text}"), now, week_starts_monday);
+    let more = p.sources.iter().any(|(detail, _)| !matches!(detail, Detail::Due | Detail::Time));
+    if text.trim().is_empty() || p.title != "x" || more {
+        return None;
+    }
+    Some((p.due?, p.due_time))
 }
 
 /// [`parse`] for a calendar entry typed into the slot on `day`.
@@ -2746,6 +2757,18 @@ fn insert(st: &mut AppState, mut t: Task, parsed: &Parsed) -> Id {
 pub fn apply(st: &mut AppState, parsed: Parsed) -> Id {
     let t = build(st, &parsed);
     insert(st, t, &parsed)
+}
+
+/// [`apply`] from outside the task views: the task goes to `place` (or the
+/// list its text names, or the Inbox), whatever is on screen.
+pub(crate) fn apply_to(st: &mut AppState, parsed: Parsed, place: Option<TaskPlace>) -> Id {
+    let to = place.map_or(Selection::Smart(Smart::All), |p| Selection::List(p.list));
+    let shown = std::mem::replace(&mut st.selection, to);
+    let folder = std::mem::replace(&mut st.quick_add_folder, place.and_then(|p| p.folder));
+    let id = apply(st, parsed);
+    st.selection = shown;
+    st.quick_add_folder = folder;
+    id
 }
 
 // ===========================================================================

@@ -1764,6 +1764,34 @@ system: there are never more than two, always side by side.
 * A task checked off on a home page stays for `LINGER_SECS`, so the next row doesn't slide under the
   pointer. That is the only repaint a page asks for.
 
+## Command bar (`palette.rs`, `palette/`)
+
+* `palette.rs` holds the state and draws the window. `results.rs` turns a query into rows
+  (`build`) and fills the pages behind Tab (`page`); it only reads `AppState`, so tests call it
+  without a window. `actions.rs` does things: `activate` is Enter, `perform` one of the actions
+  from `Target::acts`, and what they return (`After`) says whether the bar closes, stays or opens
+  a page. Nothing else in the palette changes data.
+* `ask.rs` reads requests ("move essay to friday", "tasks due this week"). It only splits words;
+  dates go through `quickadd`, so both boxes read a date alike. It gives every way to read a
+  line, and `results.rs` keeps the first that names something there is. `math.rs` is the
+  calculator, units and date sums. No network, no model, no dependency.
+* **Ranking.** Each source scores with `fuzzy::Query`; the group with the best row comes first, or
+  the user's order when that is fixed. An explicit request counts as 22 a letter and one guessed
+  from a date as 20, under a name typed from its start (about 26), so names win. Typos are only
+  tried when little else matched.
+* **Speed.** Results are rebuilt when the query, the page or the data change, never per frame.
+  Text inside notes is read by one background thread (`text.rs`, `NoteStore::searcher`), dropped
+  as soon as the query moves on; hits that still fit a longer query stay meanwhile.
+  Closing the bar frees its rows.
+* **Changing settings.** `settings_ui/options.rs` says how each row of the Settings index is read
+  and set. A new Settings row must be in its `KNOWN` table or, when it can't be changed from
+  here, in the test's `PAGE_ONLY` list; a test fails until it is. Rows that let an AI assistant
+  do more, or delete something by themselves, are only ever opened.
+* **What is kept.** `Settings/command-bar.json` has the key of each thing used (`Target::key`),
+  a count and a day, never a query. Keys use the names of `Cmd` variants: renaming one loses its
+  count and its place in the favourites. Favourites and the notebook for new
+  notes follow what they name when it moves (`CommandBar::notes_moved`).
+
 ## Folders inside lists
 
 * `model::Folder` holds lists. `model::TaskFolder` is a folder inside one list, kept in

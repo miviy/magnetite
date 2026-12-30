@@ -1,6 +1,6 @@
 # Customizing Magnetite
 
-Themes, fonts, layout and shortcuts. Every setting has a short explanation where you change it.
+Themes, fonts, layout, the command bar and shortcuts. Every setting has a short explanation where you change it.
 
 ## Home pages
 
@@ -26,7 +26,7 @@ Settings > Layout chooses what the second pane opens with and can hide the butto
 
 Open Settings with Cmd+, (Ctrl+, on other platforms). The dialog stays centered over your workspace. Press Esc, click outside it or use the close button to return. Turn on **Reduce motion** in General to skip the transition.
 
-Its pages are grouped as Personalize (General, Appearance, Fonts, Layout), Apps (Tasks, Calendar, Notes, Focus timer) and System (Notifications, Shortcuts, AI assistants, Data & storage, Archive, Updates). Type in **Search settings** to find a setting by its name or what it does, and press Enter to jump to it.
+Its pages are grouped as Personalize (General, Appearance, Fonts, Layout), Apps (Tasks, Calendar, Notes, Focus timer, Command bar) and System (Notifications, Shortcuts, AI assistants, Data & storage, Archive, Updates). Type in **Search settings** to find a setting by its name or what it does, and press Enter to jump to it.
 
 Each setting has a short explanation under its name, and every choice is a menu on the right. A small undo arrow appears beside a changed setting to restore its default; the sidebar and toolbar lists have a Restore button of their own instead.
 
@@ -80,15 +80,38 @@ A note can have its own editing mode, font size, text width, margins, zoom, note
 
 What you don't change follows Settings, and the arrow beside a changed one goes back to that. A note's choices are kept in `Settings/note-marks.json`, never in its file, and follow it when it is renamed, moved, archived or restored.
 
-## Search and shortcuts
+## Command bar
 
-Press Cmd+K (Ctrl+K on other platforms) to search. Inside the note editor this shortcut inserts a link. F1 opens Settings > Shortcuts, which lists every shortcut.
+Press Cmd+K (Ctrl+K on other platforms) anywhere except in the text of a note, where it inserts a link. Type what you want: a name, a request or a sum. Up and Down choose, Enter does it, and **Tab lists everything you can do** with the chosen result, such as finishing, moving or starring it. Ctrl+Enter (Cmd+Enter on a Mac) does the second action straight away and Esc goes back. Everything is read on your computer: nothing you type is sent anywhere, and no AI is involved.
+
+| Type | What happens |
+| --- | --- |
+| `call Sam tomorrow 3pm` | Offers a new task or event with that date |
+| `new note Packing in Travel` | A note with that title in that notebook |
+| `add oat milk friday to Groceries` | A task in that list, from wherever you are |
+| `move essay to monday`, `finish essay` | Changes the task, event or note you name |
+| `tasks due this week`, `overdue`, `recent notes`, `notes about Rome` | Lists what fits |
+| `15% of 240`, `5 miles in km`, `days until dec 25` | The answer; Enter copies it |
+| `dark theme nord`, `turn off check spelling`, `focus session 50` | Changes the setting |
+| `histroy essay` | Finds “History essay” all the same |
+
+Words can be in any order, and the text inside your notes is searched too. Start with one of these to look in one place only: `>` commands and settings, `/` notes, `#` tags, `@` lists and folders, `=` sums, `?` help with examples.
+
+Settings > Command bar chooses what is searched and in which order, what an empty bar shows, how big it is, where new notes go, and whether it forgives typos, answers sums or reads requests. There you can also:
+
+- Make an **alias**: with `hw` standing for `new task {} #homework`, typing `hw read chapter 4` adds that task.
+- Order your **favourites**, which show first. Add one with Tab in the command bar.
+- Turn off or clear **Learn what you use**. It puts what you open often nearer the top by keeping which things those were, in `Settings/command-bar.json`. What you type is never kept.
+
+## Shortcuts
+
+F1 opens Settings > Shortcuts, which lists every shortcut.
 
 To change a shortcut, open Settings > Shortcuts. Search for an action by name or by keys, click its shortcut and press the new keys, use + to add another, × to remove one, or the undo arrow to restore its default.
 
 The same keys can mean different things in different places, such as Cmd+K for search and for a link while typing in a note. Two actions that compete for the same keys in the same place are flagged, with a button to remove the keys from one of them.
 
-Menus, tooltips and the command palette show your choices. Keys that can't be changed, such as Esc and the calendar's arrow keys, are listed at the end of the page.
+Menus, tooltips and the command bar show your choices. Keys that can't be changed, such as Esc and the calendar's arrow keys, are listed at the end of the page.
 
 ## Typing cursor
 
