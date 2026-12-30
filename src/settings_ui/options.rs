@@ -465,6 +465,8 @@ mod tests {
         (SettingsTab::Advanced, "Between words"),
         (SettingsTab::Advanced, "Format note names"),
         (SettingsTab::Advanced, "Format folder names"),
+        (SettingsTab::Advanced, "Format Magnetite's own folders"),
+        (SettingsTab::Advanced, "Notes folder"),
         (SettingsTab::Layout, "Tasks sidebar"),
         (SettingsTab::Layout, "Notes sidebar"),
         (SettingsTab::Layout, "Tasks home page"),

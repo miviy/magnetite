@@ -115,6 +115,14 @@ pub fn location(chosen: &str, data: &Path) -> PathBuf {
     }
 }
 
+/// Whether `version` can open the Magnetite folder `data`: 0.17 and earlier
+/// know only the names its own folders always had, and no marker of a
+/// renaming that isn't done.
+pub fn opens(version: Version, data: &Path) -> bool {
+    Version::parse("0.18.0").is_some_and(|first| version >= first)
+        || (storage::Layout::of(data) == storage::Layout::Old && !storage::layout::unsettled(data))
+}
+
 /// Why backups of `data` can't go in `dir`, if they can't.
 pub fn refused(dir: &Path, data: &Path) -> Option<String> {
     if !dir.is_absolute() {
@@ -155,9 +163,14 @@ fn make_at(plan: &Plan, app: &Path, progress: &Progress, now: NaiveDateTime) -> 
     if let Some(why) = refused(&dir, &plan.data) {
         return failed(why);
     }
+    // Its folders are looked for by the names the marker says.
+    if storage::layout::unsettled(&plan.data) {
+        return failed("Another computer or a sync app is renaming Magnetite's own folders. Close Magnetite, open it again, then try again.".into());
+    }
     // A link is copied as a link: a backup without the notes must not pass
     // for one.
-    for name in [storage::NOTES_DIR, storage::TASKS_DIR, storage::CALENDAR_DIR, storage::SETTINGS_DIR] {
+    let layout = storage::Layout::of(&plan.data);
+    for name in [storage::NOTES_DIR, storage::TASKS_DIR, storage::CALENDAR_DIR, storage::SETTINGS_DIR].map(|dir| layout.name(dir)) {
         if fs::symlink_metadata(plan.data.join(name)).is_ok_and(|m| m.is_symlink()) {
             return failed(format!("{name} is a link to another folder, which a backup would leave out. Back that folder up yourself, then go on without a backup."));
         }
@@ -355,8 +368,8 @@ mod tests {
             let place = Self::new(tag)?;
             let data = place.0.join("Magnetite");
             folder::init(&data).unwrap();
-            fs::create_dir(data.join(storage::NOTES_DIR).join("School")).unwrap();
-            fs::write(data.join(storage::NOTES_DIR).join("School/Essay.md"), "draft\r\n").unwrap();
+            fs::create_dir(data.join("Notes").join("School")).unwrap();
+            fs::write(data.join("Notes").join("School/Essay.md"), "draft\r\n").unwrap();
             fs::write(data.join(storage::TASKS_DIR).join("tasks.json"), "{}").unwrap();
             fs::write(data.join("kept by hand.txt"), "mine").unwrap();
             let app = place.0.join("magnetite-app");
@@ -390,7 +403,7 @@ mod tests {
         assert_eq!(names(&made), [APP, DATA, HELP, NOTE]);
         assert_eq!(fs::read_to_string(made.join(APP).join("magnetite-app")).unwrap(), "the program");
         let data = made.join(DATA);
-        assert_eq!(fs::read_to_string(data.join(storage::NOTES_DIR).join("School/Essay.md")).unwrap(), "draft\r\n");
+        assert_eq!(fs::read_to_string(data.join("Notes").join("School/Essay.md")).unwrap(), "draft\r\n");
         assert_eq!(fs::read_to_string(data.join("kept by hand.txt")).unwrap(), "mine");
         assert_eq!(folder::kind(&data).unwrap(), folder::Kind::Magnetite, "the copy opens as a Magnetite folder");
         assert!(is_data(&data) && !is_data(&plan.data));
@@ -441,6 +454,23 @@ mod tests {
     }
 
     #[test]
+    fn older_versions_open_only_the_names_they_know() {
+        let data = std::env::temp_dir().join(format!("magnetite-opens-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(data.join("Notes database")).unwrap();
+        for (marker, older) in [
+            (r#"{"layout":1}"#, true),
+            (r#"{"layout":2,"names":"capitals"}"#, false),
+            (r#"{"layout":2,"names":"old","renaming":"lowercase"}"#, false),
+        ] {
+            fs::write(data.join(".magnetite-folder"), marker).unwrap();
+            assert_eq!(opens(Version::parse("0.17.0").unwrap(), &data), older, "{marker}");
+            assert!(opens(Version::parse("0.18.0").unwrap(), &data));
+        }
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn a_chosen_folder_that_is_gone_is_not_made_again() {
         let Some((place, plan, app)) = Place::with_data("gone") else { return };
         let away = place.0.join("Drive/Backups");
@@ -455,7 +485,7 @@ mod tests {
     #[test]
     fn links_out_of_the_folder_are_counted_and_a_linked_notes_folder_is_refused() {
         let Some((place, plan, app)) = Place::with_data("links") else { return };
-        let notes = plan.data.join(storage::NOTES_DIR);
+        let notes = plan.data.join("Notes");
         let outside = place.0.join("outside");
         fs::create_dir(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, notes.join("Shared")).unwrap();
@@ -496,7 +526,7 @@ mod tests {
         let Some((place, plan, app)) = Place::with_data("restore") else { return };
         let made = make_at(&plan, &app, &Progress::default(), at(1)).unwrap();
         let saved = Saved::read(made).unwrap();
-        let essay = Path::new(storage::NOTES_DIR).join("School/Essay.md");
+        let essay = Path::new("Notes").join("School/Essay.md");
         fs::write(plan.data.join(&essay), "ruined").unwrap();
         let restore = |to: &str| {
             let request = restore_request(&saved, &plan.data).unwrap();

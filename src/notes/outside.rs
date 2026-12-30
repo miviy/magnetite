@@ -1,7 +1,7 @@
 //! Documents opened from folders outside the Magnetite folder ("editor
 //! mode").
 //!
-//! A new note always goes to the Notes database. A document in another
+//! A new note always goes to the notes folder. A document in another
 //! folder can be created or opened there. Magnetite writes that file and
 //! nothing else: no version history, conflict copy or picture folder beside
 //! it, and never a folder (a folder that is gone, such as a drive that was
@@ -24,14 +24,14 @@ pub const RECENT_MAX: usize = 8;
 /// Where a file the user asked to open belongs.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Place {
-    /// A document in the Notes database: it opens as a note (its path
-    /// relative to the Notes database).
+    /// A document in the notes folder: it opens as a note (its path
+    /// relative to the notes folder).
     Note(String),
     /// Outside the Magnetite folder: the path with links resolved.
     Outside(PathBuf),
 }
 
-/// Sort `path` by where it is. A file in the Notes database opens as a
+/// Sort `path` by where it is. A file in the notes folder opens as a
 /// note, so it keeps its history and links. Magnetite's other files (tasks,
 /// settings, versions, the trash) are refused: the app keeps them, and
 /// editing them by hand would race with it.
@@ -50,7 +50,7 @@ pub fn place(path: &Path, data_root: &Path, notes_root: &Path) -> Result<Place, 
     Ok(Place::Outside(real))
 }
 
-/// The `/`-separated path of a file in the Notes database, or `None` for
+/// The `/`-separated path of a file in the notes folder, or `None` for
 /// one in a hidden folder (versions, the trash) or a hidden file.
 fn note_rel(inside: &Path) -> Option<String> {
     let mut parts = Vec::new();
@@ -552,7 +552,7 @@ impl OutsideDoc {
         for root in [data_root, notes_root] {
             let root = fs::canonicalize(root).map_err(|e| format!("Could not check the Magnetite folder: {e}"))?;
             if dir.starts_with(root) {
-                return Err("Choose a folder outside Magnetite, or use New note to write in the Notes database.".into());
+                return Err("Choose a folder outside Magnetite, or use New note to write in the notes folder.".into());
             }
         }
         let path = dir.join(name);

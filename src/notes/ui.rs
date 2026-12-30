@@ -856,7 +856,7 @@ fn tick_page(ctx: &egui::Context, st: &mut AppState) {
     // (New note waits in `leave` too.)
     let printing = st.notes_ui.request_print.is_some() || st.notes_ui.request_print_outside.is_some();
     if st.outside.is_some() && std::mem::take(&mut st.notes_ui.request_history) {
-        st.toast("Version history is kept for notes in your Notes database. Copy this document into your notes to keep its versions.");
+        st.toast("Version history is kept for notes in your notes folder. Copy this document into your notes to keep its versions.");
     } else if !printing && std::mem::take(&mut st.notes_ui.request_history) {
         history::open(st);
         // It shows in place of the graph, if the note could be saved.
@@ -1242,7 +1242,7 @@ fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], defau
             ui.close();
         }
         ui.separator();
-        ui.weak("In the Notes database");
+        ui.weak("In the notes folder");
         if let Some(f) = format_menu(ui, None, Some(default)) {
             actions.push(Action::NewDocument(None, f));
         }
@@ -1261,7 +1261,7 @@ fn new_menu(ui: &mut egui::Ui, [new_note_keys, open_file_keys]: [&str; 2], defau
     ui.menu_button("From template", |ui| template_items(ui, actions));
     ui.separator();
     let open_file = egui::Button::new("Open file\u{2026}").shortcut_text(open_file_keys);
-    if ui.add(open_file).on_hover_text("Read or edit a document from any folder. New notes still go to your Notes database.").clicked() {
+    if ui.add(open_file).on_hover_text("Read or edit a document from any folder. New notes still go to your notes folder.").clicked() {
         actions.push(Action::Outside(outside::Cmd::Choose(FileDialog::Open)));
         ui.close();
     }
@@ -5006,7 +5006,7 @@ mod tests {
         assert_eq!(slug(" Hello World "), "hello-world");
     }
 
-    /// A document from another folder: a link into the Notes database opens
+    /// A document from another folder: a link into the notes folder opens
     /// the note at the heading it names; while the document can't be saved
     /// (another app's version waits), New note, a template and the daily
     /// note make nothing, not even a folder.

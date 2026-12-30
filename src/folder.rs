@@ -23,7 +23,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::storage::{self, CALENDAR_DIR, EXPORTS_DIR, LOCK_FILE, NOTES_DIR, SETTINGS_DIR, TASKS_DIR};
+use crate::storage::layout::{self, Marked};
+use crate::storage::{self, Layout, CALENDAR_DIR, EXPORTS_DIR, LOCK_FILE, NOTES_DIR, SETTINGS_DIR, TASKS_DIR};
 
 /// The name a new Magnetite folder gets unless the user picks another.
 pub const DEFAULT_NAME: &str = "Magnetite";
@@ -38,9 +39,6 @@ pub(crate) const MOVED_FILE: &str = ".magnetite-moved";
 /// Inside a copy that isn't finished, naming the folder it is for; gone
 /// once the copy is in place.
 const STAGING_MARK: &str = ".magnetite-unfinished-copy";
-/// The layout this version writes and reads.
-const LAYOUT: u64 = 1;
-const MARKER_TEXT: &[u8] = b"{\"layout\":1}\n";
 /// Left behind by the system's file browsers; never counts as content.
 const CLUTTER: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
@@ -484,14 +482,13 @@ pub fn kind_of(path: &Path, lock_counts: bool) -> io::Result<Kind> {
     }
     match fs::read(path.join(MARKER)) {
         Ok(bytes) => {
-            let layout = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v.get("layout")?.as_u64());
             // A damaged marker still marks the folder.
-            return Ok(if layout.is_some_and(|l| l > LAYOUT) { Kind::Newer } else { Kind::Magnetite });
+            return Ok(if Marked::read(&bytes) == Marked::Newer { Kind::Newer } else { Kind::Magnetite });
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let (mut empty, mut older, mut locked, mut notes, mut current, mut converting) = (true, false, false, false, false, false);
+    let (mut empty, mut older, mut locked, mut notes, mut converting) = (true, false, false, false, false);
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -517,14 +514,10 @@ pub fn kind_of(path: &Path, lock_counts: bool) -> io::Result<Kind> {
             older = true;
         } else if name == "notes" {
             notes = true;
-        } else if name == NOTES_DIR {
-            current = true;
         }
     }
     // The layout's own files, from a folder whose marker was lost.
-    current = current
-        || path.join(TASKS_DIR).join(storage::TASKS_FILE).is_file()
-        || path.join(SETTINGS_DIR).join(storage::SETTINGS_FILE).is_file();
+    let current = Layout::seen(path)?.is_some();
     // Older files win over the layout's: a reorganization that stopped part
     // way carries on (marked, in case only exports were left to move, after
     // any of the data had gone into its folder).
@@ -541,10 +534,24 @@ pub fn kind_of(path: &Path, lock_counts: bool) -> io::Result<Kind> {
 }
 
 /// Give `root` the layout's folders and mark it as a Magnetite folder.
-/// Leaves what is there alone.
+/// Leaves what is there alone, with the names it has.
 pub fn init(root: &Path) -> io::Result<()> {
-    storage::Storage::new(root.to_path_buf()).ensure_dirs()?;
-    match storage::atomic_create(&root.join(MARKER), MARKER_TEXT) {
+    storage::ensure_dir(root)?;
+    if fs::symlink_metadata(root.join(MARKER)).is_err() {
+        let layout = match Layout::seen(root)? {
+            Some(layout) => layout,
+            // Someone's own "Notes" isn't taken for Magnetite's.
+            None if fs::read_dir(root)?.flatten().any(|e| e.file_name().eq_ignore_ascii_case("notes")) => Layout::Old,
+            None => Layout::Capitals,
+        };
+        // First: without it, these names alone don't say whose they are.
+        mark(root, layout)?;
+    }
+    storage::Storage::new(root.to_path_buf()).ensure_dirs()
+}
+
+fn mark(root: &Path, layout: Layout) -> io::Result<()> {
+    match storage::atomic_create(&root.join(MARKER), &layout.marker()) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
         _ => Ok(()),
     }
@@ -582,6 +589,15 @@ pub fn prepare_locked(root: &Path, adopt: bool, made: bool) -> Result<Prepared, 
         Kind::Magnetite => {
             // A copy's mark a crash left as the copy went in (`transfer::copy`).
             let _ = fs::remove_file(root.join(STAGING_MARK));
+            // Folders that were being renamed, before any is made again.
+            let twice = layout::settle(root)
+                .map_err(|e| format!("Magnetite's own folders in {shown} were being renamed, and one can't be: {e}. Close other apps that use them, then try again. Nothing is lost."))?;
+            for [other, used] in twice {
+                storage::warn(format!("There's both \u{201c}{other}\u{201d} and \u{201c}{used}\u{201d} in {shown}. Magnetite uses \u{201c}{used}\u{201d}. If you miss something, look in \u{201c}{other}\u{201d}."));
+            }
+            if let Some(says) = layout::elsewhere_says(root) {
+                storage::warn(says);
+            }
             init(root).map(|_| Prepared::Ready).map_err(|e| format!("Couldn't set up {shown}: {e}"))
         }
         Kind::Empty => init(root).map(|_| Prepared::Ready).map_err(|e| format!("Couldn't set up {shown}: {e}")),
@@ -622,8 +638,9 @@ fn data_folder(name: &str) -> Option<&'static str> {
 /// Whether any of the data a reorganization moves is in its folder now
 /// (`Calendar/calendar.json`, say). Not through a link.
 fn moved_data(root: &Path) -> bool {
-    [TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR].into_iter().any(|dir| {
-        let path = root.join(dir);
+    let dirs = [TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR].into_iter().flat_map(|dir| [Layout::Old, Layout::Lowercase].map(|l| (dir, l.name(dir))));
+    dirs.into_iter().any(|(dir, name)| {
+        let path = root.join(name);
         fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
             && fs::read_dir(&path).is_ok_and(|entries| {
                 entries.flatten().any(|e| {
@@ -662,6 +679,12 @@ fn dated(s: &str) -> bool {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
+/// How the folders are spelled that a folder from before is reorganized
+/// into: as those that are there already, or as they always were.
+fn older_layout(root: &Path) -> io::Result<Layout> {
+    Ok(Layout::seen(root)?.unwrap_or(Layout::Old))
+}
+
 /// What Magnetite 0.2 and earlier kept in `root`, and where each goes:
 /// its files by name, the notes folder whole, and from an exports folder
 /// only the exports Magnetite wrote. What a reorganization that stopped part
@@ -669,6 +692,7 @@ fn dated(s: &str) -> bool {
 /// files, if the folder is shared) stays. Two items that would land in one
 /// place are refused, so neither is lost.
 pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
+    let layout = older_layout(root)?;
     let mut items = Vec::new();
     // Files Magnetite wrote inside one of `root`'s folders (never through a link).
     let inside = |items: &mut Vec<OldItem>, dir: &Path, to: &str, ours: &dyn Fn(&str, &Path) -> bool| -> io::Result<()> {
@@ -690,22 +714,22 @@ pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
         // followed into anywhere else.
         let real_dir = entry.file_type()?.is_dir();
         let is_dir = real_dir || fs::metadata(&path).is_ok_and(|m| m.is_dir());
-        if is_dir && (name == "notes" || name == NOTES_DIR) {
-            items.push(OldItem { from: path, to: PathBuf::from(NOTES_DIR) });
+        if is_dir && (name == "notes" || name == layout.name(NOTES_DIR)) {
+            items.push(OldItem { from: path, to: PathBuf::from(layout.name(NOTES_DIR)) });
         } else if is_dir {
             if !real_dir {
                 continue;
             }
-            match name {
-                "exports" | EXPORTS_DIR => inside(&mut items, &path, EXPORTS_DIR, &export_file)?,
-                TASKS_DIR | CALENDAR_DIR | SETTINGS_DIR => inside(&mut items, &path, name, &|file, _| data_folder(file) == Some(name))?,
-                _ => {}
+            if name == "exports" || name == EXPORTS_DIR {
+                inside(&mut items, &path, layout.name(EXPORTS_DIR), &export_file)?;
+            } else if let Some(dir) = [TASKS_DIR, CALENDAR_DIR, SETTINGS_DIR].into_iter().find(|&dir| name == layout.name(dir)) {
+                inside(&mut items, &path, name, &|file, _| data_folder(file) == Some(dir))?;
             }
         } else if let Some(dir) = data_folder(name) {
-            items.push(OldItem { from: path, to: Path::new(dir).join(name) });
+            items.push(OldItem { from: path, to: Path::new(layout.name(dir)).join(name) });
         } else if tasks_export(name) && entry.file_type()?.is_file() {
             // An export Magnetite wrote is a file, never a link.
-            items.push(OldItem { from: path, to: Path::new(EXPORTS_DIR).join(name) });
+            items.push(OldItem { from: path, to: Path::new(layout.name(EXPORTS_DIR)).join(name) });
         }
     }
     // Folders first, then files; each in name order, so the order is the
@@ -732,7 +756,7 @@ pub fn older_items(root: &Path) -> io::Result<Vec<OldItem>> {
 
 /// Whether two paths name the same entry (one name on a drive that ignores
 /// letter case, say).
-fn same_entry(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -754,11 +778,11 @@ fn same_entry(a: &Path, b: &Path) -> bool {
 /// every item in one place or the other and the next start carries on. The
 /// marker is written last.
 pub fn convert_in_place(root: &Path) -> io::Result<()> {
-    let items = older_items(root)?;
+    let (layout, items) = (older_layout(root)?, older_items(root)?);
     // Each of the layout's folders can be made, before anything moves: a
     // file in the way is said now, not once half the items have gone.
     for dir in storage::SUBFOLDERS {
-        let at = root.join(dir);
+        let at = root.join(layout.name(dir));
         match fs::symlink_metadata(&at) {
             Ok(meta) if meta.is_dir() => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -834,10 +858,14 @@ pub fn convert_in_place(root: &Path) -> io::Result<()> {
         }
     }
     // An exports folder that held only exports is left empty.
-    if fs::symlink_metadata(root.join("exports")).is_ok_and(|m| m.is_dir()) && !same_entry(&root.join("exports"), &root.join(EXPORTS_DIR)) {
+    if fs::symlink_metadata(root.join("exports")).is_ok_and(|m| m.is_dir()) && !same_entry(&root.join("exports"), &root.join(layout.name(EXPORTS_DIR))) {
         let _ = fs::remove_dir(root.join("exports"));
     }
-    init(root)?;
+    // Last, with the names used above.
+    for dir in storage::SUBFOLDERS {
+        storage::ensure_dir(&root.join(layout.name(dir)))?;
+    }
+    self::mark(root, layout)?;
     let _ = fs::remove_file(mark);
     Ok(())
 }
@@ -904,7 +932,7 @@ fn find_older_in(chosen: Option<PathBuf>, defaults: impl Iterator<Item = PathBuf
         }
         // Where 0.2 kept them, or where a reorganization that stopped part
         // way put them.
-        let notes_dir = [folder.join("notes"), folder.join(NOTES_DIR)].into_iter().find(|d| d.is_dir()).unwrap_or_else(|| folder.join("notes"));
+        let notes_dir = [folder.join("notes"), folder.join(NOTES_DIR), folder.join(Layout::Capitals.name(NOTES_DIR))].into_iter().find(|d| d.is_dir()).unwrap_or_else(|| folder.join("notes"));
         let (notes, mut changed, mut counted) = count_notes(&notes_dir);
         for file in OLDER_FILES {
             if let Ok(time) = fs::metadata(folder.join(file)).and_then(|m| m.modified()) {
@@ -985,6 +1013,60 @@ fn count_tasks(file: &Path) -> Option<usize> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(0),
         Err(_) => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// The folder's own name
+// ---------------------------------------------------------------------------
+
+/// The name `root` gets when its folders are spelled as in `layout`, if it
+/// has the usual one in other letters. A name someone chose stays.
+pub fn top_rename(root: &Path, layout: Layout) -> Option<(String, &'static str)> {
+    let name = root.file_name()?.to_str()?;
+    let to = layout.top();
+    (name != to && name.eq_ignore_ascii_case(to)).then(|| (name.to_owned(), to))
+}
+
+/// Call the Magnetite folder `root` `name`, holding its lock, and save where
+/// it is. Returns its path. After an error it is where it was.
+pub fn rename_top(config: &Config, root: &Path, name: &str) -> Result<PathBuf, String> {
+    let failed = |e: io::Error| format!("The Magnetite folder keeps its name: {e}.");
+    if fs::symlink_metadata(root).map_err(failed)?.file_type().is_symlink() {
+        return Err("The Magnetite folder keeps its name, because it is opened through a link.".into());
+    }
+    let to = root.with_file_name(name);
+    config.can_save(&to).map_err(failed)?;
+    // On a drive that ignores capitals, either name leads there whatever
+    // happens in between.
+    if same_entry(root, &to) {
+        fs::rename(root, &to).map_err(failed)?;
+        storage::sync_move(root, &to);
+        return match config.save(&to) {
+            Err(e) if fs::rename(&to, root).is_ok() => Err(failed(e)),
+            _ => Ok(to),
+        };
+    }
+    if fs::symlink_metadata(&to).is_ok() {
+        return Err(format!("The Magnetite folder keeps its name, because there's already a \u{201c}{name}\u{201d} beside it."));
+    }
+    // Noted as any move is, so a crash part way finds it again.
+    let mark = config.begin_move(root, &to).map_err(failed)?;
+    let marked = root.join(MOVED_FILE);
+    let mut moved = storage::atomic_write(&marked, mark.as_bytes()).and_then(|()| storage::rename_no_replace(root, &to));
+    if let (Ok(()), Err(e)) = (&moved, moved.is_ok().then(|| config.save(&to)).transpose()) {
+        if storage::rename_no_replace(&to, root).is_err() {
+            // It can't go back either. The note of the move stays, so the
+            // next launch finds it there.
+            storage::warn(format!("Magnetite couldn't save where its folder is now ({e}). It looks for it again the next time it opens."));
+            return Ok(to);
+        }
+        moved = Err(e);
+    }
+    if moved.is_err() {
+        let _ = fs::remove_file(&marked);
+    }
+    config.end_move(root, &to);
+    moved.map(|_| to).map_err(failed)
 }
 
 // ---------------------------------------------------------------------------

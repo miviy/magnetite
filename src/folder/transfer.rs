@@ -205,6 +205,9 @@ pub struct Copied {
     /// A Magnetite folder copied whole: anything left in it after the
     /// originals go arrived meanwhile.
     root: Option<PathBuf>,
+    /// Where the new folder keeps its settings, relative to it, as it was
+    /// made: a sync app can change its marker later.
+    settings: PathBuf,
     /// The new folder as it was put in place: it opens, and its originals
     /// go, only while it is still that folder.
     pub made: Option<Made>,
@@ -398,6 +401,7 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
         }
         sync_tree(&staging).map_err(|e| failed(format!("Couldn't save the copy to the drive: {e}")))?;
         let made = Made::before_rename(&staging, to).map_err(|e| failed(format!("Couldn't finish the copy: {e}")))?;
+        let settings = Path::new(storage::Layout::of(&staging).name(storage::SETTINGS_DIR)).join(storage::SETTINGS_FILE);
         if !progress.commit() {
             return Err(Failure::Stopped);
         }
@@ -426,14 +430,15 @@ pub fn copy(plan: &Plan, progress: &Progress) -> Result<Copied, Failure> {
             let _ = fs::remove_file(to.join(STAGING_MARK));
         }
         let unconfirmed = !there || storage::flush_dir(parent).is_err();
-        Ok((originals, Some(made), unconfirmed))
+        Ok((originals, settings, Some(made), unconfirmed))
     })();
     match result {
-        Ok((originals, made, unconfirmed)) => Ok(Copied {
+        Ok((originals, settings, made, unconfirmed)) => Ok(Copied {
             originals,
             renamed: false,
             skipped,
             root: matches!(plan.source, Source::Folder(_)).then(|| plan.source.path().to_path_buf()),
+            settings,
             made,
             unconfirmed,
         }),
@@ -1127,7 +1132,7 @@ pub fn remove_originals(copied: &Copied, progress: &Progress) -> Result<Vec<Path
     let mut kept: Vec<PathBuf> = Vec::new();
     for original in copied.originals.iter().rev() {
         // A file or link goes only while its copy is there, as it was made.
-        if !copy_still(&made.path.join(&original.copy), original) {
+        if !copy_still(&made.path.join(&original.copy), original, &copied.settings) {
             kept.push(original.path.clone());
             continue;
         }
@@ -1184,15 +1189,14 @@ pub fn remove_originals(copied: &Copied, progress: &Progress) -> Result<Vec<Path
 
 /// Whether the copy at `copy` still is what `original` was copied as: a
 /// file with the same bytes (not one a sync app put there since, say), a
-/// link to where its copy was made to lead.
-fn copy_still(copy: &Path, original: &Original) -> bool {
+/// link to where its copy was made to lead. `settings`: where the new folder
+/// keeps its settings.
+fn copy_still(copy: &Path, original: &Original, settings: &Path) -> bool {
     match &original.what {
         What::Dir => true,
         // Given the look chosen for the new folder before the originals go
         // (`shell::give_settings`): there is all it needs to be.
-        What::File { .. } if original.copy == Path::new(storage::SETTINGS_DIR).join(storage::SETTINGS_FILE) => {
-            fs::symlink_metadata(copy).is_ok_and(|m| m.is_file())
-        }
+        What::File { .. } if original.copy == settings => fs::symlink_metadata(copy).is_ok_and(|m| m.is_file()),
         What::File { len, hash: Some(hash), .. } => {
             let Ok(mut file) = open_original(copy) else { return false };
             file.metadata().is_ok_and(|m| m.len() == *len) && hash_open(&mut file).is_ok_and(|now| now == *hash)

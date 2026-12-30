@@ -235,6 +235,15 @@ impl MagnetiteApp {
         if ok { self.st.toast_ok(text) } else { self.st.toast_err(text) }
     }
 
+    /// The Magnetite folder itself couldn't get its new name.
+    pub fn top_is_left(&mut self) {
+        self.st.file_names_ui.top_is_left();
+    }
+
+    pub fn layout(&self) -> crate::storage::Layout {
+        self.st.storage.layout
+    }
+
     /// Something to know, neither good nor bad.
     pub fn note(&mut self, text: String) {
         self.st.toast(text);
@@ -4186,7 +4195,7 @@ mod entry_tests {
         assert_eq!(names_in(&elsewhere), ["Other.txt", "Report.md"]);
         assert!(w.app.st.save_all());
 
-        // New note: in the Notes database, in place of the document.
+        // New note: in the notes folder, in place of the document.
         w.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
         w.frame(vec![Event::Text("Plan".into())]);
         w.key(Key::S, Modifiers::COMMAND);
@@ -4207,7 +4216,7 @@ mod entry_tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    /// Dropped documents: one in the Notes database opens as a note,
+    /// Dropped documents: one in the notes folder opens as a note,
     /// Magnetite's own files are refused, and a file that isn't UTF-8 opens
     /// read-only (typing is taken back and nothing is written).
     #[test]

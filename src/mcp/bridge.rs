@@ -917,8 +917,11 @@ fn ask_window(endpoint: &Endpoint, tool: &str, args: &Value) -> Result<Answer, R
 fn on_files(root: &Path, tool: &str, args: &Value, pictures: &mut Pictures) -> Outcome {
     // Free time also counts what is planned.
     let reads = if tool == "calendar" && action(args) == "free" { "agenda" } else { tool };
-    if storage::recovery::pending(root, reads) || crate::notes::restyle::unfinished(root) {
+    if storage::recovery::pending(root, reads) || crate::notes::restyle::unfinished(root) || storage::layout::unsettled(root) {
         return Err("Open Magnetite to finish an interrupted save before using assistants.".into());
+    }
+    if let Some(says) = storage::layout::elsewhere_says(root) {
+        return Err(format!("{says} Then assistants can be used."));
     }
     let storage = Storage::new(root.to_path_buf());
     let settings = read_settings(&storage)?;
@@ -1546,6 +1549,16 @@ mod tests {
         assert!(run_on_files(&root, "notes", &args).unwrap_err().contains("interrupted save"));
         assert!(run_on_files(&root, "calendar", &args).is_ok(), "another folder's save doesn't matter");
         storage::recovery::recover(&root);
+        assert!(run_on_files(&root, "notes", &args).is_ok());
+        // Notes that may still be on their way, or someone's own folder.
+        fs::remove_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("notes/mine.md"), "x").unwrap();
+        crate::folder::prepare(&root, true).unwrap();
+        let storage = Storage::new(root.clone());
+        storage.save_settings(&Settings { mcp: access::everything(), ..Default::default() }).unwrap();
+        assert!(run_on_files(&root, "notes", &args).unwrap_err().contains("make a note in Magnetite"));
+        fs::write(storage.notes_root().join("Made.md"), "x").unwrap();
         assert!(run_on_files(&root, "notes", &args).is_ok());
         fs::remove_dir_all(root).unwrap();
     }

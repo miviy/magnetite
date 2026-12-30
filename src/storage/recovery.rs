@@ -226,18 +226,19 @@ fn write_record(dir: &Path, save: &Save) -> Option<PathBuf> {
 
 /// Whether the file of tasks or events in `folder` has an interrupted save
 /// that isn't finished yet, so it may lack items that other files mention.
-pub(crate) fn waiting(root: &Path, folder: &str) -> bool {
-    let dir = root.join(folder);
+pub(crate) fn waiting(root: &Path, folder: &'static str) -> bool {
+    let dir = root.join(Layout::of(root).name(folder));
     !dir.is_symlink() && fs::symlink_metadata(dir.join(RECORD)).is_ok()
 }
 
 /// Whether an interrupted save concerns `tool`. An assistant working without
 /// the window must not change a file that the next launch will finish.
 pub(crate) fn pending(root: &Path, tool: &str) -> bool {
+    let layout = Layout::of(root);
     FOLDERS.into_iter().any(|folder| {
         let unrelated = matches!((tool, folder), ("tasks", CALENDAR_DIR) | ("calendar", TASKS_DIR | NOTES_DIR)
             | ("notes", CALENDAR_DIR) | ("agenda", NOTES_DIR));
-        let dir = root.join(folder);
+        let dir = root.join(layout.name(folder));
         !unrelated && !dir.is_symlink() && fs::symlink_metadata(dir.join(RECORD)).is_ok()
     })
 }
@@ -248,11 +249,13 @@ pub(crate) fn pending(root: &Path, tool: &str) -> bool {
 /// outside the workspace is touched, whatever a record says.
 pub(crate) fn recover(root: &Path) -> Vec<String> {
     let mut finished = Vec::new();
-    for folder in FOLDERS {
+    let layout = Layout::of(root);
+    for key in FOLDERS {
+        let folder = layout.name(key);
         let dir = root.join(folder);
         let record = dir.join(RECORD);
         if dir.is_symlink() || matches!(fs::symlink_metadata(&record), Err(e) if e.kind() == io::ErrorKind::NotFound) { continue; }
-        let result = match recover_one(&dir, folder, &record) {
+        let result = match recover_one(&dir, key, folder, &record) {
             // Damaged, or not Magnetite's. Keep it out of the way.
             Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::NotADirectory) => {
                 warn(format!("A save in {folder} was interrupted, and Magnetite couldn't read which file it was for. Your files there weren't changed. If your latest edit is missing, look in {folder} and the folders in it for a hidden file named like \u{201c}.magnetite-123-4.pending\u{201d}, and open it in a text editor."));
@@ -271,7 +274,8 @@ pub(crate) fn recover(root: &Path) -> Vec<String> {
     finished
 }
 
-fn recover_one(dir: &Path, folder: &str, record: &Path) -> io::Result<Option<String>> {
+/// `key`: which of `FOLDERS` it is, whatever its name.
+fn recover_one(dir: &Path, key: &str, folder: &str, record: &Path) -> io::Result<Option<String>> {
     if !fs::symlink_metadata(record)?.is_file() { return Err(io::ErrorKind::InvalidData.into()); }
     let mut bytes = Vec::new();
     File::open(record)?.take(64 * 1024).read_to_end(&mut bytes)?;
@@ -279,7 +283,7 @@ fn recover_one(dir: &Path, folder: &str, record: &Path) -> io::Result<Option<Str
     if bytes.iter().all(|&b| b == 0) { return Ok(None); }
     let save: Save = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
     let name = save.target.as_str();
-    let path = match (folder, name) {
+    let path = match (key, name) {
         (TASKS_DIR, TASKS_FILE | PLAN_FILE) | (CALENDAR_DIR, CALENDAR_FILE) | (SETTINGS_DIR, SETTINGS_FILE | NOTE_ORDER_FILE | NOTE_MARKS_FILE | NOTE_TITLES_FILE) => dir.join(name),
         (NOTES_DIR, _) if Format::of(name).is_some() && (!cfg!(windows) || !name.contains(['\\', ':']))
             && name.split('/').all(|p| !p.is_empty() && !p.starts_with('.')) => NoteStore::new(dir.to_owned()).abs(name)?,

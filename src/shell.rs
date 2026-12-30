@@ -23,6 +23,7 @@ use crate::folder::transfer::{self, Copied, Failure, Mode, Phase, Plan, Progress
 use crate::folder::{self, Action, Chosen, Config, Request, Startup, Target};
 use crate::model::Settings;
 use crate::notes::restyle;
+use crate::storage::layout::{self, Failed};
 use crate::storage::{self, Storage};
 use crate::welcome::{self, shown, FolderChange, Look, Wizard};
 
@@ -217,7 +218,7 @@ struct Renaming {
     progress: Arc<Progress>,
     /// The backup is made: files are being renamed, which can't be stopped.
     begun: Arc<AtomicBool>,
-    backup: bool,
+    request: restyle::Request,
     done: Receiver<Result<restyle::Renamed, restyle::Failure>>,
     /// The app that was open, as it was, still holding the folder.
     from: Box<Running>,
@@ -650,34 +651,66 @@ impl Shell {
         let Stage::Running(mut running) = std::mem::replace(&mut self.stage, Stage::Empty) else { return };
         let ready = match &self.cleanup {
             Some(cleanup) => Err(format!("Magnetite is still removing the old copy in {}. Try again once it's done.", shown(&cleanup.old))),
-            None => running.app.leave(ctx),
+            // Asked for alone, renaming the own folders takes those notes.
+            None => match layout::elsewhere_says(&running.folder).filter(|_| request.files) {
+                Some(says) => Err(format!("Nothing was renamed. {says} Then try again.")),
+                None => running.app.leave(ctx),
+            },
         };
         if let Err(e) = ready {
             running.app.resume(ctx, e, None);
             self.stage = Stage::Running(running);
             return;
         }
+        // Another computer renamed them, or is at it: this window knows them
+        // by names they don't have for long. Opening the folder settles it.
+        let was = running.app.layout();
+        let files = request.files;
+        let changed = move |root: &Path| storage::Layout::of(root) != was || layout::unsettled(root) || (files && layout::notes_elsewhere(root).is_some());
+        const CHANGED: &str = "Another computer or a sync app renamed Magnetite's own folders. Try again to open them. Nothing is lost.";
+        if changed(&running.folder) {
+            let (root, chosen) = (running.folder.clone(), running.app.folder_chosen());
+            drop(running);
+            return self.problem(Problem::new("Magnetite's folders have new names", CHANGED.to_owned(), Some(root), chosen));
+        }
         let progress = Arc::new(Progress::default());
         let begun = Arc::new(AtomicBool::new(false));
         let (tx, done) = mpsc::channel();
         let backup = request.backup.then(|| crate::updates::backup::Plan { data: running.folder.clone(), chosen: running.app.settings().backup_folder.clone() });
-        let renaming = Renaming { progress: progress.clone(), begun: begun.clone(), backup: request.backup, done, from: running };
+        let renaming = Renaming { progress: progress.clone(), begun: begun.clone(), request, done, from: running };
         let root = renaming.from.folder.clone();
         let repaint = ctx.clone();
         let spawned = std::thread::Builder::new().name("magnetite-rename".into()).spawn(move || {
             let ready = || {
                 if let Some(plan) = &backup {
                     crate::updates::backup::make_now(plan, &progress).map_err(|e| match e {
+                        // The window can't go on with the old names.
+                        _ if changed(&root) => restyle::Failure::Unfinished(CHANGED.to_owned()),
                         Failure::Stopped => restyle::Failure::Stopped,
                         Failure::Failed(why) => restyle::Failure::Unchanged(format!("Nothing was renamed, because the backup couldn't be made. {why}")),
                     })?;
                 } else if !progress.commit() {
                     return Err(restyle::Failure::Stopped);
                 }
+                if changed(&root) {
+                    return Err(restyle::Failure::Unfinished(CHANGED.to_owned()));
+                }
                 begun.store(true, Ordering::Release);
                 Ok(())
             };
-            let _ = tx.send(restyle::run(&root, request.to, ready));
+            let files = if request.files { restyle::run(&root, request.to, ready) } else { ready().map(|()| restyle::Renamed::default()) };
+            let _ = tx.send(files.and_then(|mut done| {
+                if changed(&root) {
+                    return Err(restyle::Failure::Unfinished(CHANGED.to_owned()));
+                }
+                match request.own.map_or(Ok(0), |to| layout::rename(&root, to)) {
+                    Ok(n) => done.own = n > 0,
+                    Err(Failed::Unchanged(why)) if !request.files => return Err(restyle::Failure::Unchanged(why)),
+                    Err(Failed::Unchanged(why)) => done.kept = Some(why),
+                    Err(Failed::Unfinished(why)) => return Err(restyle::Failure::Unfinished(why)),
+                }
+                Ok(done)
+            }));
             repaint.request_repaint();
         });
         match spawned {
@@ -688,19 +721,44 @@ impl Shell {
 
     /// Open the app again on what the renaming left.
     fn renamed(&mut self, ctx: &egui::Context, renaming: Renaming, result: Result<restyle::Renamed, restyle::Failure>) {
-        let Renaming { mut from, backup, .. } = renaming;
-        let (root, chosen) = (from.folder.clone(), from.app.folder_chosen());
+        let Renaming { mut from, request, .. } = renaming;
+        let (mut root, chosen) = (from.folder.clone(), from.app.folder_chosen());
         match result {
-            Ok(done) => {
+            Ok(mut done) => {
                 // The old app goes without saving: it saved before, and knows
                 // the files by names they no longer have.
-                let lock = from.lock.take();
+                let mut lock = from.lock.take();
+                let mcp = from.app.settings().mcp.enabled;
                 drop(from);
+                let top = request.own.filter(|_| request.files && chosen == Chosen::Saved && done.kept.is_none()).and_then(|own| folder::top_rename(&root, own));
+                let (mut moved, mut top_left) = (false, false);
+                if let (Some((_, name)), Some(config)) = (top, &self.config) {
+                    // Windows doesn't rename a folder with a file open in it.
+                    if cfg!(windows) {
+                        drop(lock.take());
+                    }
+                    match folder::rename_top(config, &root, name) {
+                        Ok(to) => (root, moved, done.own) = (to, true, true),
+                        Err(why) => (done.kept, top_left) = (Some(why), true),
+                    }
+                    if lock.is_none() {
+                        match lock_waiting(&root) {
+                            Ok((held, _)) => lock = Some(held),
+                            Err(e) => return self.problem(Problem::new("Magnetite can't open its folder", lock_message(&root, &e), Some(root), chosen)),
+                        }
+                    }
+                }
                 ctx.data_mut(|d| d.clear());
                 let mut app = MagnetiteApp::new(ctx, root.clone(), self.integrated, chosen);
                 app.sync_assistants(ctx);
-                let kept = if backup { " The backup is listed in Settings > Updates." } else { "" };
+                if top_left {
+                    app.top_is_left();
+                }
+                let kept = if request.backup { " The backup is listed in Settings > Updates." } else { "" };
                 app.toast(done.whole(), format!("{}{kept}", done.message()));
+                if moved && mcp {
+                    app.note("The folder changed: copy the new setup for your AI assistant from Settings > AI assistants.".to_owned());
+                }
                 self.stage = Stage::Running(Box::new(Running { app, lock, folder: root }));
             }
             Err(restyle::Failure::Unfinished(why)) => {
@@ -1256,7 +1314,7 @@ fn renaming_screen(ui: &mut egui::Ui, renaming: &Renaming) {
         ui.add_space(6.0);
         ui.label(status);
         ui.add_space(10.0);
-        let what = if renaming.backup {
+        let what = if renaming.request.backup {
             "Nothing is renamed until the backup is complete and checked. If this is interrupted, Magnetite finishes it the next time it opens."
         } else {
             "If this is interrupted, Magnetite finishes it the next time it opens."
@@ -1473,12 +1531,12 @@ mod tests {
         let mut window = shell(config);
         std::fs::create_dir(&root).unwrap();
         window.open(&ctx, root.clone(), Chosen::Saved, None, None);
-        let notes = root.join(storage::NOTES_DIR);
+        let notes = root.join("Notes");
         std::fs::create_dir(notes.join("CS 101")).unwrap();
         std::fs::write(notes.join("CS 101/Week 1.md"), "one\n").unwrap();
         std::fs::write(notes.join("Index.md"), "[[Week 1]]\n").unwrap();
         let to = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, ..Default::default() };
-        window.go(&ctx, Next::Rename(restyle::Request { to, backup: true }));
+        window.go(&ctx, Next::Rename(restyle::Request { to, files: true, own: None, backup: true }));
         assert!(matches!(window.stage, Stage::Renaming(_)));
         settle(&mut window, &ctx);
         let Stage::Running(running) = &window.stage else { panic!("the folder opened again") };
@@ -1486,20 +1544,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(notes.join("index.md")).unwrap(), "[[week_1|Week 1]]\n");
         let backups: Vec<_> = std::fs::read_dir(place.join("Magnetite Backups")).unwrap().flatten().collect();
         let [backup] = &backups[..] else { panic!("{backups:?}") };
-        assert_eq!(std::fs::read_to_string(backup.path().join("Data").join(storage::NOTES_DIR).join("CS 101/Week 1.md")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(backup.path().join("Data/Notes/CS 101/Week 1.md")).unwrap(), "one\n");
         // No backup, no renaming: the backups folder can't be made.
         std::fs::remove_dir_all(place.join("Magnetite Backups")).unwrap();
         std::fs::write(place.join("Magnetite Backups"), "a file").unwrap();
-        window.go(&ctx, Next::Rename(restyle::Request { to: FileNames::default(), backup: true }));
+        window.go(&ctx, Next::Rename(restyle::Request { to: FileNames::default(), files: true, own: None, backup: true }));
         settle(&mut window, &ctx);
         assert!(matches!(window.stage, Stage::Running(_)) && notes.join("cs_101/week_1.md").exists());
         // Unless none is asked for.
-        window.go(&ctx, Next::Rename(restyle::Request { to: FileNames::default(), backup: false }));
+        window.go(&ctx, Next::Rename(restyle::Request { to: FileNames::default(), files: true, own: None, backup: false }));
         settle(&mut window, &ctx);
         assert!(matches!(window.stage, Stage::Running(_)) && notes.join("CS 101/Week 1.md").exists());
         // The one screen drawn meanwhile.
         let Stage::Running(running) = std::mem::replace(&mut window.stage, Stage::Empty) else { unreachable!() };
-        let renaming = Renaming { progress: Default::default(), begun: Default::default(), backup: true, done: mpsc::channel().1, from: running };
+        let renaming = Renaming { progress: Default::default(), begun: Default::default(), request: restyle::Request { to, files: true, own: None, backup: true }, done: mpsc::channel().1, from: running };
         let _ = ctx.run_ui(Default::default(), |ui| renaming_screen(ui, &renaming));
         // Its helper thread is gone without a word: nothing opens until
         // it is known what it left.
@@ -1507,6 +1565,74 @@ mod tests {
         assert!(matches!(&window.stage, Stage::Problem(p) if p.message == "why" && p.folder.as_ref() == Some(&root)));
         window.go(&ctx, Next::Open(root.clone(), Chosen::Saved, None));
         assert!(matches!(window.stage, Stage::Running(_)));
+        window.stage = Stage::Empty;
+        std::fs::remove_dir_all(place).unwrap();
+    }
+
+    /// The folder's own folders, and the folder itself, with no backup.
+    #[test]
+    fn magnetites_own_folders_are_renamed_with_everything_or_alone() {
+        use crate::notes::names::{FileNames, Letters, Spaces};
+        use crate::storage::Layout;
+        let Some(place) = lasting("own-names") else { return };
+        let config = Config::at(place.join("config"));
+        // As an earlier version made it.
+        let root = place.join("Magnetite");
+        std::fs::create_dir_all(root.join("Notes database")).unwrap();
+        std::fs::write(root.join("Notes database/Week 1.md"), "one\n").unwrap();
+        std::fs::write(root.join(folder::MARKER), "{\"layout\":1}\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut window = shell(config);
+        window.open(&ctx, root.clone(), Chosen::Saved, None, None);
+        assert!(root.join("Notes database/Week 1.md").exists() && !root.join("Notes").exists(), "opening renames nothing");
+        let as_typed = FileNames::default();
+        let request = || restyle::Request { to: as_typed, files: false, own: Some(Layout::Capitals), backup: false };
+        // A sync app brings the marker of another computer that did it.
+        std::fs::write(root.join(folder::MARKER), Layout::Capitals.marker()).unwrap();
+        window.go(&ctx, Next::Rename(request()));
+        assert!(matches!(&window.stage, Stage::Problem(p) if p.folder.as_ref() == Some(&root)));
+        assert!(!root.join("Notes").exists(), "no empty one beside the notes");
+        window.go(&ctx, Next::Open(root.clone(), Chosen::Saved, None));
+        assert!(matches!(window.stage, Stage::Running(_)));
+        assert_eq!(std::fs::read_to_string(root.join("Notes/Week 1.md")).unwrap(), "one\n");
+        window.go(&ctx, Next::Rename(restyle::Request { own: Some(Layout::Old), ..request() }));
+        settle(&mut window, &ctx);
+        assert!(root.join("Notes database/Week 1.md").exists());
+        window.go(&ctx, Next::Rename(request()));
+        settle(&mut window, &ctx);
+        assert_eq!(std::fs::read_to_string(root.join("Notes/Week 1.md")).unwrap(), "one\n");
+        assert!(!root.join("Notes database").exists() && root.join("Tasks").is_dir());
+        // With a style, all the way to the top.
+        let to = FileNames { letters: Letters::Lowercase, spaces: Spaces::Underscore, ..as_typed };
+        window.go(&ctx, Next::Rename(restyle::Request { to, files: true, own: Some(Layout::Lowercase), backup: false }));
+        settle(&mut window, &ctx);
+        let small = place.join("magnetite");
+        let Stage::Running(running) = &window.stage else { panic!("the folder opened again") };
+        assert!(running.lock.is_some() && running.folder == small && running.app.settings().file_names == to);
+        // What goes beside the settings knows their folder's name too.
+        storage::Storage::new(small.clone()).save_bar_usage(&Default::default()).unwrap();
+        let named = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| !n.starts_with('.')).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(named(&small), ["archive", "calendar", "exports", "notes", "settings", "tasks"]);
+        assert_eq!(named(&place), ["config", "magnetite"]);
+        assert_eq!(std::fs::read_to_string(small.join("notes/week_1.md")).unwrap(), "one\n");
+        assert_eq!(window.config.as_ref().unwrap().saved().unwrap(), Some(small.clone()), "found again at the next start");
+        assert!(!small.join(folder::MOVED_FILE).exists() && !place.join("config/data-folder-moving.txt").exists());
+        // And back.
+        window.go(&ctx, Next::Rename(restyle::Request { to: as_typed, files: true, own: Some(as_typed.own_folders(Layout::Lowercase)), backup: false }));
+        settle(&mut window, &ctx);
+        assert_eq!(std::fs::read_to_string(root.join("Notes/Week 1.md")).unwrap(), "one\n");
+        assert_eq!(named(&place), ["Magnetite", "config"]);
+        // The saved folder is found by a start that was cut off half way too.
+        window.stage = Stage::Empty;
+        std::fs::write(root.join(folder::MARKER), "{\"layout\":2,\"names\":\"lowercase\",\"renaming\":\"capitals\"}").unwrap();
+        std::fs::rename(root.join("Notes"), root.join("notes")).unwrap();
+        window.open(&ctx, root.clone(), Chosen::Saved, None, None);
+        assert!(matches!(window.stage, Stage::Running(_)));
+        assert_eq!(named(&root), ["archive", "calendar", "exports", "notes", "settings", "tasks"]);
         window.stage = Stage::Empty;
         std::fs::remove_dir_all(place).unwrap();
     }
